@@ -35,9 +35,21 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
+      - name: Check app credentials
+        id: check_app
+        env:
+          APP_ID: ${{ secrets.INSTALLER_APP_CLIENT_ID }}
+          APP_KEY: ${{ secrets.INSTALLER_APP_KEY }}
+        run: |
+          if [[ -n "$APP_ID" && -n "$APP_KEY" ]]; then
+            echo "has_app=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "has_app=false" >>"$GITHUB_OUTPUT"
+          fi
+
       - name: Mint app token
         id: app_token
-        if: ${{ secrets.INSTALLER_APP_CLIENT_ID != '' && secrets.INSTALLER_APP_KEY != '' }}
+        if: ${{ steps.check_app.outputs.has_app == 'true' }}
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ secrets.INSTALLER_APP_CLIENT_ID }}
@@ -62,7 +74,7 @@ jobs:
         id: track
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          TARGET_VERSION: ${{ inputs.version || '' }}
+          TARGET_VERSION: ${{ github.event.inputs.version || '' }}
         run: |
           args=(--github-output "$GITHUB_OUTPUT")
           if [[ -n "$TARGET_VERSION" ]]; then
