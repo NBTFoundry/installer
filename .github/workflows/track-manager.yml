@@ -1,0 +1,98 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Keeps release/manager.env and the installer version aligned with the latest
+# published NBTFoundry/manager release. Runs hourly, on repository_dispatch
+# (`manager-released`), or manually.
+#
+# With INSTALLER_APP_CLIENT_ID and INSTALLER_APP_KEY configured (a GitHub App
+# with Contents read/write on this repository and bypass permission on the
+# "Release tags" ruleset), it commits on main and pushes the vX.Y.Z tag so
+# release.yml builds and publishes the installers automatically. Without them,
+# it opens a pull request with the verified bump.
+name: Track NBT Manager
+
+on:
+  schedule:
+    - cron: "23 * * * *"
+  repository_dispatch:
+    types: [manager-released]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Specific NBT Manager version (X.Y.Z); leave empty for latest"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: track-manager
+  cancel-in-progress: false
+
+jobs:
+  track:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Mint app token
+        id: app_token
+        if: ${{ secrets.INSTALLER_APP_CLIENT_ID != '' && secrets.INSTALLER_APP_KEY != '' }}
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.INSTALLER_APP_CLIENT_ID }}
+          private-key: ${{ secrets.INSTALLER_APP_KEY }}
+          repositories: ${{ github.event.repository.name }}
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          token: ${{ steps.app_token.outputs.token || github.token }}
+
+      - name: Install Linux window system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libx11-dev libx11-xcb-dev libxkbcommon-dev libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libssl-dev openssl
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal
+          rustup default 1.99.1
+
+      - name: Check and apply manager release
+        id: track
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TARGET_VERSION: ${{ inputs.version || '' }}
+        run: |
+          args=(--github-output "$GITHUB_OUTPUT")
+          if [[ -n "$TARGET_VERSION" ]]; then
+            args+=(--version "$TARGET_VERSION")
+          fi
+          python3 tools/track_manager.py "${args[@]}"
+
+      - name: Publish tag or open pull request
+        if: ${{ steps.track.outputs.changed == 'true' }}
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token || github.token }}
+          CAN_TAG: ${{ steps.app_token.outputs.token != '' }}
+          MANAGER_VERSION: ${{ steps.track.outputs.manager_version }}
+          INSTALLER_VERSION: ${{ steps.track.outputs.installer_version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          msg="Installer $INSTALLER_VERSION: NBT Manager $MANAGER_VERSION inside"
+          git add release/manager.env Cargo.toml core/Cargo.toml mobile/Cargo.toml Cargo.lock
+          git commit -m "$msg"
+          if [[ "$CAN_TAG" == "true" ]]; then
+            git push origin HEAD:main
+            git tag -a "v$INSTALLER_VERSION" -m "$msg"
+            git push origin "v$INSTALLER_VERSION"
+          else
+            branch="track-manager/v$MANAGER_VERSION"
+            git push --force-with-lease origin "HEAD:refs/heads/$branch"
+            if ! gh pr view "$branch" >/dev/null 2>&1; then
+              gh pr create --base main --head "$branch" \
+                --title "$msg" \
+                --body "Updates \`release/manager.env\` to NBT Manager $MANAGER_VERSION and bumps the installer to $INSTALLER_VERSION. Merge and tag \`v$INSTALLER_VERSION\` to publish the installers (or configure \`INSTALLER_APP_CLIENT_ID\` and \`INSTALLER_APP_KEY\` to automate tagging)."
+            fi
+          fi

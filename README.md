@@ -124,7 +124,8 @@ builds may omit everything and report that no release is bundled.
 `.github/workflows/release.yml` runs `tools/release_build.sh` per platform with
 the public manager release pinned in `release/manager.env` (version and
 SHA-256), checked against `release/manager-public.pem`. They carry no test
-application. A new manager release: raise both pins, bump the version, tag.
+application. A new manager release: raise both pins, bump the version, tag
+(or run `tools/track_manager.py` / `.github/workflows/track-manager.yml`).
 
 ## Install and Update
 

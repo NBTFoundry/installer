@@ -598,6 +598,9 @@ fn known_error(stderr: &[u8]) -> Option<String> {
         "manager update awaiting confirmation" => "The manager update is not confirmed yet. Open \
             NBT Manager on the car, keep it open for 10 seconds, close it, then try again."
             .into(),
+        "manager release sequence rejected" => {
+            "NBT Manager on the head unit is already at this version or newer.".into()
+        }
         "manager state requires recovery" => "NBT Manager's previous release on the head unit \
             failed verification. Remove NBT Manager, then install it again."
             .into(),
@@ -1614,6 +1617,12 @@ mod tests {
             known_error(car)
                 .unwrap()
                 .contains("keep it open for 10 seconds")
+        );
+        let car = b"/bin/sh: /etc/profile[28]: bind: cannot bind, not a tty\nmanager release sequence rejected\n";
+        assert!(
+            known_error(car)
+                .unwrap()
+                .contains("already at this version or newer")
         );
         assert!(known_error(b"something else\n").is_none());
     }

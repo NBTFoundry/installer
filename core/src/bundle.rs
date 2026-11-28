@@ -80,3 +80,19 @@ pub fn test_app() -> Option<ssh::TestApp> {
         sha256: release::hash_hex(TEST_PACKAGE),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_release_verifies_when_present() {
+        let (bundle, message) = load();
+        if RELEASE.is_empty() {
+            assert!(bundle.is_none());
+            assert!(message.contains("development build"));
+        } else {
+            assert!(bundle.is_some(), "{message}");
+        }
+    }
+}
