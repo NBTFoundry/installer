@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The signed manager release and the test application embedded at build time
-//! (`build.rs`), verified again when they are loaded.
+//! (`build.rs`), verified again when they are loaded, and a newer release
+//! supplied at run time (the phone app's download), verified with the same key.
 
 use crate::{release, ssh};
+use std::{fs, io::Read, path::Path, sync::Mutex};
 
-/// The embedded manager release, verified.
+/// The largest release read from a file: what `build.rs` accepts to embed.
+const MAX_RELEASE: u64 = 128 * 1024 * 1024 + 4112 + 384;
+
+/// A verified manager release: the embedded one, or one supplied at run time.
 pub struct Bundle {
     pub release: &'static [u8],
     pub launcher: &'static [u8],
@@ -56,19 +61,85 @@ pub fn load() -> (Option<Bundle>, String) {
                 "Verified bundled release: {} (sequence {}, compatibility {}).",
                 verified.version, verified.sequence, verified.compatibility
             );
-            let bundle = Bundle {
-                release: RELEASE,
-                launcher: &RELEASE[verified.launcher.clone()],
-                key: KEY,
-                sha256: release::hash_hex(RELEASE),
-                compatibility: verified.compatibility,
-                version: verified.version,
-                sequence: verified.sequence,
-            };
-            (Some(bundle), message)
+            let sha256 = release::hash_hex(RELEASE);
+            (Some(bundle(RELEASE, KEY, verified, sha256)), message)
         }
         Err(_) => (None, "Bundled manager release verification failed.".into()),
     }
+}
+
+fn bundle(
+    bytes: &'static [u8],
+    key: &'static [u8],
+    verified: release::Release,
+    sha256: String,
+) -> Bundle {
+    Bundle {
+        release: bytes,
+        launcher: &bytes[verified.launcher.clone()],
+        key,
+        sha256,
+        compatibility: verified.compatibility,
+        version: verified.version,
+        sequence: verified.sequence,
+    }
+}
+
+/// Releases supplied at run time, by SHA-256. A session's commands hold their
+/// release as `'static`, so each distinct one stays for the process; the same
+/// file supplied again costs no more memory.
+static SUPPLIED: Mutex<Vec<(String, &'static [u8])>> = Mutex::new(Vec::new());
+
+/// Whether this build has the manager's public key, to verify a release from
+/// a file with.
+pub fn takes_files() -> bool {
+    !KEY.is_empty()
+}
+
+/// A manager release in a file, obtained after this installer was built: the
+/// phone app's download. `None` unless it verifies with the built-in key and,
+/// beside an embedded release, is for the same head units and not older.
+pub fn supplied_file(path: &Path) -> Option<Bundle> {
+    if !takes_files() {
+        return None;
+    }
+    let embedded = load().0;
+    let mut data = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take(MAX_RELEASE + 1)
+        .read_to_end(&mut data)
+        .ok()?;
+    if data.len() as u64 > MAX_RELEASE {
+        return None;
+    }
+    match embedded {
+        Some(e) => supplied(data, KEY, e.sequence, Some(&e.compatibility)),
+        None => supplied(data, KEY, 0, None),
+    }
+}
+
+fn supplied(
+    data: Vec<u8>,
+    key: &'static [u8],
+    oldest: u64,
+    compatibility: Option<&str>,
+) -> Option<Bundle> {
+    let verified = release::verify(&data, key, compatibility).ok()?;
+    if verified.sequence < oldest {
+        return None;
+    }
+    let sha256 = release::hash_hex(&data);
+    let mut kept = SUPPLIED.lock().unwrap_or_else(|p| p.into_inner());
+    let bytes = match kept.iter().find(|(hash, _)| *hash == sha256) {
+        Some((_, bytes)) => *bytes,
+        None => {
+            let bytes: &'static [u8] = Box::leak(data.into_boxed_slice());
+            kept.push((sha256.clone(), bytes));
+            bytes
+        }
+    };
+    Some(bundle(bytes, key, verified, sha256))
 }
 
 /// The test application's first package, when the build embedded one.
@@ -84,6 +155,53 @@ pub fn test_app() -> Option<ssh::TestApp> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PUBLIC: &[u8] = include_bytes!("../tests/fixtures/release/release.pub");
+    const RELEASE_V1: &[u8] = include_bytes!("../tests/fixtures/release/release-v1.nbtr");
+
+    #[test]
+    fn a_supplied_release_must_verify_and_not_go_back() {
+        let first = supplied(RELEASE_V1.to_vec(), PUBLIC, 1, Some("demo-1")).unwrap();
+        assert_eq!((first.version.as_str(), first.sequence), ("v1", 1));
+        assert_eq!(first.release, RELEASE_V1);
+        assert_eq!(first.sha256, release::hash_hex(RELEASE_V1));
+        assert_eq!(first.launcher.len(), 128);
+        // The same release again is the same memory.
+        // Without an embedded release: any release the key signed.
+        let again = supplied(RELEASE_V1.to_vec(), PUBLIC, 0, None).unwrap();
+        assert!(std::ptr::eq(first.release, again.release));
+
+        // Older than the embedded one, for other head units, or altered.
+        assert!(supplied(RELEASE_V1.to_vec(), PUBLIC, 2, Some("demo-1")).is_none());
+        assert!(supplied(RELEASE_V1.to_vec(), PUBLIC, 1, Some("other")).is_none());
+        let mut altered = RELEASE_V1.to_vec();
+        *altered.last_mut().unwrap() ^= 1;
+        assert!(supplied(altered.clone(), PUBLIC, 1, Some("demo-1")).is_none());
+        assert!(supplied(altered, PUBLIC, 0, None).is_none());
+        assert!(supplied(Vec::new(), PUBLIC, 0, None).is_none());
+    }
+
+    #[test]
+    fn a_file_is_taken_only_with_the_key_built_in() {
+        let file = std::env::temp_dir().join(format!("nbt-supplied-{}", std::process::id()));
+        if KEY.is_empty() {
+            fs::write(&file, RELEASE_V1).unwrap();
+            assert!(!takes_files() && supplied_file(&file).is_none());
+        } else if RELEASE.is_empty() {
+            // The key alone (the phone's store app): a release it signed is taken.
+            fs::write(&file, RELEASE_V1).unwrap();
+            assert_eq!(supplied_file(&file).is_some(), KEY == PUBLIC);
+        } else {
+            // The embedded release itself is not older than itself.
+            fs::write(&file, RELEASE).unwrap();
+            let taken = supplied_file(&file).unwrap();
+            assert_eq!(taken.sha256, load().0.unwrap().sha256);
+            fs::write(&file, &RELEASE[..RELEASE.len() - 1]).unwrap();
+            assert!(supplied_file(&file).is_none());
+        }
+        fs::remove_file(&file).unwrap();
+        assert!(supplied_file(Path::new("/nonexistent/release.nbtr")).is_none());
+    }
 
     #[test]
     fn embedded_release_verifies_when_present() {

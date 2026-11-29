@@ -80,7 +80,7 @@ The workspace has three crates:
 | --- | --- | --- |
 | `nbt-installer-core` | `core/` | Everything but the window: the SSH session with Install, Update and the test tools, gateway discovery, the activation relay, the head-unit search, and the signed release and test application embedded at build time (`core/build.rs`, `core/src/bundle.rs`). Every socket is opened through `core/src/net.rs`. |
 | `nbt-manager-installer` | `.` | The egui window and the terminal launcher. |
-| `nbt-installer-mobile` (library `nbt_installer`) | `mobile/` | The core for the phone app through UniFFI: a `Session` with a `Listener` for events; `confirm_activation`, `install`, `update`, `tool` and `disconnect` act on it. |
+| `nbt-installer-mobile` (library `nbt_installer`) | `mobile/` | The core for the phone app through UniFFI: a `Session` with a `Listener` for events; `confirm_activation`, `install`, `update`, `tool` and `disconnect` act on it. `install_file` and `update_file` send a release the app downloaded instead of the embedded one. |
 
 `core/src/release.rs` is tested against packages made by NBT Manager's own
 packer (`core/tests/fixtures/release/`). After a change to the release format,
@@ -118,7 +118,8 @@ From the manager repository, `make release installer-release` builds and signs
 the release and then this application (`NBT_INSTALLER_DIR`, default
 `../installer`). A test application can be embedded too: `NBT_TEST_APP_PACKAGE`,
 `NBT_TEST_APP_KEY` and `NBT_TEST_APP_COMPAT`, all three or none. Development
-builds may omit everything and report that no release is bundled.
+builds may omit everything and report that no release is bundled. The key
+without a release is the phone app's store build ([On a phone](#on-a-phone)).
 
 **Published downloads** come from a `vX.Y.Z` tag (the version in `Cargo.toml`):
 `.github/workflows/release.yml` runs `tools/release_build.sh` per platform with
@@ -290,6 +291,13 @@ cargo run -p nbt-installer-mobile --features bindgen --bin uniffi-bindgen -- \
 
 The release library is stripped of the metadata the binding is generated from; a
 host debug build carries the same interface.
+
+The phone app is not rebuilt for a manager release. Its store build embeds the
+manager's public key and no release (`NBT_MANAGER_PUBLIC_KEY` alone); the app
+downloads the release, and `release_file` takes it when it verifies with that
+key. `install_file` and `update_file` then send the file, which is read where
+it lies. Beside an embedded release (a kit build), a file must also be for the
+same head units and not older. A build without the key takes none.
 
 A phone cannot rely on routes: the adapter's Wi-Fi has no internet, so Android
 either keeps mobile data as the default network and sends car traffic there, or

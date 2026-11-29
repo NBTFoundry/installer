@@ -11,6 +11,7 @@
 use nbt_installer_core::{bench, bundle, net, ssh};
 use std::{
     net::Ipv4Addr,
+    path::Path,
     sync::{Arc, Mutex, mpsc},
 };
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
@@ -18,7 +19,7 @@ use zeroize::Zeroizing;
 
 uniffi::setup_scaffolding!();
 
-/// The manager release built into this app.
+/// A manager release: the one built into this app, or one it downloaded.
 #[derive(uniffi::Record)]
 pub struct Release {
     pub available: bool,
@@ -40,6 +41,37 @@ pub fn bundled_release() -> Release {
             .unwrap_or_default(),
         sequence: bundle.as_ref().map(|b| b.sequence).unwrap_or(0),
         message,
+        test_app: bundle::test_app().is_some(),
+    }
+}
+
+/// Whether [`release_file`] can accept anything: the manager's public key is
+/// built in. The store app embeds the key and no release.
+#[uniffi::export]
+pub fn takes_release_files() -> bool {
+    bundle::takes_files()
+}
+
+/// A manager release the app downloaded, in a file of its own storage: usable
+/// when it verifies with the built-in key and is not older than a built-in
+/// release. Nothing is copied; a new release needs no new build of the app.
+#[uniffi::export]
+pub fn release_file(path: String) -> Release {
+    let bundle = bundle::supplied_file(Path::new(&path));
+    Release {
+        available: bundle.is_some(),
+        version: bundle
+            .as_ref()
+            .map(|b| b.version.clone())
+            .unwrap_or_default(),
+        sequence: bundle.as_ref().map(|b| b.sequence).unwrap_or(0),
+        message: match &bundle {
+            Some(b) => format!(
+                "Verified downloaded release: {} (sequence {}, compatibility {}).",
+                b.version, b.sequence, b.compatibility
+            ),
+            None => "The downloaded manager release was refused.".into(),
+        },
         test_app: bundle::test_app().is_some(),
     }
 }
@@ -310,6 +342,19 @@ impl Session {
     pub fn update(&self) -> bool {
         bundle::load()
             .0
+            .is_some_and(|bundle| self.commands.send(bundle.update()).is_ok())
+    }
+
+    /// Installs the release in `path` (see [`release_file`]); false when it
+    /// is refused or the session ended. The built-in one is not used instead.
+    pub fn install_file(&self, path: String) -> bool {
+        bundle::supplied_file(Path::new(&path))
+            .is_some_and(|bundle| self.commands.send(bundle.install()).is_ok())
+    }
+
+    /// Stages the release in `path` on an existing installation.
+    pub fn update_file(&self, path: String) -> bool {
+        bundle::supplied_file(Path::new(&path))
             .is_some_and(|bundle| self.commands.send(bundle.update()).is_ok())
     }
 

@@ -28,8 +28,10 @@ fn main() -> io::Result<()> {
     println!("cargo:rerun-if-env-changed=NBT_MANAGER_PUBLIC_KEY");
     let release = env::var_os("NBT_MANAGER_RELEASE");
     let key = env::var_os("NBT_MANAGER_PUBLIC_KEY");
-    if release.is_some() != key.is_some() {
-        return Err(io::Error::other("set both release and public key"));
+    // The key alone is a build that embeds no release and takes one from a
+    // file at run time (the phone app's download, `bundle::supplied_file`).
+    if release.is_some() && key.is_none() {
+        return Err(io::Error::other("an embedded release needs the public key"));
     }
     // One release per installer: Update stages it with its own launcher, so no
     // older-format companion is needed (docs/install-flow.md).
@@ -38,9 +40,9 @@ fn main() -> io::Result<()> {
             "NBT_MANAGER_COMPAT_RELEASE is no longer supported: one release per installer",
         ));
     }
-    if release.is_none() && env::var("PROFILE").ok().as_deref() == Some("release") {
+    if key.is_none() && env::var("PROFILE").ok().as_deref() == Some("release") {
         return Err(io::Error::other(
-            "release builds require a signed manager release and public key",
+            "release builds require the manager's public key",
         ));
     }
     if let Some(ref path) = release {
