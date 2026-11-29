@@ -154,6 +154,12 @@ A failure leaves the connection usable, so Install can be retried at once. After
 an install, or an update that replaced the iDrive plugin, the installer offers to
 restart the head unit; the application never reboots it on its own.
 
+No App Manager in iDrive after that restart: the head unit is not coded for
+apps, and iDrive refuses the plugin without a message. Some are not, the Toyota
+GR Supra's among them. In HU_NBT, set `REMOTE_HMI`, `A4A` and
+`A4A_REMOTE_APPS` to `aktiv` (BimmerCode expert mode or E-Sys), code it and
+restart the head unit; nothing needs installing again.
+
 ## Test tools
 
 - **Collect everything:** one read-only report over SSH, saved as
