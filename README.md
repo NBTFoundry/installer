@@ -160,6 +160,12 @@ GR Supra's among them. In HU_NBT, set `REMOTE_HMI`, `A4A` and
 `A4A_REMOTE_APPS` to `aktiv` (BimmerCode expert mode or E-Sys), code it and
 restart the head unit; nothing needs installing again.
 
+On every Connect to an installed head unit the installer runs the launcher's
+read-only `--plugin-status`: when iDrive has restarted since the install and
+still does not have the plugin mapped, it is not coded for apps, and the
+installer says so with the coding step. A head unit not yet restarted since the
+install, or a launcher too old to know the check, says nothing.
+
 ## Test tools
 
 - **Collect everything:** one read-only report over SSH, saved as

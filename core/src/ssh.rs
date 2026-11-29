@@ -567,6 +567,51 @@ async fn qnx_probe(link: &Link, command: &'static str, events: &mpsc::Sender<Eve
     }
 }
 
+/// After a Connect to an installed head unit, whether iDrive loaded the plugin.
+/// Runs the installed launcher's `--plugin-status` (read-only, like the bench
+/// tools); a head unit that installs the plugin but never loads it is not coded
+/// for apps, and App Manager will not appear until it is. Best effort: an older
+/// launcher without the verb, or any error, says nothing. The only message it
+/// raises is the actionable "not coded" one.
+async fn coding_check(link: &Link, events: &mpsc::Sender<Event>) {
+    let command = format!("{} --plugin-status", bench::LAUNCHER);
+    let output = match execute(link, &command, &[], 64, PROBE_SECONDS, |_| {}).await {
+        Ok(output) if output.exit == Some(0) => output,
+        result => {
+            let _ = events.send(Event::Detail(format!(
+                "Plugin status not checked: {}",
+                match result {
+                    Ok(output) => output.describe(),
+                    Err(error) => error,
+                }
+            )));
+            return;
+        }
+    };
+    let token = String::from_utf8_lossy(&output.stdout);
+    let token = token.strip_prefix("PLUGIN ").map(str::trim);
+    match token {
+        Some("not-coded") => {
+            let _ = events.send(Event::Note(
+                "NBT Manager is installed, but iDrive is not loading it: this head unit is not \
+                 coded for apps, so App Manager will not appear. Code the head unit (module \
+                 HU_NBT: REMOTE_HMI, A4A and A4A_REMOTE_APPS to aktiv), then restart it. Steps: \
+                 https://nbtfoundry.github.io/install.html#coding"
+                    .into(),
+            ));
+        }
+        Some(status) => {
+            let _ = events.send(Event::Detail(format!("Plugin status: {status}.")));
+        }
+        None => {
+            let _ = events.send(Event::Detail(format!(
+                "Plugin status: {}",
+                output.describe()
+            )));
+        }
+    }
+}
+
 /// The launcher's known refusals, explained; the raw text is logged as well.
 /// Its reason is the last line: the login shell's profile can print first
 /// (`/etc/profile[28]: bind: cannot bind, not a tty` on the car).
@@ -1527,6 +1572,10 @@ async fn run(
         "Could not verify that the head unit runs QNX. Installation remains unavailable."
     }));
     let _ = events.send(Event::Target(target));
+    if target {
+        // Installed-but-not-loaded means the head unit is not coded for apps.
+        coding_check(&link, &events).await;
+    }
     loop {
         tokio::select! {
             command = commands.recv() => match command {
