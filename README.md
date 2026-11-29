@@ -213,6 +213,10 @@ hmac-sha1`, host keys not recorded, `-p <port> <user>@<address>`). OpenSSH takes
 password argument, so the installer acts as ssh's askpass program
 (`SSH_ASKPASS_REQUIRE=force`, OpenSSH 8.4 and later); an older ssh asks for it.
 The fields are validated first (letters, digits, `.`, `-`, `_`; port 1–65535).
+The terminal: Windows `start`; macOS Terminal, through a private `.command`
+script that deletes itself (Terminal does not pass on the installer's
+environment); Linux `x-terminal-emulator`, else the first of gnome-terminal,
+konsole, xfce4-terminal, kitty, alacritty, foot, wezterm or xterm found.
 
 **The head unit's sshd** predates rsa-sha2, hmac-sha2 and curve25519/ECDH; group
 exchange is the only key exchange it shares with a modern client, and it may
@@ -245,6 +249,8 @@ installer asks whether to enable SSH:
    messages.
 3. It connects again.
 
+Service messages the installer does not know (tag 0x84 since 2026-11) are
+skipped; an error that follows names their tag and size, never their content.
 If activation ends with a protocol or transport error, the installer keeps the
 error and checks whether SSH became reachable anyway; an explicit negative result
 stops the attempt. Failures after the connection opens (handshake,

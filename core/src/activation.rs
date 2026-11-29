@@ -144,6 +144,14 @@ async fn relay<F: FnMut(String)>(
     }
     let mut buffered = Vec::new();
     let mut chunk = [0u8; 16384];
+    // The last message skipped for an unknown tag, named if the relay fails.
+    let mut skipped: Option<(u8, usize)> = None;
+    let after_skipped = |text: &str, skipped: Option<(u8, usize)>| match skipped {
+        Some((tag, length)) => format!(
+            "{text}, after a message the installer does not know (tag {tag}, {length} bytes)"
+        ),
+        None => text.to_owned(),
+    };
     loop {
         tokio::select! {
             incoming = ws.next() => match incoming {
@@ -162,11 +170,16 @@ async fn relay<F: FnMut(String)>(
                         let _ = ws.close(None).await;
                         return Ok(success);
                     }
+                    ServerMessage::Unknown { tag, length } => skipped = Some((tag, length)),
                 },
                 Some(Ok(Message::Ping(bytes))) => ws.send(Message::Pong(bytes)).await?,
                 Some(Ok(Message::Pong(_))) => {},
                 Some(Ok(Message::Close(_))) | None => {
-                    return Err(io::Error::other("the activation service closed the connection").into());
+                    return Err(io::Error::other(after_skipped(
+                        "the activation service closed the connection",
+                        skipped,
+                    ))
+                    .into());
                 }
                 Some(Ok(Message::Text(_))) => return Err(invalid().into()),
                 Some(Ok(_)) => {},
@@ -177,7 +190,11 @@ async fn relay<F: FnMut(String)>(
                 if count == 0 {
                     // Tell the service the vehicle side ended, as the original client does.
                     let _ = ws.send(Message::Binary(encode_client(5, &[])?.into())).await;
-                    return Err(io::Error::other("the vehicle gateway closed the connection").into());
+                    return Err(io::Error::other(after_skipped(
+                        "the vehicle gateway closed the connection",
+                        skipped,
+                    ))
+                    .into());
                 }
                 buffered.extend_from_slice(&chunk[..count]);
                 while let Some(frame) = take_frame(&mut buffered)? {

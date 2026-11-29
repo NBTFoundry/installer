@@ -3,12 +3,24 @@
 //!
 //! Meanings of client tags 3, 4 and 6 are not yet established. Do not use
 //! this module as evidence that an activation sequence is fully understood.
+//!
+//! The service also sends tags the shipped client does not know (0x84, seen
+//! in 2026-11; that client rejects it too). They decode as `Unknown`, with
+//! their size only, and the relay goes on without them.
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ServerMessage {
     Data(Vec<u8>),
-    Status { level: u8, text: String },
+    Status {
+        level: u8,
+        text: String,
+    },
     Flag(bool),
+    /// A tag this client does not know: its size, never its content.
+    Unknown {
+        tag: u8,
+        length: usize,
+    },
 }
 
 fn field(output: &mut Vec<u8>, bytes: &[u8]) -> Result<(), &'static str> {
@@ -64,7 +76,12 @@ pub fn decode_server(data: &[u8]) -> Result<ServerMessage, &'static str> {
             ServerMessage::Status { level, text }
         }
         0x83 => ServerMessage::Flag(take_byte(&mut rest)? != 0),
-        _ => return Err("unknown server tag"),
+        _ => {
+            return Ok(ServerMessage::Unknown {
+                tag,
+                length: data.len(),
+            });
+        }
     };
     if !rest.is_empty() {
         return Err("trailing data");
@@ -101,11 +118,18 @@ mod tests {
             })
         );
         assert_eq!(decode_server(b"\x83\x01"), Ok(ServerMessage::Flag(true)));
+        assert_eq!(
+            decode_server(b"\x84\0\0\0\x01z"),
+            Ok(ServerMessage::Unknown {
+                tag: 0x84,
+                length: 6
+            })
+        );
         for invalid in [
-            b"\x81\0\0\0\x03xy".as_slice(),
+            b"".as_slice(),
+            b"\x81\0\0\0\x03xy",
             b"\x82\x05\0\0\0\0",
             b"\x83\x01\0",
-            b"\xff",
         ] {
             assert!(decode_server(invalid).is_err());
         }

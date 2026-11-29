@@ -73,24 +73,135 @@ pub fn ssh_args(host: &str, port: &str, user: &str) -> Option<Vec<String>> {
 pub fn open(args: &[String], password: &str) -> io::Result<()> {
     let askpass = std::env::current_exe()?;
     #[cfg(windows)]
-    let mut command = {
-        let mut command = Command::new("cmd");
-        command.args(["/C", "start", "NBT head unit", "ssh"]);
-        command
-    };
-    #[cfg(not(windows))]
-    let mut command = {
-        let mut command = Command::new("x-terminal-emulator");
-        command.args(["-e", "ssh"]);
-        command
-    };
-    command
-        .args(args)
-        .env("SSH_ASKPASS", askpass)
-        .env("SSH_ASKPASS_REQUIRE", "force")
-        .env(ASKPASS_PASSWORD, password)
-        .spawn()
-        .map(|_| ())
+    {
+        Command::new("cmd")
+            .args(["/C", "start", "NBT head unit", "ssh"])
+            .args(args)
+            .envs(askpass_env(&askpass, password))
+            .spawn()
+            .map(|_| ())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        open_macos(&askpass, args, password)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        open_unix(&askpass, args, password)
+    }
+}
+
+/// What makes ssh ask the installer for the password.
+fn askpass_env<'a>(
+    askpass: &'a std::path::Path,
+    password: &'a str,
+) -> [(&'static str, &'a std::ffi::OsStr); 3] {
+    [
+        ("SSH_ASKPASS", askpass.as_os_str()),
+        ("SSH_ASKPASS_REQUIRE", "force".as_ref()),
+        (ASKPASS_PASSWORD, password.as_ref()),
+    ]
+}
+
+/// Linux and the BSDs: the first terminal emulator found. Debian's
+/// `x-terminal-emulator` first, then the common ones by name; each takes the
+/// command after its own flag.
+#[cfg(not(any(windows, target_os = "macos")))]
+fn open_unix(askpass: &std::path::Path, args: &[String], password: &str) -> io::Result<()> {
+    const TERMINALS: [(&str, &[&str]); 9] = [
+        ("x-terminal-emulator", &["-e"]),
+        ("gnome-terminal", &["--"]),
+        ("konsole", &["-e"]),
+        ("xfce4-terminal", &["-x"]),
+        ("kitty", &[]),
+        ("alacritty", &["-e"]),
+        ("foot", &[]),
+        ("wezterm", &["start", "--"]),
+        ("xterm", &["-e"]),
+    ];
+    for (terminal, flags) in TERMINALS {
+        let started = Command::new(terminal)
+            .args(flags)
+            .arg("ssh")
+            .args(args)
+            .envs(askpass_env(askpass, password))
+            .spawn();
+        match started {
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    let names: Vec<&str> = TERMINALS.iter().map(|(name, _)| *name).collect();
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("no terminal emulator found (tried {})", names.join(", ")),
+    ))
+}
+
+/// macOS: Terminal starts its windows from launchd, without the installer's
+/// environment, so the askpass settings travel in a `.command` script that
+/// Terminal runs. The script is private to the user (0700, in the user's own
+/// temporary folder) and deletes itself before it starts ssh.
+#[cfg(target_os = "macos")]
+fn open_macos(askpass: &std::path::Path, args: &[String], password: &str) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    let path = std::env::temp_dir().join(format!(
+        "nbt-head-unit-{}-{nanos}.command",
+        std::process::id()
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o700)
+        .open(&path)?;
+    let written = file
+        .write_all(command_script(askpass, args, password).as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    let started = written.and_then(|()| {
+        let status = Command::new("open")
+            .args(["-a", "Terminal"])
+            .arg(&path)
+            .status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "open -a Terminal failed ({status})"
+            )))
+        }
+    });
+    if started.is_err() {
+        let _ = std::fs::remove_file(&path);
+    }
+    started
+}
+
+/// The script `open_macos` hands to Terminal: every value single-quoted.
+#[cfg(any(target_os = "macos", test))]
+fn command_script(askpass: &std::path::Path, args: &[String], password: &str) -> String {
+    let mut script = String::from("#!/bin/sh\nrm -f \"$0\"\n");
+    for (name, value) in askpass_env(askpass, password) {
+        script += &format!("export {name}={}\n", shell_quote(&value.to_string_lossy()));
+    }
+    script += "exec ssh";
+    for arg in args {
+        script += " ";
+        script += &shell_quote(arg);
+    }
+    script += "\n";
+    script
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 #[cfg(test)]
@@ -124,5 +235,49 @@ mod tests {
         for port in ["", "0", "70000", "22 ", "2&2"] {
             assert!(ssh_args("10.0.0.1", port, "root").is_none(), "{port}");
         }
+    }
+
+    /// The macOS script, run by sh with a stand-in ssh: the values arrive
+    /// unchanged, quotes and spaces included, and the script deletes itself.
+    #[cfg(unix)]
+    #[test]
+    fn command_script_passes_askpass_and_arguments_and_deletes_itself() {
+        use std::os::unix::fs::PermissionsExt;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("nbt-terminal-test-{nanos}"));
+        std::fs::create_dir(&dir).unwrap();
+        let ssh = dir.join("ssh");
+        std::fs::write(
+            &ssh,
+            "#!/bin/sh\necho \"$SSH_ASKPASS|$SSH_ASKPASS_REQUIRE|$NBT_INSTALLER_ASKPASS_PASSWORD\"\nfor a in \"$@\"; do echo \"[$a]\"; done\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = dir.join("open.command");
+        let askpass =
+            std::path::Path::new("/Applications/NBT Manager Installer.app/Contents/MacOS/it's");
+        let args = ssh_args("169.254.199.119", "22", "root").unwrap();
+        std::fs::write(&script, command_script(askpass, &args, "pa'ss $HOME `x`")).unwrap();
+        let path = format!("{}:/usr/bin:/bin", dir.display());
+        let output = Command::new("sh")
+            .arg(&script)
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        let mut lines = text.lines();
+        assert_eq!(
+            lines.next().unwrap(),
+            format!("{}|force|pa'ss $HOME `x`", askpass.display())
+        );
+        let received: Vec<String> = lines
+            .map(|line| line[1..line.len() - 1].to_owned())
+            .collect();
+        assert_eq!(received, args);
+        assert!(!script.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
