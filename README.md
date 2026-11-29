@@ -284,7 +284,9 @@ the addresses to set.
 ## On a phone
 
 The NBT Manager phone app (`NBTFoundry/mobile-app`, module `car-install`) runs the
-same core over a Wi-Fi ENET adapter; its `scripts/build-installer-core.sh` builds
+same core over a Wi-Fi ENET adapter, or over the ENET cable on a USB Ethernet
+adapter (the app takes the wired network when one is up); its
+`scripts/build-installer-core.sh` builds
 the library from this workspace. By hand, with the Android NDK and `cargo-ndk`
 (`rustup target add aarch64-linux-android`):
 
@@ -308,11 +310,12 @@ same head units and not older. A build without the key takes none.
 A phone cannot rely on routes: the adapter's Wi-Fi has no internet, so Android
 either keeps mobile data as the default network and sends car traffic there, or
 makes the adapter's Wi-Fi the default and loses the internet. The app therefore
-passes `Networks`: the adapter's Wi-Fi handle (`Network.getNetworkHandle()`) and
-addresses, and the mobile-data handle. `net.rs` ties every car socket to the
+passes `Networks`: the car network's handle (`Network.getNetworkHandle()`: the
+adapter's Wi-Fi, or the cable's Ethernet) and addresses, and the mobile-data
+handle. `net.rs` ties every car socket to the
 first with `android_setsocknetwork`, and the activation service's socket to the
 second, resolving its name there with `android_getaddrinfofornetwork`. Gateway
-discovery and the head-unit search then use only the adapter network's addresses.
+discovery and the head-unit search then use only the car network's addresses.
 A computer sets nothing and keeps the system's routes.
 
 ## License

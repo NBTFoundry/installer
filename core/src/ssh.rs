@@ -239,10 +239,11 @@ fn unreachable_address(host: &str) -> Option<String> {
     // A phone cannot add addresses: say what to check instead.
     if crate::net::is_phone() {
         return Some(format!(
-            "{host} is a link-local address, which a phone cannot reach over Wi-Fi, and the head unit \
-             was not found on the adapter's network. Check that the phone is on the Wi-Fi ENET \
-             adapter's Wi-Fi and the adapter is plugged into the car with the ignition on. If SSH \
-             is still off, enable it: the search runs again afterwards."
+            "{host} is a link-local address, which this phone has no address for, and the head unit \
+             was not found on the car's network. Check that the phone is on the Wi-Fi ENET \
+             adapter's Wi-Fi (or on the ENET cable through a USB Ethernet adapter) and the adapter \
+             or cable is plugged into the car with the ignition on. If SSH is still off, enable it: \
+             the search runs again afterwards."
         ));
     }
     Some(format!(

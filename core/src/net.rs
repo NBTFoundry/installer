@@ -21,7 +21,8 @@ use tokio::net::{TcpSocket, TcpStream};
 /// The networks to use on a phone; everything unset on a computer.
 #[derive(Clone, Debug, Default)]
 pub struct Networks {
-    /// The network the car is on (the Wi-Fi ENET adapter's Wi-Fi).
+    /// The network the car is on (the Wi-Fi ENET adapter's Wi-Fi, or the ENET
+    /// cable on a USB Ethernet adapter).
     pub car: Option<u64>,
     /// That network's own IPv4 addresses and netmasks. When set, they replace
     /// the interface list for the gateway search and the head-unit search,

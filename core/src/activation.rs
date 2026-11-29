@@ -71,8 +71,9 @@ fn list(addresses: impl Iterator<Item = Ipv4Addr>) -> String {
 
 /// The search's failure, naming the case a Wi-Fi ENET adapter leaves behind:
 /// the car keeps the address the adapter's DHCP server gave it, outside the
-/// cable's 169.254 network. A phone is always on an adapter and cannot add
-/// addresses, so it is told what to check instead.
+/// cable's 169.254 network. A phone, on the adapter's Wi-Fi or on the cable
+/// through a USB Ethernet adapter, cannot add addresses, so it is told what to
+/// check instead.
 fn no_answer(sources: &[Ipv4Addr], phone: bool) -> String {
     let from = if sources.is_empty() {
         String::new()
@@ -81,9 +82,9 @@ fn no_answer(sources: &[Ipv4Addr], phone: bool) -> String {
     };
     if phone {
         return format!(
-            "No vehicle gateway answered{from}. Check that the phone is on the Wi-Fi ENET adapter's Wi-Fi, \
-             the adapter is plugged into the car and the ignition is on. If you know the gateway's address, \
-             type it under Connection settings."
+            "No vehicle gateway answered{from}. Check that the phone is on the Wi-Fi ENET adapter's Wi-Fi \
+             (or on the ENET cable through a USB Ethernet adapter), the adapter or cable is plugged into the car \
+             and the ignition is on. If you know the gateway's address, type it under Connection settings."
         );
     }
     format!(
