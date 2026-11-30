@@ -3,11 +3,17 @@
 # published NBTFoundry/manager release. Runs hourly, on repository_dispatch
 # (`manager-released`), or manually.
 #
-# With INSTALLER_APP_CLIENT_ID and INSTALLER_APP_KEY configured (a GitHub App
-# with Contents read/write on this repository and bypass permission on the
-# "Release tags" ruleset), it commits on main and pushes the vX.Y.Z tag so
-# release.yml builds and publishes the installers automatically. Without them,
-# it opens a pull request with the verified bump.
+# It commits the verified bump, pushes the vX.Y.Z tag, then main, and
+# release.yml builds and publishes the installers. With its own token, which
+# needs no secret: a tag pushed with it starts no workflow, so it starts
+# release.yml on the tag itself. That takes a "Release tags" ruleset that lets
+# new v* tags be created (moving and deleting them stays refused). With
+# INSTALLER_APP_CLIENT_ID and INSTALLER_APP_KEY configured (a GitHub App with
+# Contents read/write on this repository and bypass permission on the
+# ruleset), it pushes as that App instead, and the tag starts release.yml.
+# When the tag is refused, it opens a pull request with the bump instead
+# (Settings, Actions, "Allow GitHub Actions to create pull requests"): merge
+# it and tag vX.Y.Z by hand.
 name: Track NBT Manager
 
 on:
@@ -25,6 +31,7 @@ on:
 permissions:
   contents: write
   pull-requests: write
+  actions: write # starts release.yml on the tag it pushed
 
 concurrency:
   group: track-manager
@@ -56,9 +63,11 @@ jobs:
           private-key: ${{ secrets.INSTALLER_APP_KEY }}
           repositories: ${{ github.event.repository.name }}
 
+      # No credentials in the checkout: the tests below build and run
+      # third-party crates. The push step names its token itself.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          token: ${{ steps.app_token.outputs.token || github.token }}
+          persist-credentials: false
 
       - name: Install Linux window system libraries
         run: |
@@ -86,25 +95,42 @@ jobs:
         if: ${{ steps.track.outputs.changed == 'true' }}
         env:
           GH_TOKEN: ${{ steps.app_token.outputs.token || github.token }}
-          CAN_TAG: ${{ steps.app_token.outputs.token != '' }}
+          AS_APP: ${{ steps.app_token.outputs.token != '' }}
           MANAGER_VERSION: ${{ steps.track.outputs.manager_version }}
           INSTALLER_VERSION: ${{ steps.track.outputs.installer_version }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # The token for this step's pushes only, never written to .git/config.
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          push() { git -c "http.https://github.com/.extraheader=$auth" push "$@"; }
           msg="Installer $INSTALLER_VERSION: NBT Manager $MANAGER_VERSION inside"
+          tag="v$INSTALLER_VERSION"
           git add release/manager.env Cargo.toml core/Cargo.toml mobile/Cargo.toml Cargo.lock
           git commit -m "$msg"
-          if [[ "$CAN_TAG" == "true" ]]; then
-            git push origin HEAD:main
-            git tag -a "v$INSTALLER_VERSION" -m "$msg"
-            git push origin "v$INSTALLER_VERSION"
-          else
-            branch="track-manager/v$MANAGER_VERSION"
-            git push --force-with-lease origin "HEAD:refs/heads/$branch"
-            if ! gh pr view "$branch" >/dev/null 2>&1; then
-              gh pr create --base main --head "$branch" \
-                --title "$msg" \
-                --body "Updates \`release/manager.env\` to NBT Manager $MANAGER_VERSION and bumps the installer to $INSTALLER_VERSION. Merge and tag \`v$INSTALLER_VERSION\` to publish the installers (or configure \`INSTALLER_APP_CLIENT_ID\` and \`INSTALLER_APP_KEY\` to automate tagging)."
+          git tag -a "$tag" -m "$msg"
+          # The tag first: when the ruleset refuses it, main is left as it is
+          # and the bump goes to a pull request.
+          if push origin "$tag"; then
+            push origin HEAD:main
+            if [[ "$AS_APP" != "true" ]]; then
+              gh workflow run release.yml --ref "$tag"
             fi
+            echo "Pushed $tag; release.yml builds and publishes it." >>"$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "::warning::$tag was refused (the Release tags ruleset): opening a pull request instead"
+          branch="track-manager/v$MANAGER_VERSION"
+          # Pushed again only when the bump differs from what the branch holds.
+          if git -c "http.https://github.com/.extraheader=$auth" fetch origin \
+               "+refs/heads/$branch:refs/remotes/origin/$branch" 2>/dev/null &&
+             git diff --quiet "origin/$branch" HEAD; then
+            echo "Branch $branch already holds this bump."
+          else
+            push --force origin "HEAD:refs/heads/$branch"
+          fi
+          if ! gh pr view "$branch" >/dev/null 2>&1; then
+            gh pr create --base main --head "$branch" \
+              --title "$msg" \
+              --body "Updates \`release/manager.env\` to NBT Manager $MANAGER_VERSION and bumps the installer to $INSTALLER_VERSION. Merge and tag \`$tag\` to publish the installers."
           fi
