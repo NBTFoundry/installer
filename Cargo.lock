@@ -2232,7 +2232,7 @@ dependencies = [
 
 [[package]]
 name = "nbt-installer-core"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "futures-util",
  "if-addrs",
@@ -2241,15 +2241,18 @@ dependencies = [
  "rsa 0.9.10",
  "russh",
  "rustls",
+ "serde_json",
  "sha2 0.10.9",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
+ "webpki-roots 1.0.11",
  "zeroize",
 ]
 
 [[package]]
 name = "nbt-installer-mobile"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "nbt-installer-core",
  "tokio",
@@ -2259,7 +2262,7 @@ dependencies = [
 
 [[package]]
 name = "nbt-manager-installer"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "directories",
  "eframe",

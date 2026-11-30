@@ -2,7 +2,7 @@
 [package]
 license = "MPL-2.0"
 name = "nbt-installer-core"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 publish = false
 description = "The installer's SSH, gateway search, activation relay and embedded release, shared by the Windows installer and the phone app."
@@ -23,6 +23,16 @@ tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros", "io-
 tokio-tungstenite = { version = "=0.30.0", features = ["rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 zeroize = "1"
+# Only for `fetch` (the desktop installer's download of a newer release); all
+# three are already built for the activation relay's WebSocket.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
+webpki-roots = { version = "1", optional = true }
+serde_json = { version = "1", optional = true }
+
+[features]
+# Looking up and downloading a newer NBT Manager release (core/src/fetch.rs).
+# The phone app downloads its own and leaves this off.
+fetch = ["dep:tokio-rustls", "dep:webpki-roots", "dep:serde_json"]
 
 [target.'cfg(target_os = "android")'.dependencies]
 libc = "0.2"

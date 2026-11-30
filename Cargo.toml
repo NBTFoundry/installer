@@ -2,7 +2,7 @@
 [package]
 license = "GPL-3.0-or-later"
 name = "nbt-manager-installer"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 publish = false
 
@@ -10,7 +10,7 @@ publish = false
 members = ["core", "mobile"]
 
 [dependencies]
-nbt-installer-core = { path = "core" }
+nbt-installer-core = { path = "core", features = ["fetch"] }
 directories = "6"
 eframe = { version = "=0.37.0", default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "x11"] }
 tokio = { version = "1", features = ["sync"] }

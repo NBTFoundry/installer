@@ -37,8 +37,8 @@ Part of [NBTFoundry](https://github.com/NBTFoundry):
 Not affiliated with or endorsed by BMW AG or BlackBerry Limited. BMW, iDrive and
 NBT are trademarks of BMW AG; QNX is a trademark of BlackBerry Limited.
 
-- **Install** verifies and streams the bundled signed release, provisions the
-  manager and registers its iDrive plugin.
+- **Install** verifies and streams the bundled signed release, or a newer one
+  it downloaded, provisions the manager and registers its iDrive plugin.
 - **Update** stages a signed release on an existing installation with the
   release's own launcher, whatever launcher is installed. The update is confirmed
   once the manager GUI and worker stay healthy for 30 seconds.
@@ -78,7 +78,7 @@ The workspace has three crates:
 
 | Crate | Path | Contents |
 | --- | --- | --- |
-| `nbt-installer-core` | `core/` | Everything but the window: the SSH session with Install, Update and the test tools, gateway discovery, the activation relay, the head-unit search, and the signed release and test application embedded at build time (`core/build.rs`, `core/src/bundle.rs`). Every socket is opened through `core/src/net.rs`. |
+| `nbt-installer-core` | `core/` | Everything but the window: the SSH session with Install, Update and the test tools, gateway discovery, the activation relay, the head-unit search, and the signed release and test application embedded at build time (`core/build.rs`, `core/src/bundle.rs`). Feature `fetch` (`core/src/fetch.rs`, the desktop installer only): looking up and downloading a newer release. Every socket is opened through `core/src/net.rs`. |
 | `nbt-manager-installer` | `.` | The egui window and the terminal launcher. |
 | `nbt-installer-mobile` (library `nbt_installer`) | `mobile/` | The core for the phone app through UniFFI: a `Session` with a `Listener` for events; `confirm_activation`, `install`, `update`, `tool` and `disconnect` act on it. `install_file` and `update_file` send a release the app downloaded instead of the embedded one. |
 
@@ -129,6 +129,16 @@ application. A new manager release: raise both pins, bump the version, tag
 (or run `tools/track_manager.py` / `.github/workflows/track-manager.yml`).
 
 ## Install and Update
+
+Both send the NBT Manager release inside the installer, named under the
+buttons. **Check for a newer one** asks the online catalog
+(`nbtfoundry.github.io/catalog.json`) for a newer stable release and downloads
+it from NBT Manager's GitHub releases into the installer's data folder: one
+file, replaced by the next download and found again at the next start. A
+`.nbtr` file dropped on the window, or given as the program's argument, is
+taken the same way, for a computer without internet. Either is used only when
+it verifies with the built-in key, is for the same head units and is not older
+than the release inside. Nothing goes online before the button is pressed.
 
 Install takes five steps, the same every time:
 

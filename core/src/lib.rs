@@ -13,6 +13,8 @@ pub mod bench;
 pub mod bundle;
 pub mod collect;
 pub mod discovery;
+#[cfg(feature = "fetch")]
+pub mod fetch;
 pub mod net;
 pub mod relay_codec;
 pub mod release;

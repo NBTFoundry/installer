@@ -5,11 +5,17 @@ mod licenses;
 mod terminal;
 
 use nbt_installer_core::{
-    DEFAULT_HOST, DEFAULT_PASSWORD, DEFAULT_PORT, DEFAULT_USER, activation, bench, bundle, ssh,
+    DEFAULT_HOST, DEFAULT_PASSWORD, DEFAULT_PORT, DEFAULT_USER, activation, bench, bundle, fetch,
+    ssh,
 };
 
 use eframe::egui::{self, FontId, RichText};
-use std::{io::Write as _, sync::mpsc, time::Duration};
+use std::{
+    io::Write as _,
+    path::{Path, PathBuf},
+    sync::mpsc,
+    time::Duration,
+};
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
 use zeroize::Zeroizing;
 
@@ -41,6 +47,12 @@ struct App {
     connected: bool,
     target: bool,
     bundle: Option<bundle::Bundle>,
+    /// Where a downloaded release is kept; none in tests.
+    releases: Option<PathBuf>,
+    /// The look-up and download of a newer release, while it runs.
+    fetching: Option<mpsc::Receiver<fetch::Event>>,
+    /// Bytes downloaded and to download.
+    fetched: (usize, usize),
     updating: bool,
     /// The current operation's step: index from 0, step count and label.
     phase: Option<(usize, usize, String)>,
@@ -94,6 +106,9 @@ impl Default for App {
             connected: false,
             target: false,
             bundle,
+            releases: None,
+            fetching: None,
+            fetched: (0, 0),
             updating: false,
             phase: None,
             progress: (0, 0),
@@ -109,6 +124,106 @@ impl Default for App {
 }
 
 impl App {
+    /// The installer as started: with the release an earlier download left in
+    /// `releases`, then the release file given on the command line.
+    fn started(releases: Option<PathBuf>, file: Option<PathBuf>) -> Self {
+        let mut app = Self::default();
+        if let Some(kept) = releases.as_deref().and_then(fetch::kept) {
+            app.log(format!(
+                "Using the release downloaded earlier: NBT Manager {}.",
+                kept.version
+            ));
+            app.bundle = Some(kept);
+        }
+        app.releases = releases;
+        if let Some(file) = file {
+            app.take_file(&file);
+        }
+        app
+    }
+
+    /// Install and Update send the release in `path` from now on, when it is
+    /// a signed NBT Manager release this installer may send.
+    fn take_file(&mut self, path: &Path) {
+        match bundle::supplied_file(path) {
+            Some(taken) => {
+                self.log(format!(
+                    "Install and Update now send NBT Manager {} (sequence {}), from {}.",
+                    taken.version,
+                    taken.sequence,
+                    path.display()
+                ));
+                self.bundle = Some(taken);
+            }
+            None if !bundle::takes_files() => {
+                self.log("This development build has no key to check a release file with.")
+            }
+            None => self.log(format!(
+                "{} cannot be used: it is not a signed NBT Manager release for these head units, or it is older than the one in this installer.",
+                path.display()
+            )),
+        }
+    }
+
+    /// Looks online for a newer NBT Manager release and downloads it.
+    fn fetch(&mut self) {
+        let Some(folder) = self.releases.clone() else {
+            self.log("Cannot find a folder to keep a downloaded release in.");
+            return;
+        };
+        let (have, compatibility) = match &self.bundle {
+            Some(bundle) => (bundle.sequence, bundle.compatibility.clone()),
+            None => (0, DEFAULT_COMPATIBILITY.to_owned()),
+        };
+        let (send, receive) = mpsc::channel();
+        fetch::start(have, compatibility, folder, send);
+        self.fetching = Some(receive);
+        self.fetched = (0, 0);
+        self.log("Looking for a newer NBT Manager release online…");
+    }
+
+    fn poll_fetch(&mut self) {
+        let mut events = Vec::new();
+        if let Some(receiver) = &self.fetching {
+            loop {
+                match receiver.try_recv() {
+                    Ok(event) => events.push(event),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.fetching = None;
+                        break;
+                    }
+                }
+            }
+        }
+        let sends = match &self.bundle {
+            Some(bundle) => format!("Install and Update send NBT Manager {}.", bundle.version),
+            None => "There is no release to install yet.".to_owned(),
+        };
+        for event in events {
+            match event {
+                fetch::Event::Newest => self.log(format!("Nothing newer is published. {sends}")),
+                fetch::Event::Downloading { version, size: bytes } => {
+                    self.fetched = (0, bytes);
+                    self.log(format!("Downloading NBT Manager {version} ({})…", size(bytes)));
+                }
+                fetch::Event::Progress { got, total } => self.fetched = (got, total),
+                fetch::Event::Ready { path, .. } => self.take_file(&path),
+                fetch::Event::Failed(error) => self.log(format!(
+                    "{} {sends}",
+                    match error {
+                        fetch::Error::Offline =>
+                            "Could not reach the release list: this computer needs an internet connection, which the ENET cable alone does not give.",
+                        fetch::Error::Catalog => "The release list could not be read; try again later.",
+                        fetch::Error::Download =>
+                            "The download broke off or did not match its checksum; try again.",
+                        fetch::Error::Disk => "The download could not be saved on this computer.",
+                    }
+                )),
+            }
+        }
+    }
+
     fn log(&mut self, message: impl Into<String>) {
         self.push(false, message.into());
     }
@@ -404,8 +519,24 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll();
+        self.poll_fetch();
+        // A release file dropped on the window.
+        let dropped = ui.ctx().input(|input| {
+            input
+                .raw
+                .dropped_files
+                .first()
+                .map(|file| file.path().to_owned())
+        });
+        if let Some(path) = dropped {
+            if self.updating || self.fetching.is_some() {
+                self.log("Drop the release file again once the current operation has finished.");
+            } else {
+                self.take_file(&path);
+            }
+        }
         self.licenses.show(ui.ctx());
-        if self.receiver.is_some() {
+        if self.receiver.is_some() || self.fetching.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
         egui::CentralPanel::default().show(ui, |ui| {
@@ -496,6 +627,30 @@ impl eframe::App for App {
                 }
                 if self.receiver.is_some() && !self.connected {
                     ui.spinner();
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(match &self.bundle {
+                    Some(bundle) => format!("Sends NBT Manager {}.", bundle.version),
+                    None => "No NBT Manager release in this build.".to_owned(),
+                });
+                if ui
+                    .add_enabled(
+                        bundle::takes_files() && self.fetching.is_none() && !self.updating,
+                        egui::Button::new("Check for a newer one"),
+                    )
+                    .on_hover_text("Looks up the newest NBT Manager release online and downloads it for Install and Update. This computer needs an internet connection; nothing is sent to the car. A release file (.nbtr) dropped on this window is taken too.")
+                    .on_disabled_hover_text("Not during an operation, and not in a build without the manager's key.")
+                    .clicked()
+                {
+                    self.fetch();
+                }
+                if self.fetching.is_some() {
+                    ui.spinner();
+                    let (got, total) = self.fetched;
+                    if total > 0 {
+                        ui.label(format!("{} of {}", size(got), size(total)));
+                    }
                 }
             });
             let tools = self.connected && self.target && !self.updating;
@@ -700,6 +855,15 @@ fn parse_gateway(text: &str) -> Option<Option<std::net::Ipv4Addr>> {
     usable.then_some(Some(ip))
 }
 
+/// The head units a build without a release looks up releases for.
+const DEFAULT_COMPATIBILITY: &str = "nbt-evo-dev";
+
+/* Where a downloaded release is kept: the app's own data folder. */
+fn releases_folder() -> Option<PathBuf> {
+    directories::ProjectDirs::from("net", "nbt-manager", "installer")
+        .map(|dirs| dirs.data_local_dir().join("releases"))
+}
+
 /// A byte count for people: KB below one megabyte, else MB.
 fn size(bytes: usize) -> String {
     if bytes < 1024 * 1024 {
@@ -724,7 +888,11 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "NBT Manager Installer",
         options,
-        Box::new(|_| Ok(Box::<App>::default())),
+        Box::new(|_| {
+            // A release file dropped on the program's icon is its argument.
+            let file = std::env::args_os().nth(1).map(PathBuf::from);
+            Ok(Box::new(App::started(releases_folder(), file)))
+        }),
     )
 }
 
@@ -751,6 +919,29 @@ mod tests {
         ] {
             assert_eq!(parse_gateway(bad), None, "{bad}");
         }
+    }
+
+    /// The real catalog, with internet, in a build that embeds an older
+    /// release than the newest published one:
+    /// `cargo test live_newer_release -- --ignored`.
+    #[test]
+    #[ignore]
+    fn live_newer_release_is_downloaded_taken_and_kept() {
+        let folder = std::env::temp_dir().join(format!("nbt-releases-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let mut app = App::started(Some(folder.clone()), None);
+        let embedded = app.bundle.as_ref().expect("an embedded release").sequence;
+        app.fetch();
+        while app.fetching.is_some() {
+            app.poll_fetch();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let taken = app.bundle.as_ref().unwrap().sequence;
+        assert!(taken > embedded, "{}", app.log_text());
+        // The next start finds it again.
+        let again = App::started(Some(folder.clone()), None);
+        assert_eq!(again.bundle.as_ref().unwrap().sequence, taken);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

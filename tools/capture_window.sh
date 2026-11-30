@@ -38,7 +38,7 @@ app=$!
 sleep 4
 xwd -root -silent -display ":$number" >"$work/screen.xwd"
 
-w=700 h=232 border=12
+w=700 h=260 border=12
 magick "xwd:$work/screen.xwd" -crop "${w}x${h}+0+0" +repage \
   -bordercolor "#171b22" -border "$border" \
   \( -size "$((w + 2 * border))x$((h + 2 * border))" xc:none -fill white \

@@ -7,7 +7,7 @@ use crate::{release, ssh};
 use std::{fs, io::Read, path::Path, sync::Mutex};
 
 /// The largest release read from a file: what `build.rs` accepts to embed.
-const MAX_RELEASE: u64 = 128 * 1024 * 1024 + 4112 + 384;
+pub(crate) const MAX_RELEASE: u64 = 128 * 1024 * 1024 + 4112 + 384;
 
 /// A verified manager release: the embedded one, or one supplied at run time.
 pub struct Bundle {
