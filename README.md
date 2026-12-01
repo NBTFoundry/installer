@@ -37,8 +37,9 @@ Part of [NBTFoundry](https://github.com/NBTFoundry):
 Not affiliated with or endorsed by BMW AG or BlackBerry Limited. BMW, iDrive and
 NBT are trademarks of BMW AG; QNX is a trademark of BlackBerry Limited.
 
-- **Install** verifies and streams the bundled signed release, or a newer one
-  it downloaded, provisions the manager and registers its iDrive plugin.
+- **Install** verifies and streams the signed release it downloaded at start
+  (the newest, betas included unless unticked), provisions the manager and
+  registers its iDrive plugin.
 - **Update** stages a signed release on an existing installation with the
   release's own launcher, whatever launcher is installed. The update is confirmed
   once the manager GUI and worker stay healthy for 30 seconds.
@@ -61,8 +62,9 @@ flowchart LR
 ## Download
 
 [Releases](https://github.com/NBTFoundry/installer/releases): Windows (64-bit),
-macOS (Apple silicon and Intel) and Linux (64-bit), each with the NBT Manager
-release named in its notes. The programs are not signed by a publisher:
+macOS (Apple silicon and Intel) and Linux (64-bit). They carry no NBT Manager
+release: they download the newest at start, so the computer needs internet
+(Wi-Fi beside the ENET cable). The programs are not signed by a publisher:
 Windows and macOS ask to confirm the first start.
 
 ## Build and test
@@ -78,9 +80,9 @@ The workspace has three crates:
 
 | Crate | Path | Contents |
 | --- | --- | --- |
-| `nbt-installer-core` | `core/` | Everything but the window: the SSH session with Install, Update and the test tools, gateway discovery, the activation relay, the head-unit search, and the signed release and test application embedded at build time (`core/build.rs`, `core/src/bundle.rs`). Feature `fetch` (`core/src/fetch.rs`, the desktop installer only): looking up and downloading a newer release. Every socket is opened through `core/src/net.rs`. |
+| `nbt-installer-core` | `core/` | Everything but the window: the SSH session with Install, Update and the test tools, gateway discovery, the activation relay, the head-unit search, and the release and test application a test kit embeds at build time (`core/build.rs`, `core/src/bundle.rs`). Feature `fetch` (`core/src/fetch.rs`, the desktop installer only): looking up and downloading the release from the online catalog. Every socket is opened through `core/src/net.rs`. |
 | `nbt-manager-installer` | `.` | The egui window and the terminal launcher. |
-| `nbt-installer-mobile` (library `nbt_installer`) | `mobile/` | The core for the phone app through UniFFI: a `Session` with a `Listener` for events; `confirm_activation`, `install`, `update`, `tool` and `disconnect` act on it. `install_file` and `update_file` send a release the app downloaded instead of the embedded one. |
+| `nbt-installer-mobile` (library `nbt_installer`) | `mobile/` | The core for the phone app through UniFFI: a `Session` with a `Listener` for events; `confirm_activation`, `install`, `update`, `tool` and `disconnect` act on it. `install_file` and `update_file` send a release the app downloaded. |
 
 `core/src/release.rs` is tested against packages made by NBT Manager's own
 packer (`core/tests/fixtures/release/`). After a change to the release format,
@@ -105,40 +107,48 @@ test release fixture bundled (into `target/capture`) and renders
 
 ## Release builds
 
-A release build embeds the signed manager release and its trusted public key; the
-private key stays on the signing workstation. The build rejects an invalid
-release, and the application verifies the embedded release again at start:
+A release build carries the manager's public key and no release; the private
+key stays on the signing workstation:
 
 ```sh
-NBT_MANAGER_RELEASE=/path/to/manager.nbtr \
-  NBT_MANAGER_PUBLIC_KEY=/path/to/manager-public.pem cargo build --release --locked
+NBT_MANAGER_PUBLIC_KEY=release/manager-public.pem cargo build --release --locked
 ```
 
-From the manager repository, `make release installer-release` builds and signs
-the release and then this application (`NBT_INSTALLER_DIR`, default
+A test kit also embeds a release (`NBT_MANAGER_RELEASE=/path/to/manager.nbtr`):
+the build rejects an invalid one, the application verifies it again at start,
+goes online only when asked and then takes only a newer release. From the
+manager repository, `make release installer-release` builds and signs the
+release and then this application (`NBT_INSTALLER_DIR`, default
 `../installer`). A test application can be embedded too: `NBT_TEST_APP_PACKAGE`,
 `NBT_TEST_APP_KEY` and `NBT_TEST_APP_COMPAT`, all three or none. Development
-builds may omit everything and report that no release is bundled. The key
-without a release is the phone app's store build ([On a phone](#on-a-phone)).
+builds may omit everything and report that no release is bundled. The phone
+app's store build is the key alone too ([On a phone](#on-a-phone)).
 
 **Published downloads** come from a `vX.Y.Z` tag (the version in `Cargo.toml`):
-`.github/workflows/release.yml` runs `tools/release_build.sh` per platform with
-the public manager release pinned in `release/manager.env` (version and
-SHA-256), checked against `release/manager-public.pem`. They carry no test
-application. A new manager release: raise both pins, bump the version, tag
-(or run `tools/track_manager.py` / `.github/workflows/track-manager.yml`).
+`.github/workflows/release.yml` runs `tools/release_build.sh` per platform, with
+`release/manager-public.pem` and no release or test application. A manager
+release needs no new installer.
 
 ## Install and Update
 
-Both send the NBT Manager release inside the installer, named under the
-buttons. **Check for a newer one** asks the online catalog
-(`nbtfoundry.github.io/catalog.json`) for a newer stable release and downloads
-it from NBT Manager's GitHub releases into the installer's data folder: one
-file, replaced by the next download and found again at the next start. A
-`.nbtr` file dropped on the window, or given as the program's argument, is
-taken the same way, for a computer without internet. Either is used only when
-it verifies with the built-in key, is for the same head units and is not older
-than the release inside. Nothing goes online before the button is pressed.
+Both send the NBT Manager release named under the buttons, and wait while a
+download runs.
+
+- **At start** the installer reads the online catalog
+  (`nbtfoundry.github.io/catalog.json`, as the phone app does), picks the
+  newest release for NBT Evo head units and downloads it from NBT Manager's
+  GitHub releases, checked against the catalog's size and SHA-256, into its
+  data folder: one file, replaced by the next download, used offline at the
+  next start.
+- **Beta releases** (on by default) includes pre-releases. Unticked: the
+  newest stable release, even an older one than kept; kept for the next start.
+  Update still refuses a release older than any the car has run.
+- **Check online** looks again.
+- **A `.nbtr` file** dropped on the window, or given as the program's argument,
+  is taken instead, for a computer without internet.
+
+Each is used only when it verifies with the built-in key (beside a kit's
+embedded release: for the same head units and not older).
 
 Install takes five steps, the same every time:
 

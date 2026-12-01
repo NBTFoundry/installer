@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Builds the downloadable installer for one platform, with the NBT Manager
-# release pinned in release/manager.env: fetched from its GitHub release and
-# checked against the SHA-256 there; core/build.rs then checks its signature
-# against release/manager-public.pem. Used by .github/workflows/release.yml.
+# Builds the downloadable installer for one platform. It carries no NBT
+# Manager release, only release/manager-public.pem: it downloads the release
+# at start (core/src/fetch.rs) and checks it with that key. Used by
+# .github/workflows/release.yml.
 #
 #   tools/release_build.sh linux-x64|windows-x64|macos OUT_DIR
 #
@@ -15,21 +15,15 @@ platform=${1:?platform}
 mkdir -p "${2:?output folder}"
 out=$(cd "$2" && pwd)
 root=$(cd "$(dirname "$0")/.." && pwd)
-# shellcheck source=../release/manager.env
-source "$root/release/manager.env"
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$root/Cargo.toml" | head -n 1)
 target_dir=${CARGO_TARGET_DIR:-$root/target}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-sha256() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
-
-release="$work/nbt-manager-$MANAGER_VERSION.nbtr"
-curl -fsSL --retry 3 -o "$release" \
-  "https://github.com/NBTFoundry/manager/releases/download/v$MANAGER_VERSION/nbt-manager-$MANAGER_VERSION.nbtr"
-[[ "$(sha256 "$release")" == "$MANAGER_SHA256" ]] \
-  || { echo "release_build.sh: the manager release does not match release/manager.env" >&2; exit 1; }
-export NBT_MANAGER_RELEASE="$release" NBT_MANAGER_PUBLIC_KEY="$root/release/manager-public.pem"
+# The key alone: a release embedded from the environment would stop the
+# download at start.
+unset NBT_MANAGER_RELEASE NBT_TEST_APP_PACKAGE NBT_TEST_APP_KEY NBT_TEST_APP_COMPAT
+export NBT_MANAGER_PUBLIC_KEY="$root/release/manager-public.pem"
 
 name="nbt-manager-installer-$version"
 stage="$work/$name"

@@ -2,7 +2,7 @@
 [package]
 license = "MPL-2.0"
 name = "nbt-installer-core"
-version = "0.4.17"
+version = "0.5.0"
 edition = "2024"
 publish = false
 description = "The installer's SSH, gateway search, activation relay and embedded release, shared by the Windows installer and the phone app."

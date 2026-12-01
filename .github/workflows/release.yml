@@ -1,8 +1,8 @@
 # Downloadable installers from a vMAJOR.MINOR.PATCH tag (the version in
-# Cargo.toml): Windows, macOS (universal) and Linux, each carrying the NBT
-# Manager release pinned in release/manager.env (tools/release_build.sh). No
-# secret: the manager release is already signed and is checked against
-# release/manager-public.pem. Run by hand, it builds without publishing.
+# Cargo.toml): Windows, macOS (universal) and Linux (tools/release_build.sh).
+# They carry no NBT Manager release: each downloads the newest at start and
+# checks it against release/manager-public.pem, so a manager release needs no
+# new installer. No secret. Run by hand, it builds without publishing.
 name: Release
 
 on:
@@ -21,7 +21,6 @@ jobs:
     timeout-minutes: 5
     outputs:
       version: ${{ steps.meta.outputs.version }}
-      manager: ${{ steps.meta.outputs.manager }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -33,9 +32,7 @@ jobs:
           if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
             echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $version"; exit 1
           fi
-          source release/manager.env
           echo "version=$version" >>"$GITHUB_OUTPUT"
-          echo "manager=$MANAGER_VERSION" >>"$GITHUB_OUTPUT"
 
   build:
     needs: meta
@@ -104,13 +101,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.meta.outputs.version }}
-          MANAGER: ${{ needs.meta.outputs.manager }}
         run: |
           name="nbt-manager-installer-$VERSION"
           files=("$name-windows-x64.zip" "$name-macos.zip" "$name-linux-x64.tar.gz")
           (cd dist && sha256sum "${files[@]}" >SHA256SUMS)
           cat >notes.md <<EOF
-          NBT Manager Installer $VERSION, carrying [NBT Manager $MANAGER](https://github.com/NBTFoundry/manager/releases/tag/v$MANAGER). Built from $GITHUB_SHA by [this workflow run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID).
+          NBT Manager Installer $VERSION. It downloads the newest [NBT Manager release](https://github.com/NBTFoundry/manager/releases) when it starts, betas included unless you untick **Beta releases**, so the computer needs an internet connection. Built from $GITHUB_SHA by [this workflow run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID).
 
           | Download | For |
           | --- | --- |

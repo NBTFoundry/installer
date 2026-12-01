@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The signed manager release and the test application embedded at build time
-//! (`build.rs`), verified again when they are loaded, and a newer release
-//! supplied at run time (the phone app's download), verified with the same key.
+//! (`build.rs`, test kits only), verified again when they are loaded, and a
+//! release supplied at run time (the download of a published installer or of
+//! the phone app), verified with the same key.
 
 use crate::{release, ssh};
 use std::{fs, io::Read, path::Path, sync::Mutex};
@@ -50,10 +51,12 @@ static TEST_COMPAT: &str = include_str!(concat!(env!("OUT_DIR"), "/testapp.compa
 /// log saying which.
 pub fn load() -> (Option<Bundle>, String) {
     if RELEASE.is_empty() {
-        return (
-            None,
-            "No manager release is bundled in this development build.".into(),
-        );
+        let message = if KEY.is_empty() {
+            "No manager release is bundled in this development build."
+        } else {
+            "NBT Manager is not built into this installer: it is downloaded, or taken from a release file."
+        };
+        return (None, message.into());
     }
     match release::verify(RELEASE, KEY, None) {
         Ok(verified) => {
@@ -208,7 +211,7 @@ mod tests {
         let (bundle, message) = load();
         if RELEASE.is_empty() {
             assert!(bundle.is_none());
-            assert!(message.contains("development build"));
+            assert_eq!(message.contains("development build"), KEY.is_empty());
         } else {
             assert!(bundle.is_some(), "{message}");
         }
