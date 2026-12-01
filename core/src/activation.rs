@@ -83,7 +83,7 @@ fn no_answer(sources: &[Ipv4Addr], phone: bool) -> String {
     if phone {
         return format!(
             "No vehicle gateway answered{from}. Check that the phone is on the Wi-Fi ENET adapter's Wi-Fi \
-             (or on the ENET cable through a USB Ethernet adapter), the adapter or cable is plugged into the car \
+             (or on the ENET cable through a USB Ethernet adapter, with Ethernet sharing on), the adapter or cable is plugged into the car \
              and the ignition is on. If you know the gateway's address, type it under Connection settings."
         );
     }

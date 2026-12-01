@@ -22,7 +22,10 @@ use tokio::net::{TcpSocket, TcpStream};
 #[derive(Clone, Debug, Default)]
 pub struct Networks {
     /// The network the car is on (the Wi-Fi ENET adapter's Wi-Fi, or the ENET
-    /// cable on a USB Ethernet adapter).
+    /// cable on a USB Ethernet adapter). `None` with `car_addresses` set: the
+    /// phone shares its Ethernet with the cable (tethering), which is no
+    /// network of Android's, so sockets follow the routing table, which
+    /// reaches the shared subnet.
     pub car: Option<u64>,
     /// That network's own IPv4 addresses and netmasks. When set, they replace
     /// the interface list for the gateway search and the head-unit search,
@@ -47,7 +50,11 @@ pub fn configure(networks: Networks) {
 
 /// Whether a phone configured the car's network (the phone app always does).
 pub fn is_phone() -> bool {
-    networks().car.is_some()
+    phone(&networks())
+}
+
+fn phone(networks: &Networks) -> bool {
+    networks.car.is_some() || networks.car_addresses.is_some()
 }
 
 fn networks() -> Networks {
@@ -233,6 +240,22 @@ mod android {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_ethernet_is_a_phone_without_a_network() {
+        assert!(!phone(&Networks::default()));
+        assert!(phone(&Networks {
+            car: Some(7),
+            ..Networks::default()
+        }));
+        assert!(phone(&Networks {
+            car_addresses: Some(vec![(
+                Ipv4Addr::new(192, 168, 49, 1),
+                Ipv4Addr::new(255, 255, 255, 0)
+            )]),
+            ..Networks::default()
+        }));
+    }
 
     #[tokio::test]
     async fn sockets_open_without_networks_configured() {

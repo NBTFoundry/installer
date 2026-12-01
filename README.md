@@ -320,7 +320,9 @@ the addresses to set.
 
 The NBT Manager phone app (`NBTFoundry/mobile-app`, module `car-install`) runs the
 same core over a Wi-Fi ENET adapter, or over the ENET cable on a USB Ethernet
-adapter (the app takes the wired network when one is up); its
+adapter with the phone's Ethernet sharing (tethering) on: the car has no DHCP
+server and Android takes no link-local address, so the phone serves the
+addresses and the car's modules take theirs from it; its
 `scripts/build-installer-core.sh` builds
 the library from this workspace. By hand, with the Android NDK and `cargo-ndk`
 (`rustup target add aarch64-linux-android`):

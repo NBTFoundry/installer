@@ -112,7 +112,9 @@ pub struct Address {
 }
 
 /// Android network handles (`Network.getNetworkHandle()`): the Wi-Fi ENET
-/// adapter's Wi-Fi for the car, mobile data for the activation service.
+/// adapter's Wi-Fi or the USB Ethernet cable for the car, mobile data for the
+/// activation service. No car network with addresses: the phone shares its
+/// Ethernet with the cable (tethering), reached through the routing table.
 #[derive(uniffi::Record)]
 pub struct Networks {
     pub car: Option<u64>,

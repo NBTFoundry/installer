@@ -241,7 +241,7 @@ fn unreachable_address(host: &str) -> Option<String> {
         return Some(format!(
             "{host} is a link-local address, which this phone has no address for, and the head unit \
              was not found on the car's network. Check that the phone is on the Wi-Fi ENET \
-             adapter's Wi-Fi (or on the ENET cable through a USB Ethernet adapter) and the adapter \
+             adapter's Wi-Fi (or on the ENET cable through a USB Ethernet adapter, with Ethernet sharing on) and the adapter \
              or cable is plugged into the car with the ignition on. If SSH is still off, enable it: \
              the search runs again afterwards."
         ));
