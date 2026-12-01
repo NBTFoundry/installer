@@ -54,8 +54,12 @@ struct App {
     /// Offer betas: the newest release, whatever it is. On unless the user
     /// opted out (kept in `data`).
     betas: bool,
-    /// The installer's data folder: the downloaded release and the beta
-    /// choice; none in tests.
+    /// The version the user chose instead of the newest (kept in `data`).
+    version: Option<String>,
+    /// The releases the catalog offered at the last look-up, newest first.
+    listed: Vec<fetch::Offer>,
+    /// The installer's data folder: the downloaded release and the user's
+    /// choices; none in tests.
     data: Option<PathBuf>,
     /// The look-up and download of a release, while it runs.
     fetching: Option<mpsc::Receiver<fetch::Event>>,
@@ -117,6 +121,8 @@ impl Default for App {
             bundle,
             beta: false,
             betas: true,
+            version: None,
+            listed: Vec::new(),
             data: None,
             fetching: None,
             fetched: (0, 0),
@@ -138,12 +144,19 @@ impl App {
     /// The installer as started, with its data folder `data`: the release an
     /// earlier download left there, then the release file given on the
     /// command line. Without a release built in, and without a file, it looks
-    /// up the newest release online at once.
+    /// up the chosen or newest release online at once.
     fn started(data: Option<PathBuf>, file: Option<PathBuf>) -> Self {
-        let mut app = Self::default();
-        app.betas = !data
-            .as_deref()
-            .is_some_and(|folder| folder.join(STABLE_ONLY).exists());
+        let mut app = Self {
+            betas: !data
+                .as_deref()
+                .is_some_and(|folder| folder.join(STABLE_ONLY).exists()),
+            version: data
+                .as_deref()
+                .and_then(|folder| std::fs::read_to_string(folder.join(VERSION)).ok())
+                .map(|text| text.trim().to_owned())
+                .filter(|version| plain_version(version)),
+            ..Self::default()
+        };
         if let Some((kept, beta)) = data
             .as_deref()
             .and_then(|folder| fetch::kept(&folder.join(RELEASES)))
@@ -199,8 +212,9 @@ impl App {
         }
     }
 
-    /// Looks up the newest NBT Manager release online, betas included or
-    /// not, and downloads it unless it is the one in use.
+    /// Looks up the NBT Manager releases online and downloads the chosen
+    /// version, else the newest (betas included or not), unless it is the one
+    /// in use.
     fn fetch(&mut self) {
         let Some(folder) = self.data.as_ref().map(|data| data.join(RELEASES)) else {
             self.log("Cannot find a folder to keep a downloaded release in.");
@@ -212,6 +226,7 @@ impl App {
                 |bundle| bundle.compatibility.clone(),
             ),
             betas: self.betas,
+            version: self.version.clone(),
             have: self.bundle.as_ref().map(|bundle| bundle.sequence),
             oldest: self.own.unwrap_or(0),
             folder,
@@ -220,17 +235,29 @@ impl App {
         fetch::start(request, send);
         self.fetching = Some(receive);
         self.fetched = (0, 0);
-        self.log(if self.betas {
-            "Looking up the newest NBT Manager release online, betas included…"
-        } else {
-            "Looking up the newest stable NBT Manager release online…"
+        self.log(match (&self.version, self.betas) {
+            (Some(version), _) => format!("Looking up NBT Manager {version} online…"),
+            (None, true) => {
+                "Looking up the newest NBT Manager release online, betas included…".to_owned()
+            }
+            (None, false) => "Looking up the newest stable NBT Manager release online…".to_owned(),
         });
     }
 
-    /// The Beta releases box: kept for the next start, then the release
-    /// to send looked up again.
+    /// The Beta releases box: kept for the next start, then the newest
+    /// release looked up again.
     fn set_betas(&mut self, on: bool) {
         self.keep_betas(on);
+        self.keep_version(None);
+        if bundle::takes_files() {
+            self.fetch();
+        }
+    }
+
+    /// A version chosen in the list, or the newest: kept for the next start,
+    /// then downloaded.
+    fn set_version(&mut self, version: Option<String>) {
+        self.keep_version(version);
         if bundle::takes_files() {
             self.fetch();
         }
@@ -238,20 +265,32 @@ impl App {
 
     fn keep_betas(&mut self, on: bool) {
         self.betas = on;
-        if let Some(data) = &self.data {
-            let marker = data.join(STABLE_ONLY);
-            let saved = if on {
-                std::fs::remove_file(&marker).or_else(|error| {
-                    (error.kind() == std::io::ErrorKind::NotFound)
-                        .then_some(())
-                        .ok_or(error)
-                })
-            } else {
-                std::fs::create_dir_all(data).and_then(|_| std::fs::write(&marker, b""))
-            };
-            if saved.is_err() {
-                self.log("The choice could not be saved on this computer: it lasts until the installer closes.");
+        self.keep(STABLE_ONLY, (!on).then_some(&b""[..]));
+    }
+
+    fn keep_version(&mut self, version: Option<String>) {
+        self.keep(VERSION, version.as_deref().map(str::as_bytes));
+        self.version = version;
+    }
+
+    /// Writes `name` in the data folder with `content`, or removes it.
+    fn keep(&mut self, name: &str, content: Option<&[u8]>) {
+        let Some(data) = &self.data else {
+            return;
+        };
+        let path = data.join(name);
+        let saved = match content {
+            Some(content) => {
+                std::fs::create_dir_all(data).and_then(|_| std::fs::write(&path, content))
             }
+            None => std::fs::remove_file(&path).or_else(|error| {
+                (error.kind() == std::io::ErrorKind::NotFound)
+                    .then_some(())
+                    .ok_or(error)
+            }),
+        };
+        if saved.is_err() {
+            self.log("The choice could not be saved on this computer: it lasts until the installer closes.");
         }
     }
 
@@ -279,14 +318,30 @@ impl App {
                 None => "There is no release to install yet: press Check online once this computer has internet, or drop a release file (.nbtr) on this window.".to_owned(),
             };
             match event {
+                fetch::Event::Listed(offers) => self.listed = offers,
+                fetch::Event::Unlisted => {
+                    let chosen = self.version.clone().unwrap_or_default();
+                    if self.bundle.as_ref().is_some_and(|b| b.version == chosen) {
+                        self.log(format!("NBT Manager {chosen} is no longer listed online. {sends}"));
+                    } else {
+                        self.log(format!("NBT Manager {chosen} is no longer listed online: back to the newest release."));
+                        self.set_version(None);
+                    }
+                }
                 fetch::Event::InUse { beta } => {
                     self.beta = beta;
                     let version = self.bundle.as_ref().map(|b| b.version.clone()).unwrap_or_default();
-                    self.log(format!(
-                        "NBT Manager {version}{} is the newest {}release: Install and Update send it.",
-                        beta_tag(beta),
-                        if self.betas { "" } else { "stable " }
-                    ));
+                    self.log(match self.version {
+                        Some(_) => format!(
+                            "NBT Manager {version}{} is downloaded already: Install and Update send it.",
+                            beta_tag(beta)
+                        ),
+                        None => format!(
+                            "NBT Manager {version}{} is the newest {}release: Install and Update send it.",
+                            beta_tag(beta),
+                            if self.betas { "" } else { "stable " }
+                        ),
+                    });
                 }
                 fetch::Event::Nothing => self.log(match self.bundle {
                     Some(_) => format!("Nothing newer is published. {sends}"),
@@ -744,6 +799,31 @@ impl eframe::App for App {
                 {
                     self.set_betas(betas);
                 }
+                let mut picked = None;
+                ui.add_enabled_ui(idle && !self.listed.is_empty(), |ui| {
+                    egui::ComboBox::from_id_salt("version")
+                        .selected_text(self.version.as_deref().unwrap_or("Newest"))
+                        .show_ui(ui, |ui| {
+                            if ui.selectable_label(self.version.is_none(), "Newest").clicked() {
+                                picked = Some(None);
+                            }
+                            for offer in &self.listed {
+                                let chosen = self.version.as_deref() == Some(offer.version.as_str());
+                                let text = format!("{}{}", offer.version, beta_tag(offer.beta));
+                                if ui.selectable_label(chosen, text).clicked() {
+                                    picked = Some(Some(offer.version.clone()));
+                                }
+                            }
+                        })
+                })
+                .response
+                .on_hover_text("Newest follows new releases. An older version stays chosen until you pick another. Update refuses a release older than the car runs: to go back, Remove NBT Manager (Test tools; it deletes the applications and their data), then Install.")
+                .on_disabled_hover_text("Lists the releases online once the installer has read them.");
+                if let Some(version) = picked
+                    && version != self.version
+                {
+                    self.set_version(version);
+                }
                 if ui
                     .add_enabled(idle, egui::Button::new("Check online"))
                     .on_hover_text("Looks up the newest NBT Manager release online again and downloads it for Install and Update. This computer needs an internet connection; nothing is sent to the car. A release file (.nbtr) dropped on this window is taken too.")
@@ -968,6 +1048,17 @@ const DEFAULT_COMPATIBILITY: &str = "nbt-evo-dev";
 const RELEASES: &str = "releases";
 /// In the data folder: present when the user unticked Beta releases.
 const STABLE_ONLY: &str = "stable-only";
+/// In the data folder: the version the user chose instead of the newest.
+const VERSION: &str = "version";
+
+/// A version as the catalog may name it.
+fn plain_version(version: &str) -> bool {
+    !version.is_empty()
+        && version.len() <= 48
+        && version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
 
 /* The app's own data folder: the downloaded release and the beta choice. */
 fn data_folder() -> Option<PathBuf> {
@@ -1065,24 +1156,43 @@ mod tests {
             "{}",
             again.log_text()
         );
-        // Stable only: kept for the next start; the newest stable release.
+        // An older version, chosen: downloaded, and kept for the next start.
+        let older = again.listed[1].clone();
+        again.set_version(Some(older.version.clone()));
+        wait(&mut again);
+        assert_eq!(again.bundle.as_ref().unwrap().sequence, older.sequence);
+        let mut chosen = App::started(Some(folder.clone()), None);
+        assert_eq!(chosen.version.as_deref(), Some(older.version.as_str()));
+        wait(&mut chosen);
+        assert!(
+            chosen
+                .log_text()
+                .ends_with("is downloaded already: Install and Update send it."),
+            "{}",
+            chosen.log_text()
+        );
+        drop(chosen);
+        // Stable only: kept for the next start; the newest stable release,
+        // the chosen version forgotten.
         again.set_betas(false);
         wait(&mut again);
         let stable = again.bundle.as_ref().unwrap().sequence;
         assert!(stable <= newest && !again.beta, "{}", again.log_text());
         let third = App::started(Some(folder.clone()), None);
-        assert!(!third.betas);
+        assert!(!third.betas && third.version.is_none());
         assert_eq!(third.bundle.as_ref().unwrap().sequence, stable);
         drop(third);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
-    fn the_beta_choice_is_kept_and_nothing_is_sent_while_a_download_runs() {
+    fn choices_are_kept_and_nothing_is_sent_while_a_download_runs() {
         let folder = std::env::temp_dir().join(format!("nbt-betas-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
-        let mut app = App::default();
-        app.data = Some(folder.clone());
+        let mut app = App {
+            data: Some(folder.clone()),
+            ..App::default()
+        };
         app.keep_betas(false);
         assert!(folder.join(STABLE_ONLY).exists() && !app.betas);
         assert!(!App::started(Some(folder.clone()), Some(folder.join("none"))).betas);
@@ -1091,6 +1201,18 @@ mod tests {
         // Switched on again with nothing to remove: no complaint.
         app.keep_betas(true);
         assert!(!app.log_text().contains("could not be saved"));
+        // A chosen version: kept, read back, forgotten; a damaged file ignored.
+        app.keep_version(Some("0.18.1".into()));
+        let read = |folder: &PathBuf| {
+            App::started(Some(folder.clone()), Some(folder.join("none"))).version
+        };
+        assert_eq!(read(&folder).as_deref(), Some("0.18.1"));
+        std::fs::write(folder.join(VERSION), "0.18.1\n").unwrap();
+        assert_eq!(read(&folder).as_deref(), Some("0.18.1"));
+        std::fs::write(folder.join(VERSION), "../x y").unwrap();
+        assert_eq!(read(&folder), None);
+        app.keep_version(None);
+        assert!(!folder.join(VERSION).exists());
         let (_send, receive) = mpsc::channel();
         app.fetching = Some(receive);
         assert!(!app.sendable());

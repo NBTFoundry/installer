@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The NBT Manager release Install and Update send, from the online catalog
 //! (NBTFoundry/NBTFoundry.github.io): the newest one, betas (pre-releases)
-//! included or not. A published installer carries none and downloads it at
-//! start; a build with a release of its own (a test kit) looks only when asked
-//! and takes only a newer one.
+//! included or not, or an older one the user chose among those listed. A
+//! published installer carries none and downloads it at start; a build with a
+//! release of its own (a test kit) looks only when asked and takes only a
+//! newer one.
 //!
 //! Untrusted, bounded input: the catalog may only name a file in NBT Manager's
 //! own GitHub releases, its size and SHA-256 are checked here, and
@@ -50,6 +51,8 @@ pub struct Request {
     pub compatibility: String,
     /// Offer betas too: the newest release, whatever it is.
     pub betas: bool,
+    /// A version the user chose instead of the newest.
+    pub version: Option<String>,
     /// The sequence of the release in use, if any.
     pub have: Option<u64>,
     /// Older releases are never downloaded: the installer's own, else 0.
@@ -71,6 +74,11 @@ pub enum Error {
 }
 
 pub enum Event {
+    /// The releases offered, newest first; sent before any other event once
+    /// the catalog is read.
+    Listed(Vec<Offer>),
+    /// The chosen version is not offered (any more).
+    Unlisted,
     /// The release in use is the one offered.
     InUse {
         beta: bool,
@@ -96,10 +104,10 @@ pub enum Event {
     Failed(Error),
 }
 
-/// Looks up the newest release `request` allows and downloads it into its
-/// folder unless it is the one in use. It may be older than the one in use:
-/// betas switched off go back to the newest stable release. The last event
-/// is `InUse`, `Nothing`, `Ready` or `Failed`.
+/// Lists the releases `request` allows, then downloads the chosen one, else
+/// the newest, into its folder unless it is the one in use. It may be older
+/// than the one in use: a chosen older version, or betas switched off. The
+/// last event is `InUse`, `Nothing`, `Unlisted`, `Ready` or `Failed`.
 pub fn start(request: Request, events: mpsc::Sender<Event>) {
     std::thread::spawn(move || {
         let result = match tokio::runtime::Builder::new_current_thread()
@@ -119,10 +127,15 @@ async fn run(request: &Request, events: &mpsc::Sender<Event>) -> Result<(), Erro
     let catalog = timeout(CATALOG_TIME, get(CATALOG_URL, CATALOG_MAX, |_, _| {}))
         .await
         .map_err(|_| Error::Offline)??;
-    let Some(offer) = newest(&catalog, &request.compatibility, request.betas)?
-        .filter(|offer| offer.sequence >= request.oldest)
-    else {
-        let _ = events.send(Event::Nothing);
+    let mut offers = listed(&catalog, &request.compatibility, request.betas)?;
+    offers.retain(|offer| offer.sequence >= request.oldest);
+    let _ = events.send(Event::Listed(offers.clone()));
+    let Some(offer) = pick(&offers, request.version.as_deref()).cloned() else {
+        let _ = events.send(if request.version.is_some() {
+            Event::Unlisted
+        } else {
+            Event::Nothing
+        });
         return Ok(());
     };
     if request.have == Some(offer.sequence) {
@@ -158,16 +171,16 @@ async fn run(request: &Request, events: &mpsc::Sender<Event>) -> Result<(), Erro
     Ok(())
 }
 
-/// The catalog's newest NBT Manager release for `compatibility`, stable or,
-/// with `betas`, any.
-fn newest(catalog: &[u8], compatibility: &str, betas: bool) -> Result<Option<Offer>, Error> {
+/// The catalog's NBT Manager releases for `compatibility`, stable ones or,
+/// with `betas`, all, newest first.
+fn listed(catalog: &[u8], compatibility: &str, betas: bool) -> Result<Vec<Offer>, Error> {
     let catalog: serde_json::Value = serde_json::from_slice(catalog).map_err(|_| Error::Catalog)?;
     let apps = catalog["apps"].as_array().ok_or(Error::Catalog)?;
     let Some(manager) = apps.iter().find(|app| app["id"] == "manager") else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     let releases = manager["releases"].as_array().ok_or(Error::Catalog)?;
-    Ok(releases
+    let mut offers: Vec<Offer> = releases
         .iter()
         .take(200)
         .filter(|release| {
@@ -175,7 +188,18 @@ fn newest(catalog: &[u8], compatibility: &str, betas: bool) -> Result<Option<Off
                 && release["compat"].as_str() == Some(compatibility)
         })
         .filter_map(offer)
-        .max_by_key(|offer| offer.sequence))
+        .collect();
+    offers.sort_by_key(|offer| std::cmp::Reverse(offer.sequence));
+    offers.dedup_by_key(|offer| offer.sequence);
+    Ok(offers)
+}
+
+/// The release `version` names among `offers`, else the newest.
+fn pick<'a>(offers: &'a [Offer], version: Option<&str>) -> Option<&'a Offer> {
+    match version {
+        Some(version) => offers.iter().find(|offer| offer.version == version),
+        None => offers.first(),
+    }
 }
 
 /// One catalog release as an offer; `None` when anything about it is off.
@@ -483,7 +507,7 @@ mod tests {
     }
 
     #[test]
-    fn the_newest_release_for_these_head_units_is_offered() {
+    fn releases_for_these_head_units_are_listed_newest_first_and_picked() {
         let good = format!("{RELEASES}v0.10.0/nbt-manager-0.10.0.nbtr");
         let listed = [
             entry(
@@ -514,7 +538,15 @@ mod tests {
             beta: false,
         };
         let listed = catalog(&listed);
-        assert_eq!(newest(&listed, "nbt-evo-dev", false), Ok(Some(stable)));
+        let stables = super::listed(&listed, "nbt-evo-dev", false).unwrap();
+        let older = stables[1].clone();
+        assert_eq!(
+            (stables.len(), stables[0].clone(), older.version.as_str()),
+            (2, stable.clone(), "0.9.0")
+        );
+        assert_eq!(pick(&stables, None), Some(&stable));
+        assert_eq!(pick(&stables, Some("0.9.0")), Some(&older));
+        assert_eq!(pick(&stables, Some("0.11.0")), None);
         // With betas: the newest, a pre-release here.
         let beta = Offer {
             version: "0.11.0".into(),
@@ -524,17 +556,25 @@ mod tests {
             sha256: SHA.into(),
             beta: true,
         };
-        assert_eq!(newest(&listed, "nbt-evo-dev", true), Ok(Some(beta)));
+        let all = super::listed(&listed, "nbt-evo-dev", true).unwrap();
+        assert_eq!(all, vec![beta.clone(), stable, older]);
+        assert_eq!(pick(&all, Some("0.11.0")), Some(&beta));
         for betas in [false, true] {
-            assert_eq!(newest(&catalog(""), "nbt-evo-dev", betas), Ok(None));
-            assert_eq!(newest(br#"{"apps":[]}"#, "nbt-evo-dev", betas), Ok(None));
+            assert_eq!(
+                super::listed(&catalog(""), "nbt-evo-dev", betas),
+                Ok(vec![])
+            );
+            assert_eq!(
+                super::listed(br#"{"apps":[]}"#, "nbt-evo-dev", betas),
+                Ok(vec![])
+            );
         }
         for bad in [
             &b"not json"[..],
             br#"{"apps":3}"#,
             br#"{"apps":[{"id":"manager"}]}"#,
         ] {
-            assert_eq!(newest(bad, "nbt-evo-dev", true), Err(Error::Catalog));
+            assert_eq!(super::listed(bad, "nbt-evo-dev", true), Err(Error::Catalog));
         }
     }
 
@@ -632,9 +672,10 @@ mod tests {
     #[ignore]
     async fn live_catalog_and_download() {
         let catalog = get(CATALOG_URL, CATALOG_MAX, |_, _| {}).await.unwrap();
-        let stable = newest(&catalog, "nbt-evo-dev", false).unwrap().unwrap();
-        let offer = newest(&catalog, "nbt-evo-dev", true).unwrap().unwrap();
-        assert!(!stable.beta && offer.sequence >= stable.sequence);
+        let stable = listed(&catalog, "nbt-evo-dev", false).unwrap()[0].clone();
+        let all = listed(&catalog, "nbt-evo-dev", true).unwrap();
+        let offer = all[0].clone();
+        assert!(!stable.beta && offer.sequence >= stable.sequence && all.len() > 1);
         let mut last = 0;
         let data = get(&offer.url, offer.size, |got, _| last = got)
             .await
