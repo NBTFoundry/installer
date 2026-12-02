@@ -218,6 +218,13 @@ fn offer(release: &serde_json::Value) -> Option<Offer> {
             .as_str()
             .is_some_and(|name| name.ends_with(".nbtr"))
     })?;
+    // A format this installer cannot read is left out (an older catalog has none).
+    if file
+        .get("format")
+        .is_some_and(|format| !format.as_str().is_some_and(release::readable))
+    {
+        return None;
+    }
     let url = file["url"].as_str()?;
     let size = usize::try_from(file["size"].as_u64()?).ok()?;
     let sha256 = file["sha256"].as_str()?;
@@ -516,7 +523,8 @@ mod tests {
                 "",
                 &format!("{RELEASES}v0.9.0/nbt-manager-0.9.0.nbtr"),
             ),
-            entry("0.10.0", "10000", "", &good),
+            entry("0.10.0", "10000", "", &good)
+                .replace(r#""size":"#, r#""format":"NBTRLS4","size":"#),
             entry("0.11.0", "11000", r#","prerelease":true"#, &good),
             entry(
                 "0.12.0",
@@ -527,6 +535,9 @@ mod tests {
             entry("0.13.0", "13000", "", &good).replace("nbt-evo-dev", "other"),
             entry("0.14.0", "14000", "", &good).replace(SHA, "zz"),
             entry("0.15.0", "x", "", &good),
+            entry("0.16.0", "16000", "", &good)
+                .replace(r#""size":"#, r#""format":"NBTRLS5","size":"#),
+            entry("0.17.0", "17000", "", &good).replace(r#""size":"#, r#""format":4,"size":"#),
         ]
         .join(",");
         let stable = Offer {

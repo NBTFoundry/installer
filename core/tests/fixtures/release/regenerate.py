@@ -10,12 +10,13 @@ Writes, next to this script:
   release-v2.nbtr       NBTRLS2: the same plus the capture library
   release-v3.nbtr       NBTRLS3: the capture library, nbt-runner and a named
                         component no verifier knows (only hashed)
+  release-v4.nbtr       NBTRLS4: the same as v3, each component zstd compressed
   malformed-N.nbtr      v1 with one manifest field broken, validly signed
   release.pub           the public half of a throwaway key (the private half
                         is deleted; nothing secret is kept)
 
 Run it after a change to the release format; the test then checks the new files.
-Needs python3 and openssl.
+Needs python3, openssl and zstd.
 """
 
 import os
@@ -44,7 +45,7 @@ def elf(object_type):
     return bytes(data)
 
 
-def pack(work, key, output, version, sequence, capture=False, named=()):
+def pack(work, key, output, version, sequence, capture=False, named=(), compress=False):
     command = [sys.executable, str(PACKER), "--version", version, "--sequence", str(sequence),
                "--compat", "demo-1", "--key", str(key), "--output", str(output),
                "--launcher", str(work / "launcher"), "--gui", str(work / "gui"),
@@ -53,6 +54,8 @@ def pack(work, key, output, version, sequence, capture=False, named=()):
         command += ["--capture-lib", str(work / "libnbt-capture.so")]
     for name in named:
         command += ["--component", f"{name}={work / name}"]
+    if compress:
+        command += ["--compress", "zstd"]
     subprocess.run(command, check=True)
 
 
@@ -90,6 +93,8 @@ def main():
         pack(work, key, v1, "v1", 1)
         pack(work, key, HERE / "release-v2.nbtr", "v2", 2, capture=True)
         pack(work, key, HERE / "release-v3.nbtr", "v3", 3, capture=True, named=("runner", "later_data"))
+        pack(work, key, HERE / "release-v4.nbtr", "v4", 4, capture=True, named=("runner", "later_data"),
+             compress=True)
 
         data = v1.read_bytes()
         manifest_size = struct.unpack(">I", data[8:12])[0]

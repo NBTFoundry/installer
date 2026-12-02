@@ -65,7 +65,10 @@ pub fn load() -> (Option<Bundle>, String) {
                 verified.version, verified.sequence, verified.compatibility
             );
             let sha256 = release::hash_hex(RELEASE);
-            (Some(bundle(RELEASE, KEY, verified, sha256)), message)
+            match bundle(RELEASE, KEY, verified, sha256) {
+                Some(bundle) => (Some(bundle), message),
+                None => (None, "Bundled manager release verification failed.".into()),
+            }
         }
         Err(_) => (None, "Bundled manager release verification failed.".into()),
     }
@@ -76,16 +79,44 @@ fn bundle(
     key: &'static [u8],
     verified: release::Release,
     sha256: String,
-) -> Bundle {
-    Bundle {
+) -> Option<Bundle> {
+    let launcher = if verified.compressed {
+        unpacked_launcher(bytes, &verified, &sha256)?
+    } else {
+        &bytes[verified.launcher.clone()]
+    };
+    Some(Bundle {
         release: bytes,
-        launcher: &bytes[verified.launcher.clone()],
+        launcher,
         key,
         sha256,
         compatibility: verified.compatibility,
         version: verified.version,
         sequence: verified.sequence,
+    })
+}
+
+/// The launchers of compressed (NBTRLS4) releases, unpacked once each, by the
+/// release's SHA-256: a session's commands hold them as `'static`.
+static LAUNCHERS: Mutex<Vec<(String, &'static [u8])>> = Mutex::new(Vec::new());
+
+fn unpacked_launcher(
+    bytes: &[u8],
+    verified: &release::Release,
+    sha256: &str,
+) -> Option<&'static [u8]> {
+    let mut kept = LAUNCHERS.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((_, launcher)) = kept.iter().find(|(hash, _)| hash == sha256) {
+        return Some(*launcher);
     }
+    let launcher: &'static [u8] = Box::leak(
+        release::launcher(bytes, verified)
+            .ok()?
+            .into_owned()
+            .into_boxed_slice(),
+    );
+    kept.push((sha256.to_owned(), launcher));
+    Some(launcher)
 }
 
 /// Releases supplied at run time, by SHA-256. A session's commands hold their
@@ -142,7 +173,7 @@ fn supplied(
             bytes
         }
     };
-    Some(bundle(bytes, key, verified, sha256))
+    bundle(bytes, key, verified, sha256)
 }
 
 /// The test application's first package, when the build embedded one.

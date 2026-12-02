@@ -8,7 +8,7 @@
 //! the user's answer to `ConfirmActivation`, as in the Windows installer, and
 //! nothing here installs without the user pressing Install or Update.
 
-use nbt_installer_core::{bench, bundle, net, ssh};
+use nbt_installer_core::{bench, bundle, net, release, ssh};
 use std::{
     net::Ipv4Addr,
     path::Path,
@@ -50,6 +50,13 @@ pub fn bundled_release() -> Release {
 #[uniffi::export]
 pub fn takes_release_files() -> bool {
     bundle::takes_files()
+}
+
+/// The release formats [`release_file`] reads (`NBTRLS<n>`), so the app downloads
+/// only a release this build can send.
+#[uniffi::export]
+pub fn release_formats() -> Vec<String> {
+    release::FORMATS.iter().map(|f| (*f).to_owned()).collect()
 }
 
 /// A manager release the app downloaded, in a file of its own storage: usable

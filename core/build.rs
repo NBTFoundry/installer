@@ -106,7 +106,7 @@ fn main() -> io::Result<()> {
         let verified = release::verify(&bytes, &key, None).map_err(io::Error::other)?;
         println!(
             "cargo:warning=Bundled launcher is {} bytes",
-            verified.launcher.len()
+            verified.launcher_size
         );
         println!(
             "cargo:warning=Bundled manager {} sequence {} ({}, NBTRLS{})",

@@ -2851,7 +2851,7 @@ mod tests {
         }
     }
 
-    /* NBT Manager's release packer: $NBT_MANAGER_DIR/tools/package_release.py,
+    /* NBT Manager's release packer (with --compress): $NBT_MANAGER_DIR/tools/package_release.py,
      * by default in the sibling NBTFoundry/manager checkout. */
     #[cfg(unix)]
     fn manager_packer() -> PathBuf {
@@ -2958,6 +2958,7 @@ mod tests {
         let public2 = public.clone();
         let info = crate::release::verify(&release, &public, Some("demo-1")).unwrap();
         let launcher = release[info.launcher].to_vec();
+        let launcher_bytes = launcher.clone();
         let target = NativeTarget {
             executable: launcher_host,
             root: dir.join("manager"),
@@ -3027,10 +3028,16 @@ mod tests {
             .arg("--worker")
             .arg(dir.join("worker"))
             .arg("--plugin-dir")
-            .arg(&plugin));
+            .arg(&plugin)
+            .args(["--compress", "zstd"]));
+        // NBTRLS4: the launcher is sent unpacked, the release as it is.
         let release2 = std::fs::read(&package2).unwrap();
         let info2 = crate::release::verify(&release2, &public2, Some("demo-1")).unwrap();
-        let launcher2 = release2[info2.launcher].to_vec();
+        assert!(info2.compressed);
+        let launcher2 = crate::release::launcher(&release2, &info2)
+            .unwrap()
+            .into_owned();
+        assert_eq!(launcher2, launcher_bytes);
         commands
             .send(Command::Update {
                 launcher: Box::leak(launcher2.into_boxed_slice()),

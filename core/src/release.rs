@@ -9,7 +9,8 @@ use rsa::{
 use sha2::{Digest, Sha256};
 
 /* The fixed roles of every format; NBTRLS2 adds capture_lib, NBTRLS3 up to
- * eight named components (NBT Manager's docs/manager-release.md). */
+ * eight named components, NBTRLS4 compresses each component as one zstd
+ * frame (NBT Manager's docs/manager-release.md). */
 const ROLES: [&str; 8] = [
     "launcher",
     "gui",
@@ -27,6 +28,8 @@ const SIGNATURE_SIZE: usize = 384;
 const MAX_MANIFEST: usize = 4096;
 const MAX_COMPONENT: u64 = 64 * 1024 * 1024;
 const MAX_PAYLOAD: u64 = 128 * 1024 * 1024;
+/* The car decodes with a window of at most 8 MiB (NBT_ZSTD_WINDOW_LOG_MAX). */
+const MAX_WINDOW: u64 = 8 * 1024 * 1024;
 
 pub struct Release {
     pub version: String,
@@ -36,9 +39,62 @@ pub struct Release {
     pub format_version: u8,
     #[allow(dead_code)]
     pub component_count: usize,
+    /* Where the launcher is stored in the release: zstd compressed when
+     * `compressed` (launcher() gives it unpacked), and its unpacked size. */
     pub launcher: std::ops::Range<usize>,
+    pub launcher_size: u64,
+    pub compressed: bool,
     #[allow(dead_code)]
     pub capture_lib: Option<std::ops::Range<usize>>,
+}
+
+/* The verified release's launcher, unpacked. */
+#[allow(dead_code)]
+pub fn launcher<'a>(
+    bytes: &'a [u8],
+    release: &Release,
+) -> Result<std::borrow::Cow<'a, [u8]>, &'static str> {
+    let stored = &bytes[release.launcher.clone()];
+    if release.compressed {
+        unpack(stored, release.launcher_size).map(std::borrow::Cow::Owned)
+    } else {
+        Ok(std::borrow::Cow::Borrowed(stored))
+    }
+}
+
+/* One zstd frame that decodes to exactly `size` bytes, with nothing after it. */
+fn unpack(stored: &[u8], size: u64) -> Result<Vec<u8>, &'static str> {
+    use std::io::Read;
+    let mut source = stored;
+    let mut decoder =
+        ruzstd::decoding::StreamingDecoder::new_with_max_window_size(&mut source, MAX_WINDOW)
+            .map_err(|_| "invalid component")?;
+    let mut out = Vec::with_capacity(size as usize);
+    let mut block = [0u8; 65536];
+    loop {
+        let n = decoder.read(&mut block).map_err(|_| "invalid component")?;
+        if n == 0 {
+            break;
+        }
+        if out.len() + n > size as usize {
+            return Err("invalid component");
+        }
+        out.extend_from_slice(&block[..n]);
+    }
+    drop(decoder);
+    if out.len() as u64 != size || !source.is_empty() {
+        return Err("invalid component");
+    }
+    Ok(out)
+}
+
+/* The release formats this installer reads, as the catalog's `format` names them. */
+#[allow(dead_code)]
+pub const FORMATS: [&str; 4] = ["NBTRLS1", "NBTRLS2", "NBTRLS3", "NBTRLS4"];
+
+#[allow(dead_code)]
+pub fn readable(format: &str) -> bool {
+    FORMATS.contains(&format)
 }
 
 #[allow(dead_code)]
@@ -173,6 +229,10 @@ pub fn verify(
         b"NBTRLS1\n" => 1,
         b"NBTRLS2\n" => 2,
         b"NBTRLS3\n" => 3,
+        b"NBTRLS4\n" => 4,
+        b"NBTRLS5\n" | b"NBTRLS6\n" | b"NBTRLS7\n" | b"NBTRLS8\n" | b"NBTRLS9\n" => {
+            return Err("this release needs a newer installer");
+        }
         _ => return Err("invalid release header"),
     };
     let len = u32::from_be_bytes(bytes[8..12].try_into().unwrap()) as usize;
@@ -223,19 +283,32 @@ pub fn verify(
         bridge_line(field(&mut lines, "bridge")?, &mut previous)?;
         bridge_count += 1;
     }
+    // NBTRLS4: the SHA-256 of every stored (compressed) byte, signed.
+    let compressed = format_version == 4;
+    let stored_digest = if compressed {
+        Some(field(&mut lines, "stored_sha256")?).filter(|d| valid_hash(d))
+    } else {
+        None
+    };
+    if compressed && stored_digest.is_none() {
+        return Err("invalid manifest");
+    }
     let mut names: Vec<&str> = ROLES.to_vec();
     if format_version == 2 {
         names.push(CAPTURE);
     }
     let mut pos = payload_start;
     let mut total = 0u64;
+    let mut unpacked = 0u64;
     let mut launcher = 0..0;
+    let mut launcher_size = 0;
     let mut capture_lib = None;
+    let mut packed = Vec::new();
     let mut index = 0;
     loop {
         if index == names.len() {
-            // NBTRLS3: named components after the fixed roles, until the end.
-            let Some(&line) = lines.peek().filter(|_| format_version == 3) else {
+            // NBTRLS3 and 4: named components after the fixed roles, until the end.
+            let Some(&line) = lines.peek().filter(|_| format_version >= 3) else {
                 break;
             };
             let name = next_name(line).ok_or("invalid component")?;
@@ -251,31 +324,61 @@ pub fn verify(
         let must_be_so = index == 3 || role == CAPTURE;
         let size = number(field(&mut lines, &format!("{role}_size"))?)?;
         let hash = field(&mut lines, &format!("{role}_sha256"))?;
-        if !valid_hash(hash) || size > MAX_COMPONENT || (is_elf && size < 52) {
+        let stored = if compressed {
+            number(field(&mut lines, &format!("{role}_stored_size"))?)?
+        } else {
+            size
+        };
+        if !valid_hash(hash)
+            || size > MAX_COMPONENT
+            || stored > MAX_COMPONENT
+            || (is_elf && size < 52)
+        {
             return Err("invalid component");
         }
         total = total
+            .checked_add(stored)
+            .filter(|v| *v <= MAX_PAYLOAD)
+            .ok_or("release too large")?;
+        unpacked = unpacked
             .checked_add(size)
             .filter(|v| *v <= MAX_PAYLOAD)
             .ok_or("release too large")?;
         let end = pos
-            .checked_add(size as usize)
+            .checked_add(stored as usize)
             .filter(|v| *v <= bytes.len())
             .ok_or("truncated release")?;
         if index == 0 {
             launcher = pos..end;
+            launcher_size = size;
         } else if role == CAPTURE {
             capture_lib = Some(pos..end);
         }
-        let payload = &bytes[pos..end];
-        if hash_hex(payload) != hash || (is_elf && !arm_elf(payload, must_be_so)) {
-            return Err("invalid component");
+        if compressed {
+            // Unpacked once every stored byte is known to be the signed ones.
+            packed.push((pos..end, size, hash, is_elf, must_be_so));
+        } else {
+            let payload = &bytes[pos..end];
+            if hash_hex(payload) != hash || (is_elf && !arm_elf(payload, must_be_so)) {
+                return Err("invalid component");
+            }
         }
         pos = end;
         index += 1;
     }
     if lines.next().is_some() || pos != bytes.len() {
         return Err("unexpected release data");
+    }
+    if let Some(digest) = stored_digest {
+        if hash_hex(&bytes[payload_start..]) != digest {
+            return Err("invalid component");
+        }
+        for (range, size, hash, is_elf, must_be_so) in packed {
+            let payload = unpack(&bytes[range], size)?;
+            if hash_hex(&payload) != hash || (is_elf && !arm_elf(&payload, must_be_so)) {
+                return Err("invalid component");
+            }
+        }
     }
     Ok(Release {
         version: version.to_owned(),
@@ -284,6 +387,8 @@ pub fn verify(
         format_version,
         component_count: names.len(),
         launcher,
+        launcher_size,
+        compressed,
         capture_lib,
     })
 }
@@ -300,6 +405,8 @@ mod tests {
     const RELEASE_V2: &[u8] = include_bytes!("../tests/fixtures/release/release-v2.nbtr");
     /* NBTRLS3: capture_lib, runner and a component this installer does not know. */
     const RELEASE_V3: &[u8] = include_bytes!("../tests/fixtures/release/release-v3.nbtr");
+    /* NBTRLS4: v3's components, each one zstd frame. */
+    const RELEASE_V4: &[u8] = include_bytes!("../tests/fixtures/release/release-v4.nbtr");
     /* v1 with one manifest field broken and a valid signature: a sequence
      * with a leading zero, malformed or out-of-order bridge lines, a path in
      * the compatibility, a repeated field. */
@@ -380,5 +487,48 @@ mod tests {
         assert!(next_name("Runner_size=52").is_none());
         assert!(next_name("runner_sha256=00").is_none());
         assert!(next_name(&format!("{}_size=1", "a".repeat(25))).is_none());
+    }
+
+    #[test]
+    fn verifies_compressed_release() {
+        let rel = verify(RELEASE_V4, PUBLIC, Some("demo-1")).unwrap();
+        assert_eq!((rel.format_version, rel.component_count), (4, 11));
+        assert!(rel.compressed);
+        assert_eq!(rel.launcher_size, 128);
+        assert_eq!(
+            launcher(RELEASE_V4, &rel).unwrap().as_ref(),
+            elf(2).as_slice()
+        );
+        assert_eq!(
+            unpack(&RELEASE_V4[rel.capture_lib.unwrap()], 128).unwrap(),
+            elf(3).as_slice()
+        );
+        // Any stored byte changed: the signed stored digest no longer matches.
+        let payload = RELEASE_V4.len() - (rel.launcher.end - rel.launcher.start) - 1;
+        for pos in [rel.launcher.start, payload, RELEASE_V4.len() - 1] {
+            let mut tampered = RELEASE_V4.to_vec();
+            tampered[pos] ^= 1;
+            assert!(verify(&tampered, PUBLIC, None).is_err());
+        }
+        // The NBTRLS4 manifest under another header: refused.
+        for digit in *b"35" {
+            let mut relabelled = RELEASE_V4.to_vec();
+            relabelled[6] = digit;
+            assert!(verify(&relabelled, PUBLIC, None).is_err());
+        }
+        let mut newer = RELEASE_V4.to_vec();
+        newer[6] = b'9';
+        assert_eq!(
+            verify(&newer, PUBLIC, None).err(),
+            Some("this release needs a newer installer")
+        );
+        // Frames that decode to more, less or with bytes after them.
+        let frame = &RELEASE_V4[rel.launcher.clone()];
+        assert!(unpack(frame, 127).is_err());
+        assert!(unpack(frame, 129).is_err());
+        let mut trailing = frame.to_vec();
+        trailing.push(0);
+        assert!(unpack(&trailing, 128).is_err());
+        assert!(unpack(&frame[..frame.len() - 1], 128).is_err());
     }
 }
