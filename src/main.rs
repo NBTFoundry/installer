@@ -5,8 +5,8 @@ mod licenses;
 mod terminal;
 
 use nbt_installer_core::{
-    DEFAULT_HOST, DEFAULT_PASSWORD, DEFAULT_PORT, DEFAULT_USER, activation, bench, bundle, fetch,
-    ssh,
+    DEFAULT_HOST, DEFAULT_PASSWORD, DEFAULT_PORT, DEFAULT_USER, activation, bench, bundle, coding,
+    fetch, ssh,
 };
 
 use eframe::egui::{self, FontId, RichText};
@@ -75,8 +75,12 @@ struct App {
     test_app: Option<ssh::TestApp>,
     controller_config: String,
     confirm_removal: bool,
-    /// The head unit has to restart to load the new plugin: offer it once the
-    /// install or update has finished.
+    /// The head unit's coding for apps, as last read.
+    coding: coding::Status,
+    /// Code for apps or Restore coding, waiting for the user's confirmation.
+    confirm_coding: Option<bench::Action>,
+    /// The head unit has to restart to load the new plugin or apply new
+    /// coding: offer it once the operation that asked has finished.
     restart_prompt: bool,
     /// With the debug log on, every line is also written here.
     log_file: Option<std::fs::File>,
@@ -133,6 +137,8 @@ impl Default for App {
             test_app,
             controller_config: bench::CONFIG_EXAMPLE.to_owned(),
             confirm_removal: false,
+            coding: coding::Status::default(),
+            confirm_coding: None,
             restart_prompt: false,
             log_file: None,
             started: std::time::Instant::now(),
@@ -641,6 +647,7 @@ impl App {
                     });
                 }
                 ssh::Event::RestartNeeded => self.restart_prompt = true,
+                ssh::Event::Coding(status) => self.coding = status,
                 ssh::Event::BenchFinished { ok, message } => {
                     self.phase = None;
                     self.updating = false;
@@ -664,6 +671,8 @@ impl App {
                     self.commands = None;
                     self.activation_confirmation = None;
                     self.restart_prompt = false;
+                    self.coding = coding::Status::default();
+                    self.confirm_coding = None;
                 }
             }
         }
@@ -840,6 +849,34 @@ impl eframe::App for App {
                     }
                 }
             });
+            if self.connected && self.target && self.coding.known {
+                ui.horizontal_wrapped(|ui| {
+                    let idle = !self.updating;
+                    ui.label(if self.coding.coded {
+                        "Head unit coding: coded for apps."
+                    } else if self.coding.codable {
+                        "Head unit coding: not coded for apps, so App Manager cannot appear."
+                    } else {
+                        "Head unit coding: not coded for apps; code it with BimmerCode or E-Sys."
+                    });
+                    if self.coding.codable
+                        && ui
+                            .add_enabled(idle, egui::Button::new("Code for apps…"))
+                            .on_hover_text("Switches on REMOTE_HMI, A4A and A4A_REMOTE_APPS (HU_NBT), as BimmerCode or E-Sys would. Asks first.")
+                            .clicked()
+                    {
+                        self.confirm_coding = Some(bench::Action::CodeForApps);
+                    }
+                    if self.coding.restorable
+                        && ui
+                            .add_enabled(idle, egui::Button::new("Restore coding…"))
+                            .on_hover_text("Puts back the coding values found before the installer changed them. Asks first.")
+                            .clicked()
+                    {
+                        self.confirm_coding = Some(bench::Action::RestoreCoding);
+                    }
+                });
+            }
             let tools = self.connected && self.target && !self.updating;
             egui::CollapsingHeader::new("Test tools").show(ui, |ui| {
                 ui.add_enabled_ui(tools, |ui| {
@@ -989,7 +1026,7 @@ impl eframe::App for App {
                 ui.set_max_width(360.0);
                 ui.heading("Restart the head unit?");
                 ui.add_space(4.0);
-                ui.label("The whole head unit restarts, as when the car is switched off and on: the screen goes dark, SSH switches off and the installer disconnects. iDrive loads NBT Manager's new entry only after a restart. Switching the car off and on does the same.");
+                ui.label("The whole head unit restarts, as when the car is switched off and on: the screen goes dark, SSH switches off and the installer disconnects. iDrive loads NBT Manager's new entry, and applies new coding, only after a restart. Switching the car off and on does the same.");
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui.button("Later").clicked() { restart = Some(false); }
@@ -1003,6 +1040,35 @@ impl eframe::App for App {
                 self.restart_prompt = false;
                 if restart && self.connected && self.target {
                     self.bench(bench::Action::RestartIdrive);
+                }
+            }
+        }
+        if let Some(action) = self.confirm_coding.clone() {
+            let restore = action == bench::Action::RestoreCoding;
+            let mut choice = None;
+            egui::Window::new(if restore { "Restore coding?" } else { "Code for apps?" })
+                .collapsible(false)
+                .resizable(false)
+                .show(ui.ctx(), |ui| {
+                    ui.set_max_width(420.0);
+                    if restore {
+                        ui.label("The installer puts back the coding values it found before its first change (REMOTE_HMI, A4A, A4A_REMOTE_APPS) and deletes its copy of them. Without that coding, App Manager disappears after the next restart.");
+                    } else {
+                        ui.label("The installer switches on REMOTE_HMI, A4A and A4A_REMOTE_APPS in the head unit's coding (HU_NBT), as BimmerCode or E-Sys would. It first saves the values found on the head unit: Restore coding puts them back.");
+                        ui.label("A4A also turns on the head unit's own phone apps features. A dealer's coding or software update can put the factory values back: the installer then offers this again.");
+                    }
+                    ui.label("iDrive applies coding after a head unit restart, which the installer offers next.");
+                    ui.horizontal(|ui| {
+                        if ui.button(if restore { "Restore coding" } else { "Code for apps" }).clicked() {
+                            choice = Some(true);
+                        }
+                        if ui.button("Cancel").clicked() { choice = Some(false); }
+                    });
+                });
+            if let Some(confirmed) = choice {
+                self.confirm_coding = None;
+                if confirmed && self.connected && self.target && !self.updating {
+                    self.bench(action);
                 }
             }
         }

@@ -18,7 +18,7 @@ Rules:
 
 - **Remote commands** (`core/src/ssh.rs`): a login shell (`/bin/sh -l -c '…'`);
   only the QNX shell's built-ins plus `mkdir`, `cat`, `chmod`, `rm`, `mount`,
-  `sloginfo`, `OnOffDSICommander`; no `printf`, no `rmdir` (the head unit has
+  `sloginfo`, `OnOffDSICommander`, `sysetshellevo`, `on`; no `printf`, no `rmdir` (the head unit has
   neither; a test keeps them out); never chain on `rm`'s exit status; every
   command ends with an `echo` acknowledgement the installer checks; no user
   input in a command line (data travels on standard input).
@@ -32,7 +32,12 @@ Rules:
   core/tests/fixtures/release/regenerate.py`. A new manifest field breaks
   older installers: say so to the user before adding one.
 - **Never reboot the head unit on its own**, never log passwords, never
-  remove anything outside NBT Manager's own folders. Errors the user can act
+  remove anything outside NBT Manager's own folders.
+- **Coding** (`core/src/coding.rs`): only `REMOTE_HMI`, `A4A`,
+  `A4A_REMOTE_APPS`, only `nicht_aktiv` to `aktiv` and back from the backup,
+  only after the user confirms; values come from the head unit's own `dumpc`
+  output, validated, on standard input; the values are read again after
+  every write. Errors the user can act
   on go through `known_error` in `ssh.rs`.
 - **Phone:** the same core runs in the phone app. After a core change, the
   app rebuilds it with `yarn installer-core` (NBTFoundry/mobile-app,

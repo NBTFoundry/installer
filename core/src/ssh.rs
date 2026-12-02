@@ -2,7 +2,7 @@
 #[path = "ssh_reconnect.rs"]
 mod reconnect;
 
-use crate::{activation, bench, discovery, sweep};
+use crate::{activation, bench, coding, discovery, sweep};
 use rand::TryRng;
 use russh::{
     ChannelMsg, Preferred, client,
@@ -57,9 +57,13 @@ pub enum Event {
     },
     UpdateFinished(bool),
     InstallFinished(bool),
-    /// The head unit has to restart to load the plugin just installed or replaced.
-    /// Sent before the `InstallFinished` or `UpdateFinished` it belongs to.
+    /// The head unit has to restart to load the plugin just installed or
+    /// replaced, or coding just changed. Sent before the `InstallFinished`,
+    /// `UpdateFinished` or `BenchFinished` it belongs to.
     RestartNeeded,
+    /// The head unit's coding for apps, read after Connect and after each
+    /// coding change (coding.rs).
+    Coding(coding::Status),
     /// A bench action ended; the message says how.
     BenchFinished {
         ok: bool,
@@ -567,13 +571,53 @@ async fn qnx_probe(link: &Link, command: &'static str, events: &mpsc::Sender<Eve
     }
 }
 
-/// After a Connect to an installed head unit, whether iDrive loaded the plugin.
-/// Runs the installed launcher's `--plugin-status` (read-only, like the bench
-/// tools); a head unit that installs the plugin but never loads it is not coded
-/// for apps, and App Manager will not appear until it is. Best effort: an older
-/// launcher without the verb, or any error, says nothing. The only message it
-/// raises is the actionable "not coded" one.
+/// After a Connect, whether the head unit is coded for apps. The values are
+/// read with iDrive's coding shell (coding.rs, read-only); when they are off,
+/// App Manager cannot appear and the window offers Code for apps. Where they
+/// cannot be read (no coding shell, output not understood), the installed
+/// launcher's `--plugin-status` still tells a head unit that installs the
+/// plugin but never loads it. Best effort: errors only reach the details.
 async fn coding_check(link: &Link, events: &mpsc::Sender<Event>) {
+    let found = match read_coding(link, events).await {
+        Ok(found) => found,
+        Err(error) => {
+            let _ = events.send(Event::Detail(format!("Coding not read: {error}")));
+            let _ = events.send(Event::Coding(coding::Status::default()));
+            plugin_status(link, events, true).await;
+            return;
+        }
+    };
+    let status = found.status();
+    let _ = events.send(Event::Coding(status));
+    if found.coded() {
+        let _ = events.send(Event::Detail(format!(
+            "Coded for apps: {}.",
+            found.describe()
+        )));
+        plugin_status(link, events, false).await;
+    } else if status.codable {
+        let _ = events.send(Event::Note(format!(
+            "This head unit is not coded for apps ({} off), so iDrive will not show App \
+             Manager. Press Code for apps: the installer switches them on, then the head unit \
+             restarts to apply it. (BimmerCode or E-Sys do the same: module HU_NBT, REMOTE_HMI, \
+             A4A and A4A_REMOTE_APPS to aktiv.)",
+            found.off().join(", ")
+        )));
+    } else {
+        let _ = events.send(Event::Note(format!(
+            "This head unit is not coded for apps ({}), and the installer does not change \
+             these values. Code it with BimmerCode or E-Sys: module HU_NBT, REMOTE_HMI, A4A \
+             and A4A_REMOTE_APPS to aktiv. Steps: https://nbtfoundry.github.io/install.html#coding",
+            found.describe()
+        )));
+    }
+}
+
+/// Whether iDrive loaded the plugin: the installed launcher's `--plugin-status`
+/// (read-only, like the bench tools). Says nothing without the verb or on any
+/// error. With `warn`, "not-coded" (installed, restarted since, never loaded)
+/// raises the coding note; otherwise the coding was read and it is a detail.
+async fn plugin_status(link: &Link, events: &mpsc::Sender<Event>, warn: bool) {
     let command = format!("{} --plugin-status", bench::LAUNCHER);
     let output = match execute(link, &command, &[], 64, PROBE_SECONDS, |_| {}).await {
         Ok(output) if output.exit == Some(0) => output,
@@ -591,7 +635,7 @@ async fn coding_check(link: &Link, events: &mpsc::Sender<Event>) {
     let token = String::from_utf8_lossy(&output.stdout);
     let token = token.strip_prefix("PLUGIN ").map(str::trim);
     match token {
-        Some("not-coded") => {
+        Some("not-coded") if warn => {
             let _ = events.send(Event::Note(
                 "NBT Manager is installed, but iDrive is not loading it: this head unit is not \
                  coded for apps, so App Manager will not appear. Code the head unit (module \
@@ -608,6 +652,269 @@ async fn coding_check(link: &Link, events: &mpsc::Sender<Event>) {
                 "Plugin status: {}",
                 output.describe()
             )));
+        }
+    }
+}
+
+/// The coding shell starts in a second or two; reading or writing three values
+/// is quick. The limit only bounds a shell that never ends.
+const CODING_SECONDS: u64 = 60;
+/// The shell's prompts and traces around the few lines read.
+const CODING_OUTPUT_MAX: usize = 16 * 1024;
+
+/// Reads the three coding values, and whether a backup exists.
+async fn read_coding(link: &Link, events: &mpsc::Sender<Event>) -> Result<coding::Coding, String> {
+    let script = coding::read_script();
+    let output = execute(
+        link,
+        &coding::read_command(),
+        &[&script],
+        CODING_OUTPUT_MAX,
+        CODING_SECONDS,
+        |_| {},
+    )
+    .await?;
+    let _ = events.send(Event::Detail(format!("Coding read: {}", output.describe())));
+    if output.exit == Some(5) {
+        return Err("iDrive's coding shell (sysetshellevo) is not on this head unit".into());
+    }
+    coding::parse(&output.stdout)
+}
+
+/// Code for apps and Restore coding: read the values, save them (before the
+/// first change only) or load the saved ones, write, then read again to check.
+/// Asks for the head unit restart that applies the coding.
+async fn run_coding(
+    link: &Link,
+    action: bench::Action,
+    events: &mpsc::Sender<Event>,
+) -> (bool, String) {
+    let restore = action == bench::Action::RestoreCoding;
+    let count = 4;
+    phase(events, 0, count, "Reading the coding", 0);
+    let found = match read_coding(link, events).await {
+        Ok(found) => found,
+        Err(error) => {
+            return (
+                false,
+                format!("The head unit's coding could not be read ({error}). Nothing changed."),
+            );
+        }
+    };
+    let _ = events.send(Event::Coding(found.status()));
+    let saved = if restore {
+        phase(events, 1, count, "Reading the saved coding", 0);
+        match load_backup(link, events).await {
+            Ok(saved) => Some(saved),
+            Err(error) => return (false, error),
+        }
+    } else {
+        None
+    };
+    let script = match &saved {
+        Some(saved) if saved.same_values(&found) => {
+            let dropped = drop_backup(link, events).await;
+            let _ = events.send(Event::Coding(coding::Status {
+                restorable: !dropped,
+                ..found.status()
+            }));
+            return (
+                true,
+                format!(
+                    "The coding already holds the saved values ({}): nothing changed.",
+                    found.describe()
+                ),
+            );
+        }
+        Some(saved) => saved.restore_script(),
+        None if found.coded() => {
+            return (
+                true,
+                format!(
+                    "Already coded for apps ({}): nothing changed.",
+                    found.describe()
+                ),
+            );
+        }
+        None => {
+            let Some(script) = found.write_script() else {
+                return (
+                    false,
+                    format!(
+                        "The installer does not change these coding values ({}). Nothing changed: code the head unit with BimmerCode or E-Sys.",
+                        found.describe()
+                    ),
+                );
+            };
+            phase(events, 1, count, "Saving the coding found", 0);
+            if let Err(error) = save_backup(link, &found, events).await {
+                return (false, error);
+            }
+            script
+        }
+    };
+    phase(events, 2, count, "Writing the coding", 0);
+    let _ = events.send(Event::Detail(format!(
+        "Coding script: {}",
+        printable(&script)
+    )));
+    let written = execute(
+        link,
+        &coding::write_command(),
+        &[&script],
+        CODING_OUTPUT_MAX,
+        CODING_SECONDS,
+        |_| {},
+    )
+    .await;
+    let refused = match &written {
+        Ok(output) => {
+            let _ = events.send(Event::Detail(format!(
+                "Coding write: {}",
+                output.describe()
+            )));
+            let mut errors = coding::errors(&output.stdout);
+            errors.extend(coding::errors(&output.stderr));
+            errors
+        }
+        Err(error) => vec![error.clone()],
+    };
+    // Whatever the shell said, the values now in place decide.
+    phase(events, 3, count, "Checking the coding", 0);
+    let after = match read_coding(link, events).await {
+        Ok(after) => after,
+        Err(error) => {
+            return (
+                false,
+                format!(
+                    "The coding could not be read back ({error}); writing it said: {}.",
+                    if refused.is_empty() {
+                        "nothing wrong".to_owned()
+                    } else {
+                        refused.join("; ")
+                    }
+                ),
+            );
+        }
+    };
+    let _ = events.send(Event::Coding(after.status()));
+    let applied = match &saved {
+        Some(saved) => after.same_values(saved),
+        None => after.coded(),
+    };
+    if !applied || !refused.is_empty() {
+        return (
+            false,
+            format!(
+                "The head unit did not take the new coding (now {}){}.",
+                after.describe(),
+                if refused.is_empty() {
+                    String::new()
+                } else {
+                    format!("; the coding shell said: {}", refused.join("; "))
+                }
+            ),
+        );
+    }
+    if restore && drop_backup(link, events).await {
+        let _ = events.send(Event::Coding(coding::Status {
+            restorable: false,
+            ..after.status()
+        }));
+    }
+    let _ = events.send(Event::RestartNeeded);
+    (true, bench::done(&action, 0))
+}
+
+/// Saves the values found before the first change; an existing backup is kept.
+async fn save_backup(
+    link: &Link,
+    found: &coding::Coding,
+    events: &mpsc::Sender<Event>,
+) -> Result<(), String> {
+    let text = found.backup_text();
+    match execute(
+        link,
+        &coding::save_backup_command(),
+        &[&text],
+        64,
+        PROBE_SECONDS,
+        |_| {},
+    )
+    .await
+    {
+        Ok(output) if output.succeeded(b"SAVED\n") || output.succeeded(b"KEPT\n") => {
+            let _ = events.send(Event::Detail(format!(
+                "Coding backup {}: {}",
+                coding::BACKUP,
+                if output.stdout == b"KEPT\n" {
+                    "kept from an earlier change"
+                } else {
+                    "saved"
+                }
+            )));
+            Ok(())
+        }
+        Ok(output) => Err(format!(
+            "The coding found could not be saved on the head unit, so nothing changed ({}).",
+            output.describe()
+        )),
+        Err(error) => Err(format!(
+            "The coding found could not be saved on the head unit, so nothing changed ({error})."
+        )),
+    }
+}
+
+/// The values saved before the installer's first change.
+async fn load_backup(link: &Link, events: &mpsc::Sender<Event>) -> Result<coding::Coding, String> {
+    let output = execute(
+        link,
+        &coding::load_backup_command(),
+        &[],
+        1024,
+        PROBE_SECONDS,
+        |_| {},
+    )
+    .await
+    .map_err(|error| format!("The saved coding could not be read ({error}). Nothing changed."))?;
+    let _ = events.send(Event::Detail(format!(
+        "Coding backup: {}",
+        output.describe()
+    )));
+    match output.exit {
+        Some(6) => Err("There is no saved coding on this head unit: the installer has not changed its coding, or it was restored already. Nothing changed.".into()),
+        Some(0) => coding::parse(&output.stdout).map_err(|error| {
+            format!("The saved coding in {} is not readable ({error}). Nothing changed.", coding::BACKUP)
+        }),
+        _ => Err(format!(
+            "The saved coding could not be read ({}). Nothing changed.",
+            output.describe()
+        )),
+    }
+}
+
+/// Deletes the backup once restored; says whether it is gone.
+async fn drop_backup(link: &Link, events: &mpsc::Sender<Event>) -> bool {
+    match execute(
+        link,
+        &coding::drop_backup_command(),
+        &[],
+        64,
+        PROBE_SECONDS,
+        |_| {},
+    )
+    .await
+    {
+        Ok(output) if output.succeeded(b"OK\n") => true,
+        result => {
+            let _ = events.send(Event::Detail(format!(
+                "The coding backup was not deleted: {}",
+                match result {
+                    Ok(output) => output.describe(),
+                    Err(error) => error,
+                }
+            )));
+            false
         }
     }
 }
@@ -1109,6 +1416,12 @@ async fn run_bench(
 ) -> (bool, String) {
     if action == bench::Action::CollectAll {
         return run_collect(link, events).await;
+    }
+    if matches!(
+        action,
+        bench::Action::CodeForApps | bench::Action::RestoreCoding
+    ) {
+        return run_coding(link, action, events).await;
     }
     if action != bench::Action::RemoveAll {
         return run_bench_command(link, action, test_app, events).await;
@@ -1701,6 +2014,8 @@ mod tests {
         root: PathBuf,
         plugins: PathBuf,
         launcher: Option<PathBuf>,
+        /// A stand-in for iDrive's coding shell; without one there is none.
+        coding: Option<PathBuf>,
     }
 
     #[derive(Clone)]
@@ -1808,6 +2123,17 @@ mod tests {
                 session.close(channel)?;
                 return Ok(());
             }
+            // Only a shell target runs the coding commands; elsewhere the
+            // head unit refuses them, as one without a coding shell would fail.
+            if self.shell.is_none()
+                && (command.windows(13).any(|part| part == b"sysetshellevo")
+                    || command
+                        .windows(coding::BACKUP_DIR.len())
+                        .any(|part| part == coding::BACKUP_DIR.as_bytes()))
+            {
+                session.channel_failure(channel)?;
+                return Ok(());
+            }
             if self.shell.is_some() && command != REMOTE_SYSTEM.as_bytes() {
                 self.upload = Some((String::from_utf8_lossy(command).into_owned(), Vec::new()));
                 session.channel_success(channel)?;
@@ -1886,6 +2212,21 @@ mod tests {
                         script = script.replace(bench::LAUNCHER, launcher.to_str().unwrap());
                     }
                     let hmi_root = shell.plugins.parent().unwrap();
+                    // Before ROOT, which is a prefix of the backup folder.
+                    script = script
+                        .replace(
+                            coding::BACKUP_DIR,
+                            shell.root.with_extension("coding").to_str().unwrap(),
+                        )
+                        .replace(
+                            coding::SHELL,
+                            shell
+                                .coding
+                                .as_deref()
+                                .unwrap_or(std::path::Path::new("/nonexistent/sysetshellevo"))
+                                .to_str()
+                                .unwrap(),
+                        );
                     script = script
                         .replace(bench::PLUGINS, shell.plugins.to_str().unwrap())
                         .replace(
@@ -2176,7 +2517,7 @@ mod tests {
     fn next(receive: &mpsc::Receiver<Event>) -> Event {
         loop {
             match receive.recv_timeout(Duration::from_secs(15)).unwrap() {
-                Event::Note(_) | Event::Detail(_) | Event::Phase { .. } => {}
+                Event::Note(_) | Event::Detail(_) | Event::Phase { .. } | Event::Coding(_) => {}
                 event => return event,
             }
         }
@@ -2202,6 +2543,13 @@ mod tests {
         }
         commands.push(bench::REMOUNT.into());
         commands.push(bench::REMOUNT_READ_ONLY.into());
+        commands.extend([
+            coding::read_command(),
+            coding::write_command(),
+            coding::save_backup_command(),
+            coding::load_backup_command(),
+            coding::drop_backup_command(),
+        ]);
         commands.push(bench::provision("nbt-test-1", 1, 1, &"ab".repeat(32)).unwrap());
         commands.push(format!(
             "{path}/launcher --stage-update 1 {}",
@@ -2358,7 +2706,7 @@ mod tests {
                     {
                         saw_writable = true
                     }
-                    Event::Message(_) | Event::Note(_) | Event::Detail(_) => {}
+                    Event::Message(_) | Event::Note(_) | Event::Detail(_) | Event::Coding(_) => {}
                     Event::RestartNeeded => restart = true,
                     Event::InstallFinished(success) => {
                         assert_eq!(success, response != 7);
@@ -2993,6 +3341,7 @@ mod tests {
                     root: dir.join("root"),
                     plugins: dir.join("Plugins"),
                     launcher: Some(launcher),
+                    coding: None,
                 }),
                 Algorithm::Ed25519,
             );
@@ -3020,6 +3369,237 @@ mod tests {
             assert!(details.iter().any(|line| line == last), "{details:?}");
             commands.send(Command::Disconnect).unwrap();
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Code for apps and Restore coding against a stand-in for iDrive's coding
+    /// shell that keeps its values in a file, as `dumpc`, `setc` and `store`
+    /// do on the head unit (coding.rs).
+    #[cfg(unix)]
+    #[test]
+    fn coding_is_read_switched_on_and_restored() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("nbt-coding-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let values = dir.join("values");
+        let shell = dir.join("sysetshellevo");
+        std::fs::write(
+            &shell,
+            format!(
+                r##"#!/bin/sh
+values={values}
+: > "$values.marks"
+while read -r command rest; do
+  printf '\nsyset:>'
+  case "$command" in
+    dumpc) value=$(sed -n "s/^$rest=//p" "$values")
+      if [ -n "$value" ]; then echo "setc $rest=$value"; else echo "#ERROR:ERRCLN_FAILED_DUMPCB $rest"; fi ;;
+    setc) echo "$rest" >> "$values.marks"; echo "#SET RESULT: SUCCESS" ;;
+    store) while IFS== read -r name value; do
+        grep -v "^$name=" "$values" > "$values.new"; echo "$name=$value" >> "$values.new"; mv "$values.new" "$values"
+      done < "$values.marks"; : > "$values.marks"; echo "#SET RESULT: SUCCESS" ;;
+    getlast) echo "#LAST STORED CHANGE_ID=1" ;;
+    exit) exit 0 ;;
+    *) echo "Unknown command, type Help for info" ;;
+  esac
+done
+"##,
+                values = values.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let backup = dir.join("root.coding").join("backup");
+        let set = |text: &str| std::fs::write(&values, text).unwrap();
+        let sorted = || {
+            let mut lines: Vec<String> = std::fs::read_to_string(&values)
+                .unwrap()
+                .lines()
+                .map(str::to_owned)
+                .collect();
+            lines.sort();
+            lines.join(" ")
+        };
+        let target = ShellTarget {
+            root: dir.join("root"),
+            plugins: dir.join("Plugins"),
+            launcher: None,
+            coding: Some(shell.clone()),
+        };
+        // Connects and returns the coding status read after Connect.
+        let connect = || {
+            let port = serve_target(0, None, Some(target.clone()), Algorithm::Ed25519);
+            let (send, receive) = mpsc::channel();
+            let commands = start(settings(port, "test-secret"), send);
+            let status = loop {
+                match receive.recv_timeout(Duration::from_secs(30)).unwrap() {
+                    Event::Coding(found) => break found,
+                    Event::Finished(message) => panic!("{message}"),
+                    _ => {}
+                }
+            };
+            (commands, receive, status)
+        };
+        // Runs a tool; returns its outcome, the statuses sent and whether a
+        // restart was asked.
+        let run = |commands: &async_mpsc::UnboundedSender<Command>,
+                   receive: &mpsc::Receiver<Event>,
+                   action: bench::Action| {
+            commands
+                .send(Command::Bench {
+                    action,
+                    test_app: None,
+                })
+                .unwrap();
+            let (mut statuses, mut restart) = (Vec::new(), false);
+            loop {
+                match receive.recv_timeout(Duration::from_secs(60)).unwrap() {
+                    Event::Coding(status) => statuses.push(status),
+                    Event::RestartNeeded => restart = true,
+                    Event::BenchFinished { ok, message } => {
+                        return (ok, message, statuses, restart);
+                    }
+                    Event::Finished(message) => panic!("{message}"),
+                    _ => {}
+                }
+            }
+        };
+
+        // A Supra: all three off.
+        set("REMOTE_HMI=NICHT_AKTIV\nA4A=NICHT_AKTIV\nA4A_REMOTE_APPS=NICHT_AKTIV\nA4A_XL=AKTIV\n");
+        let (commands, receive, status) = connect();
+        assert_eq!(
+            status,
+            coding::Status {
+                known: true,
+                coded: false,
+                codable: true,
+                restorable: false
+            }
+        );
+        let (ok, message, statuses, restart) = run(&commands, &receive, bench::Action::CodeForApps);
+        assert!(ok && restart, "{message}");
+        assert!(message.starts_with("Coded for apps"), "{message}");
+        assert_eq!(
+            statuses.last(),
+            Some(&coding::Status {
+                known: true,
+                coded: true,
+                codable: false,
+                restorable: true
+            })
+        );
+        assert_eq!(
+            sorted(),
+            "A4A=AKTIV A4A_REMOTE_APPS=AKTIV A4A_XL=AKTIV REMOTE_HMI=AKTIV"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&backup).unwrap(),
+            "setc REMOTE_HMI=NICHT_AKTIV\nsetc A4A=NICHT_AKTIV\nsetc A4A_REMOTE_APPS=NICHT_AKTIV\n"
+        );
+        // Coded already: nothing written, no restart.
+        let (ok, message, _, restart) = run(&commands, &receive, bench::Action::CodeForApps);
+        assert!(
+            ok && !restart && message.starts_with("Already coded"),
+            "{message}"
+        );
+        // A dealer puts the factory values back: coding again keeps the first backup.
+        set("REMOTE_HMI=NICHT_AKTIV\nA4A=NICHT_AKTIV\nA4A_REMOTE_APPS=NICHT_AKTIV\nA4A_XL=AKTIV\n");
+        let (ok, message, _, _) = run(&commands, &receive, bench::Action::CodeForApps);
+        assert!(ok, "{message}");
+        assert!(
+            std::fs::read_to_string(&backup)
+                .unwrap()
+                .contains("REMOTE_HMI=NICHT_AKTIV")
+        );
+        // Restore puts the values found back and deletes the backup.
+        let (ok, message, statuses, restart) =
+            run(&commands, &receive, bench::Action::RestoreCoding);
+        assert!(
+            ok && restart && message.starts_with("Coding restored"),
+            "{message}"
+        );
+        assert_eq!(
+            sorted(),
+            "A4A=NICHT_AKTIV A4A_REMOTE_APPS=NICHT_AKTIV A4A_XL=AKTIV REMOTE_HMI=NICHT_AKTIV"
+        );
+        assert!(!backup.parent().unwrap().exists());
+        assert_eq!(
+            statuses.last(),
+            Some(&coding::Status {
+                known: true,
+                coded: false,
+                codable: true,
+                restorable: false
+            })
+        );
+        let (ok, message, _, _) = run(&commands, &receive, bench::Action::RestoreCoding);
+        assert!(
+            !ok && message.starts_with("There is no saved coding"),
+            "{message}"
+        );
+        commands.send(Command::Disconnect).unwrap();
+
+        // A BMW with A4A on: only the two others change, and only they come back.
+        set("REMOTE_HMI=NICHT_AKTIV\nA4A=AKTIV\nA4A_REMOTE_APPS=nicht_aktiv\n");
+        let (commands, receive, status) = connect();
+        assert!(status.codable && !status.coded);
+        let (ok, message, _, _) = run(&commands, &receive, bench::Action::CodeForApps);
+        assert!(ok, "{message}");
+        assert_eq!(sorted(), "A4A=AKTIV A4A_REMOTE_APPS=aktiv REMOTE_HMI=AKTIV");
+        let (ok, message, _, _) = run(&commands, &receive, bench::Action::RestoreCoding);
+        assert!(ok, "{message}");
+        assert_eq!(
+            sorted(),
+            "A4A=AKTIV A4A_REMOTE_APPS=nicht_aktiv REMOTE_HMI=NICHT_AKTIV"
+        );
+        commands.send(Command::Disconnect).unwrap();
+
+        // A value the installer does not know is never written.
+        set("REMOTE_HMI=0x01\nA4A=NICHT_AKTIV\nA4A_REMOTE_APPS=NICHT_AKTIV\n");
+        let (commands, receive, status) = connect();
+        assert!(status.known && !status.codable && !status.coded);
+        let (ok, message, _, restart) = run(&commands, &receive, bench::Action::CodeForApps);
+        assert!(
+            !ok && !restart && message.contains("does not change"),
+            "{message}"
+        );
+        assert!(!backup.exists());
+        assert_eq!(
+            sorted(),
+            "A4A=NICHT_AKTIV A4A_REMOTE_APPS=NICHT_AKTIV REMOTE_HMI=0x01"
+        );
+        commands.send(Command::Disconnect).unwrap();
+
+        // No coding shell: the coding is unknown and nothing is offered.
+        let port = serve_target(
+            0,
+            None,
+            Some(ShellTarget {
+                coding: None,
+                ..target.clone()
+            }),
+            Algorithm::Ed25519,
+        );
+        let (send, receive) = mpsc::channel();
+        let commands = start(settings(port, "test-secret"), send);
+        loop {
+            match receive.recv_timeout(Duration::from_secs(30)).unwrap() {
+                Event::Coding(status) => {
+                    assert_eq!(status, coding::Status::default());
+                    break;
+                }
+                Event::Finished(message) => panic!("{message}"),
+                _ => {}
+            }
+        }
+        let (ok, message, _, _) = run(&commands, &receive, bench::Action::CodeForApps);
+        assert!(
+            !ok && message.contains("not on this head unit"),
+            "{message}"
+        );
+        commands.send(Command::Disconnect).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3125,6 +3705,7 @@ mod tests {
                 root: unused.join("root"),
                 plugins: unused.join("Plugins"),
                 launcher: None,
+                coding: None,
             }),
             Algorithm::Ed25519,
         );
@@ -3204,6 +3785,7 @@ mod tests {
                 root: root.clone(),
                 plugins: plugins.clone(),
                 launcher: launcher.clone(),
+                coding: None,
             }),
             Algorithm::Ed25519,
         );

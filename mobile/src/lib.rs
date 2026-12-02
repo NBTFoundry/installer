@@ -238,8 +238,18 @@ pub enum InstallerEvent {
     UpdateFinished {
         ok: bool,
     },
-    /// The head unit has to restart to load the new plugin; offer a restart.
+    /// The head unit has to restart to load the new plugin or apply new
+    /// coding; offer a restart.
     RestartNeeded,
+    /// The head unit's coding for apps (after Connect and each coding change):
+    /// `known` false when it could not be read; `codable` offers Code for apps,
+    /// `restorable` Restore coding.
+    Coding {
+        known: bool,
+        coded: bool,
+        codable: bool,
+        restorable: bool,
+    },
     ToolFinished {
         ok: bool,
         message: String,
@@ -278,6 +288,10 @@ pub enum Tool {
     RemoveAll,
     RestartIdrive,
     CollectAll,
+    /// Switches on the coding values iDrive needs for apps, after saving those found.
+    CodeForApps,
+    /// Puts back the coding values saved before the first CodeForApps.
+    RestoreCoding,
     /// The automatic capture shim on again (after it failed or was turned off),
     /// or off, as the Windows installer's Shim on and Shim off.
     Shim {
@@ -372,6 +386,8 @@ impl Session {
             Tool::RemoveAll => bench::Action::RemoveAll,
             Tool::RestartIdrive => bench::Action::RestartIdrive,
             Tool::CollectAll => bench::Action::CollectAll,
+            Tool::CodeForApps => bench::Action::CodeForApps,
+            Tool::RestoreCoding => bench::Action::RestoreCoding,
             Tool::Shim { on } => bench::Action::Shim(on),
         };
         self.commands
@@ -423,6 +439,12 @@ fn convert(event: ssh::Event, pending: &Mutex<Option<oneshot::Sender<bool>>>) ->
         E::InstallFinished(ok) => InstallerEvent::InstallFinished { ok },
         E::UpdateFinished(ok) => InstallerEvent::UpdateFinished { ok },
         E::RestartNeeded => InstallerEvent::RestartNeeded,
+        E::Coding(status) => InstallerEvent::Coding {
+            known: status.known,
+            coded: status.coded,
+            codable: status.codable,
+            restorable: status.restorable,
+        },
         E::BenchFinished { ok, message } => InstallerEvent::ToolFinished { ok, message },
         E::LogFetched { system, data } => InstallerEvent::LogFetched { system, data },
         E::Collected(data) => InstallerEvent::Collected { data },

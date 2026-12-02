@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The installer's working parts, shared by the desktop installer (the root
 //! crate) and the phone app (`mobile/`, through UniFFI): the SSH session with
-//! its install, update and test-tool steps, the HSFZ gateway search, the SSH
+//! its install, update, coding and test-tool steps, the HSFZ gateway search, the SSH
 //! activation relay, the head-unit search, and the signed manager release
 //! embedded at build time.
 //!
@@ -11,6 +11,7 @@
 pub mod activation;
 pub mod bench;
 pub mod bundle;
+pub mod coding;
 pub mod collect;
 pub mod discovery;
 #[cfg(feature = "fetch")]

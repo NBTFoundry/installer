@@ -177,17 +177,29 @@ A failure leaves the connection usable, so Install can be retried at once. After
 an install, or an update that replaced the iDrive plugin, the installer offers to
 restart the head unit; the application never reboots it on its own.
 
-No App Manager in iDrive after that restart: the head unit is not coded for
-apps, and iDrive refuses the plugin without a message. Some are not, the Toyota
-GR Supra's among them. In HU_NBT, set `REMOTE_HMI`, `A4A` and
-`A4A_REMOTE_APPS` to `aktiv` (BimmerCode expert mode or E-Sys), code it and
-restart the head unit; nothing needs installing again.
+## Coding for apps
 
-On every Connect to an installed head unit the installer runs the launcher's
-read-only `--plugin-status`: when iDrive has restarted since the install and
-still does not have the plugin mapped, it is not coded for apps, and the
-installer says so with the coding step. A head unit not yet restarted since the
-install, or a launcher too old to know the check, says nothing.
+iDrive loads the plugin only on a head unit coded for apps: HU_NBT
+`REMOTE_HMI`, `A4A` and `A4A_REMOTE_APPS` set to `aktiv`. A Toyota GR Supra,
+and a BMW or MINI without the Apps option, has them off; iDrive then refuses
+the plugin without a message and App Manager never appears.
+
+- **On every Connect** the installer reads the three values with iDrive's own
+  coding shell (`/opt/sys/bin/sysetshellevo`: `dumpc`, read-only; through
+  `on -f hu-omap` where SSH lands on `hu-jacinto`) and says whether the head
+  unit is coded. Where they cannot be read, an installed launcher's
+  `--plugin-status` still tells a head unit that never loads the plugin.
+- **Code for apps…** (shown when a value is `nicht_aktiv`) asks first, saves
+  the values found to `/var/opt/nbt-manager-coding/backup` (first change only),
+  sets what is off to `aktiv` (`setc`, `store`), reads the values again and
+  offers the head unit restart that applies them. Other values (not
+  `aktiv`/`nicht_aktiv`) are never written: code those with BimmerCode or E-Sys.
+- **Restore coding…** (shown while a backup exists) puts the saved values back
+  and deletes the backup. Remove NBT Manager keeps it.
+
+A dealer's coding or software update puts the factory values back; Connect
+then offers Code for apps again. BimmerCode (expert mode) or E-Sys do the same
+by hand.
 
 ## Test tools
 
@@ -229,8 +241,9 @@ application data folder.
 Each remote command runs in a login shell (`/bin/sh -l -c '…'`), which has the
 session's `PATH` and `LD_LIBRARY_PATH`. Commands use only the QNX shell's
 built-ins (`echo`, `test`, `umask`, `:`) and `mkdir`, `cat`, `chmod`, `rm`,
-`mount`, `sloginfo` and `OnOffDSICommander`, and contain no user input; the
-controller settings travel on standard input. The head unit has no `printf` and
+`mount`, `sloginfo`, `OnOffDSICommander`, iDrive's coding shell
+`sysetshellevo` and `on`, and contain no user input; the controller settings
+and the coding shell's commands travel on standard input. The head unit has no `printf` and
 no `rmdir`; a test keeps both out.
 
 ## Connection

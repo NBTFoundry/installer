@@ -4,7 +4,8 @@
 //! Commands use only what the head unit's minimal image is known to have:
 //! the QNX shell's built-ins (echo, test, umask, :), cat, chmod, rm, mount,
 //! sloginfo and OnOffDSICommander, as typed in an SSH session (ssh.rs runs
-//! each in a login shell).
+//! each in a login shell); the coding tools add iDrive's coding shell and
+//! `on` (coding.rs).
 //! It has no printf (the first in-car install failed on it). Each is used as
 //! the QNX 6.5 utility reference documents it. That reference does not say
 //! whether `rm -f` exits 0 when a file is missing, so no command depends on
@@ -72,6 +73,11 @@ pub enum Action {
     /// (the applications' too), the audio connections, the processes and the
     /// manager's files.
     CollectAll,
+    /// Switches on the coding values iDrive needs for apps (coding.rs), after
+    /// saving those found; a head unit restart applies them.
+    CodeForApps,
+    /// Puts back the coding values saved before the first CodeForApps.
+    RestoreCoding,
 }
 
 /// The remote command for an action, as typed in an SSH session (`ssh.rs`
@@ -109,7 +115,10 @@ pub fn command(action: &Action) -> Option<String> {
         Action::Shim(on) => {
             format!("{LAUNCHER} --shim {}", if *on { "on" } else { "off" })
         }
-        Action::ProvisionTestApp | Action::CollectAll => return None,
+        Action::ProvisionTestApp
+        | Action::CollectAll
+        | Action::CodeForApps
+        | Action::RestoreCoding => return None,
     })
 }
 
@@ -237,6 +246,8 @@ pub fn done(action: &Action, bytes: usize) -> String {
         Action::Shim(true) => "Shim on: iDrive loads it at its next start and keeps it after 60 s of running.".into(),
         Action::Shim(false) => "Shim off: iDrive starts without it from its next start.".into(),
         Action::CollectAll => format!("Collected {bytes} bytes: logs (the applications' too), audio connections, processes and the manager's files."),
+        Action::CodeForApps => "Coded for apps: REMOTE_HMI, A4A and A4A_REMOTE_APPS are aktiv. Restart the head unit: iDrive applies coding when it starts, then App Manager appears.".into(),
+        Action::RestoreCoding => "Coding restored to the values found before the installer changed it. Restart the head unit to apply it.".into(),
     }
 }
 
