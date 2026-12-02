@@ -98,7 +98,20 @@ pub fn car_udp(local: Ipv4Addr) -> io::Result<UdpSocket> {
 /// A TCP connection to `host:port` on the internet, its name resolved on the
 /// same network. Callers bound the wait.
 pub async fn internet_tcp(host: &str, port: u16) -> io::Result<TcpStream> {
-    let network = networks().internet;
+    let cfg = networks();
+    match internet_tcp_on(host, port, cfg.internet).await {
+        Ok(stream) => Ok(stream),
+        // Over tethered Ethernet (`car` is None), Android's default network is
+        // the phone's own internet (Wi-Fi or cellular), never a car Wi-Fi:
+        // fall back to it if the selected handle failed DNS or connect.
+        Err(_) if cfg.internet.is_some() && cfg.car.is_none() => {
+            internet_tcp_on(host, port, None).await
+        }
+        Err(error) => Err(error),
+    }
+}
+
+async fn internet_tcp_on(host: &str, port: u16, network: Option<u64>) -> io::Result<TcpStream> {
     let addresses = resolve(host, port, network).await?;
     let mut last = io::Error::new(io::ErrorKind::NotFound, "the name has no address");
     for address in addresses {

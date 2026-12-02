@@ -26,28 +26,35 @@ pub(super) async fn after_activation(
         let _ = events.send(Event::Message("SSH enabled; connecting…"));
     }
     let mut result = None;
-    for _ in 0..if direct { 10 } else { 0 } {
+    let attempts = if direct {
+        if confirmed { 10 } else { 1 }
+    } else {
+        0
+    };
+    for i in 0..attempts {
         tokio::select! {
             attempt = connect_tcp(&settings.host, settings.port) => if attempt.is_some() { result = attempt; break; },
             _ = commands.recv() => return Err("Connection cancelled."),
         }
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(1)) => {},
-            _ = commands.recv() => return Err("Connection cancelled."),
+        if i + 1 < attempts {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {},
+                _ = commands.recv() => return Err("Connection cancelled."),
+            }
         }
     }
     if result.is_none() {
-        let patience = if direct {
+        let patience = if direct || !confirmed {
             Duration::ZERO
         } else {
             SEARCH_AFTER_ACTIVATION
         };
         result = tokio::select! {
-            found = connect_elsewhere(settings, events, vec![gateway], patience) => found,
+            (found, _) = connect_elsewhere(settings, events, vec![gateway], patience) => found,
             _ = commands.recv() => return Err("Connection cancelled."),
         };
     }
-    if result.is_none() && !direct {
+    if result.is_none() && !direct && confirmed {
         let _ = events.send(Event::Note(format!(
             "Nothing on the car's network accepted SSH within {} seconds. If you \
              know the head unit's address on the adapter's network, type it under \
@@ -160,5 +167,35 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(result.unwrap_err(), "Connection cancelled.");
+    }
+
+    #[tokio::test]
+    async fn failed_activation_on_indirect_network_stops_immediately() {
+        let mut settings = Settings {
+            host: "169.254.199.119".into(),
+            port: 22,
+            user: "root".into(),
+            password: Zeroizing::new(String::new()),
+            gateway: None,
+        };
+        let (events, _notes) = mpsc::channel();
+        let (_send, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            after_activation(
+                Err("name lookup failed: No address associated with hostname".into()),
+                &mut settings,
+                &events,
+                &mut commands,
+                Ipv4Addr::LOCALHOST,
+                false,
+            ),
+        )
+        .await
+        .expect("must not wait 60s when activation never succeeded");
+        assert_eq!(
+            result.unwrap_err(),
+            "Activation did not complete and SSH did not become reachable."
+        );
     }
 }

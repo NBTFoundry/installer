@@ -31,8 +31,8 @@ use std::{
 /// in it is the configured one, already tried.
 const HOST_BITS: std::ops::RangeInclusive<u32> = 2..=8;
 /// Connections open at once.
-const AT_ONCE: usize = 64;
-const PER_HOST: Duration = Duration::from_millis(400);
+const AT_ONCE: usize = 128;
+const PER_HOST: Duration = Duration::from_millis(250);
 /// A bound on the whole search, whatever the interfaces report.
 const MAX_CANDIDATES: usize = 512;
 

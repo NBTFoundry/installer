@@ -158,13 +158,14 @@ async fn connect_tcp(host: &str, port: u16) -> Option<tokio::net::TcpStream> {
 /// empty or not on a network here. The networks are searched again every
 /// `SEARCH_INTERVAL` until something accepts or `patience` has passed: just
 /// after SSH is enabled, the head unit can take a while to accept.
-/// On success `settings.host` becomes the address that answered.
+/// Returns the connected stream (and updates `settings.host`) plus the
+/// gateways seen so a follow-up activation does not repeat the UDP search.
 async fn connect_elsewhere(
     settings: &mut Settings,
     events: &mpsc::Sender<Event>,
     known: Vec<std::net::Ipv4Addr>,
     patience: Duration,
-) -> Option<tokio::net::TcpStream> {
+) -> (Option<tokio::net::TcpStream>, Vec<std::net::Ipv4Addr>) {
     let skip = settings.host.parse::<std::net::Ipv4Addr>().ok();
     let mut gateways = known;
     let mut targets = sweep::around(&gateways, skip);
@@ -173,7 +174,7 @@ async fn connect_elsewhere(
         targets = sweep::around(&gateways, skip);
     }
     if targets.is_empty() {
-        return None;
+        return (None, gateways);
     }
     let _ = events.send(Event::Message(
         "Looking for the head unit on the car's network…",
@@ -189,14 +190,16 @@ async fn connect_elsewhere(
         targets.len()
     )));
     let found = sweep::wait(settings.port, &targets, patience, SEARCH_INTERVAL).await;
-    let first = *found.first()?;
+    let Some(&first) = found.first() else {
+        return (None, gateways);
+    };
     let _ = events.send(Event::Note(format!(
         "No answer at {}; SSH answers at {}. Using {first}.",
         settings.host,
         list(&found)
     )));
     settings.host = first.to_string();
-    connect_tcp(&settings.host, settings.port).await
+    (connect_tcp(&settings.host, settings.port).await, gateways)
 }
 
 /// How long the search keeps looking after SSH was enabled, and how often.
@@ -1724,8 +1727,8 @@ async fn run(
     };
     // The head unit may hold another address, on the car's own network, with
     // SSH already enabled there: look before concluding SSH is off.
-    let tcp = match tcp {
-        Some(stream) => Some(stream),
+    let (tcp, discovered_gateways) = match tcp {
+        Some(stream) => (Some(stream), Vec::new()),
         None => {
             let known = settings.gateway.into_iter().collect();
             tokio::select! {
@@ -1768,7 +1771,7 @@ async fn run(
             (base, count) = (3, 6);
             // A gateway address typed under Connection settings skips the
             // search: after a Wi-Fi ENET adapter, the car can keep an address
-            // the search does not reach.
+            // the search does not reach. Reuse a gateway found seconds ago too.
             let found = if let Some(ip) = settings.gateway {
                 phase(
                     1,
@@ -1776,6 +1779,9 @@ async fn run(
                     "Using the gateway address from Connection settings",
                 );
                 Ok(ip)
+            } else if let [ip] = discovered_gateways.as_slice() {
+                phase(1, count, "Using the vehicle gateway found on the network");
+                Ok(*ip)
             } else {
                 phase(1, count, "Searching for the vehicle gateway");
                 let _ = events.send(Event::Message("Searching for the vehicle gateway…"));
