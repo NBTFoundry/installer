@@ -146,8 +146,14 @@ async fn connect_tcp(host: &str, port: u16) -> Option<tokio::net::TcpStream> {
         .flatten()
 }
 
-/// Looks for the head unit on the car's own networks and connects to it, when
-/// the configured address does not answer.
+#[derive(Debug)]
+pub(super) enum Found {
+    Direct(tokio::net::TcpStream),
+    Discovered(Vec<std::net::Ipv4Addr>),
+}
+
+/// Looks for the head unit on the car's own networks and returns all hosts
+/// answering on the SSH port, when the configured address does not answer.
 ///
 /// The car's modules are DHCP clients, so behind a Wi-Fi ENET adapter the head
 /// unit holds an address on the adapter's network as well as its link-local
@@ -158,14 +164,14 @@ async fn connect_tcp(host: &str, port: u16) -> Option<tokio::net::TcpStream> {
 /// empty or not on a network here. The networks are searched again every
 /// `SEARCH_INTERVAL` until something accepts or `patience` has passed: just
 /// after SSH is enabled, the head unit can take a while to accept.
-/// Returns the connected stream (and updates `settings.host`) plus the
-/// gateways seen so a follow-up activation does not repeat the UDP search.
-async fn connect_elsewhere(
-    settings: &mut Settings,
+/// Returns the answering addresses plus the gateways seen so a follow-up
+/// activation does not repeat the UDP search.
+pub(super) async fn find_elsewhere(
+    settings: &Settings,
     events: &mpsc::Sender<Event>,
     known: Vec<std::net::Ipv4Addr>,
     patience: Duration,
-) -> (Option<tokio::net::TcpStream>, Vec<std::net::Ipv4Addr>) {
+) -> (Vec<std::net::Ipv4Addr>, Vec<std::net::Ipv4Addr>) {
     let skip = settings.host.parse::<std::net::Ipv4Addr>().ok();
     let mut gateways = known;
     let mut targets = sweep::around(&gateways, skip);
@@ -174,7 +180,7 @@ async fn connect_elsewhere(
         targets = sweep::around(&gateways, skip);
     }
     if targets.is_empty() {
-        return (None, gateways);
+        return (Vec::new(), gateways);
     }
     let _ = events.send(Event::Message(
         "Looking for the head unit on the car's network…",
@@ -190,16 +196,14 @@ async fn connect_elsewhere(
         targets.len()
     )));
     let found = sweep::wait(settings.port, &targets, patience, SEARCH_INTERVAL).await;
-    let Some(&first) = found.first() else {
-        return (None, gateways);
-    };
-    let _ = events.send(Event::Note(format!(
-        "No answer at {}; SSH answers at {}. Using {first}.",
-        settings.host,
-        list(&found)
-    )));
-    settings.host = first.to_string();
-    (connect_tcp(&settings.host, settings.port).await, gateways)
+    if !found.is_empty() {
+        let _ = events.send(Event::Note(format!(
+            "No answer at {}; SSH answers at {}.",
+            settings.host,
+            list(&found)
+        )));
+    }
+    (found, gateways)
 }
 
 /// How long the search keeps looking after SSH was enabled, and how often.
@@ -263,7 +267,68 @@ fn unreachable_address(host: &str) -> Option<String> {
     ))
 }
 
-const REMOTE_SYSTEM: &str = "uname -s";
+const TARGET_PROBE: &str = "uname -s && uname -n && if test -d /opt/hmi/ID5/data/ro/Plugins || test -d /fs/sda0/opt; then echo direct; elif test -d /net/hu-omap/opt/hmi/ID5/data/ro/Plugins || test -d /net/hu-omap/fs/sda0/opt; then echo hu-omap; else echo other; fi";
+const TARGET_PROBE_MAX: usize = 256;
+const MAX_SSH_CANDIDATES: usize = 8;
+const EXTRA_HANDSHAKE_SECONDS: u64 = 15;
+const EXTRA_AUTH_SECONDS: u64 = 15;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Probe {
+    HmiDirect { node: String },
+    ViaOmap { node: String },
+    OtherQnx { node: String },
+    Unsupported,
+}
+
+impl Probe {
+    fn rank(&self) -> u8 {
+        match self {
+            Self::HmiDirect { .. } => 3,
+            Self::ViaOmap { .. } => 2,
+            Self::OtherQnx { .. } => 1,
+            Self::Unsupported => 0,
+        }
+    }
+}
+
+fn parse_probe(output: &Output) -> Probe {
+    if output.exit != Some(0) || output.truncated {
+        return Probe::Unsupported;
+    }
+    let Ok(text) = std::str::from_utf8(&output.stdout) else {
+        return Probe::Unsupported;
+    };
+    let Some(text) = text.strip_suffix('\n') else {
+        return Probe::Unsupported;
+    };
+    let mut lines = text
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line));
+    let Some(sys) = lines.next() else {
+        return Probe::Unsupported;
+    };
+    let Some(node) = lines.next() else {
+        return Probe::Unsupported;
+    };
+    let Some(role) = lines.next() else {
+        return Probe::Unsupported;
+    };
+    if lines.next().is_some()
+        || sys != "QNX"
+        || node.is_empty()
+        || !node.bytes().all(|b| (0x21..=0x7e).contains(&b))
+    {
+        return Probe::Unsupported;
+    }
+    let node = node.to_owned();
+    match role {
+        "direct" => Probe::HmiDirect { node },
+        "hu-omap" => Probe::ViaOmap { node },
+        "other" => Probe::OtherQnx { node },
+        _ => Probe::Unsupported,
+    }
+}
 
 /* Waits long enough for a slow link. A Wi-Fi ENET adapter bridges the car's
  * Ethernet onto Wi-Fi, which adds latency to every round trip of the old
@@ -277,10 +342,23 @@ const PROBE_SECONDS: u64 = 60;
 /* Every command runs as if typed in an SSH session: in a login shell, which
  * reads the profile and so has the session's PATH and LD_LIBRARY_PATH. The
  * shell sshd starts for a command reads no profile (dev20, dev22:
- * OnOffDSICommander not found, then its libraries not found). Commands are
- * fixed text and validated values without single quotes. */
+ * OnOffDSICommander not found, then its libraries not found). When SSH lands on
+ * hu-jacinto, `on -f hu-omap` runs the login shell on the HMI processor.
+ * Commands are fixed text and validated values without single quotes. */
+fn remote_shell(command: &str, on_omap: bool) -> Option<String> {
+    if command.contains('\'') {
+        return None;
+    }
+    Some(if on_omap {
+        format!("on -f hu-omap /bin/sh -l -c '{command}'")
+    } else {
+        format!("/bin/sh -l -c '{command}'")
+    })
+}
+
+#[cfg(test)]
 fn login_shell(command: &str) -> Option<String> {
-    (!command.contains('\'')).then(|| format!("/bin/sh -l -c '{command}'"))
+    remote_shell(command, false)
 }
 
 /* Counts the bytes written to the SSH socket. Upload progress follows what
@@ -326,6 +404,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
 struct Link {
     session: client::Handle<Handler>,
     wire: Arc<AtomicUsize>,
+    on_omap: bool,
 }
 
 /// Standard error kept per command, for the log; the rest is dropped.
@@ -434,7 +513,7 @@ async fn execute(
         Err(_) => return Err("timed out opening an SSH channel".into()),
     };
     let (mut reader, writer) = channel.split();
-    let Some(command) = login_shell(command) else {
+    let Some(command) = remote_shell(command, link.on_omap) else {
         return Err("command contains a single quote".into());
     };
     match tokio::time::timeout_at(deadline, writer.exec(true, command)).await {
@@ -549,29 +628,280 @@ async fn execute(
     Ok(output)
 }
 
-async fn qnx_probe(link: &Link, command: &'static str, events: &mpsc::Sender<Event>) -> bool {
+async fn probe_target(link: &Link, events: &mpsc::Sender<Event>) -> Probe {
     let started = std::time::Instant::now();
-    let result = execute(link, command, &[], 64, PROBE_SECONDS, |_| {}).await;
+    let result = execute(link, TARGET_PROBE, &[], TARGET_PROBE_MAX, PROBE_SECONDS, |_| {}).await;
+    let scope = if link.on_omap { " on hu-omap" } else { "" };
     let _ = events.send(Event::Detail(format!(
-        "`{command}` took {:.1} s",
+        "`{TARGET_PROBE}`{scope} took {:.1} s",
         started.elapsed().as_secs_f32()
     )));
     match result {
-        Ok(output)
-            if output.exit == Some(0)
-                && (output.stdout == b"QNX\n" || output.stdout == b"QNX\r\n") =>
-        {
-            true
-        }
         Ok(output) => {
-            let _ = events.send(Event::Detail(format!("`{command}`: {}", output.describe())));
-            false
+            let probe = parse_probe(&output);
+            if probe == Probe::Unsupported {
+                let _ = events.send(Event::Detail(format!(
+                    "`{TARGET_PROBE}`{scope}: {}",
+                    output.describe()
+                )));
+            } else {
+                let _ = events.send(Event::Detail(format!("Target probe{scope}: {probe:?}")));
+            }
+            probe
         }
         Err(error) => {
-            let _ = events.send(Event::Detail(format!("`{command}`: {error}")));
-            false
+            let _ = events.send(Event::Detail(format!("`{TARGET_PROBE}`{scope}: {error}")));
+            Probe::Unsupported
         }
     }
+}
+
+async fn disconnect_quietly(link: Link) {
+    let _ = tokio::time::timeout(
+        Duration::from_secs(1),
+        link.session
+            .disconnect(russh::Disconnect::ByApplication, "closed", "en"),
+    )
+    .await;
+}
+
+fn pick_error(current: &mut Option<(u8, &'static str)>, priority: u8, message: &'static str) {
+    if current.is_none_or(|(best, _)| priority >= best) {
+        *current = Some((priority, message));
+    }
+}
+
+struct ConnectOptions<'a> {
+    user: &'a str,
+    password: &'a str,
+    config: Arc<client::Config>,
+    events: &'a mpsc::Sender<Event>,
+    base: usize,
+    count: usize,
+    discovered: bool,
+}
+
+/// Connects to SSH candidates in order, preferring a host that directly mounts
+/// `/opt/hmi` (`hu-omap`), then `hu-jacinto` with `/net/hu-omap` reachable, then
+/// another QNX node. Returns `(chosen_host, link, probe)`.
+async fn connect_candidates(
+    candidates: Vec<(String, u16, Option<tokio::net::TcpStream>)>,
+    options: &ConnectOptions<'_>,
+    commands: &mut async_mpsc::UnboundedReceiver<Command>,
+) -> Result<(String, Link, Probe), &'static str> {
+    let emit_phase = |index: usize, label: &str| {
+        let _ = options.events.send(Event::Phase {
+            index,
+            count: options.count,
+            label: label.into(),
+            bytes: 0,
+        });
+    };
+    let mut best: Option<(String, Link, Probe)> = None;
+    let mut last_error: Option<(u8, &'static str)> = None;
+    let mut sent_login_phase = false;
+    let mut sent_probe_phase = false;
+    let candidates: Vec<_> = candidates.into_iter().take(MAX_SSH_CANDIDATES).collect();
+    let total = candidates.len();
+    for (index, (host, port, preconnected)) in candidates.into_iter().enumerate() {
+        let remaining = total.saturating_sub(index + 1);
+        let fallback_bounded = best.as_ref().is_some_and(|(_, _, probe)| {
+            matches!(probe, Probe::ViaOmap { .. } | Probe::OtherQnx { .. })
+        });
+        let handshake_seconds = if fallback_bounded {
+            EXTRA_HANDSHAKE_SECONDS
+        } else {
+            120
+        };
+        let auth_seconds = if fallback_bounded {
+            EXTRA_AUTH_SECONDS
+        } else {
+            AUTH_SECONDS
+        };
+        let stream = match preconnected {
+            Some(stream) => stream,
+            None => {
+                let attempt = tokio::select! {
+                    result = connect_tcp(&host, port) => result,
+                    _ = commands.recv() => {
+                        if let Some((_, old, _)) = best {
+                            disconnect_quietly(old).await;
+                        }
+                        return Err("Connection cancelled.");
+                    }
+                };
+                match attempt {
+                    Some(stream) => stream,
+                    None => {
+                        let _ = options.events.send(Event::Detail(format!(
+                            "Could not open SSH connection to {host}:{port}."
+                        )));
+                        pick_error(&mut last_error, 0, "SSH connection failed.");
+                        continue;
+                    }
+                }
+            }
+        };
+        let wire = Arc::new(AtomicUsize::new(0));
+        let handshake_started = std::time::Instant::now();
+        let handler = Handler {
+            events: options.events.clone(),
+        };
+        let connect = tokio::time::timeout(
+            Duration::from_secs(handshake_seconds),
+            client::connect_stream(
+                Arc::clone(&options.config),
+                Counted {
+                    inner: stream,
+                    written: wire.clone(),
+                },
+                handler,
+            ),
+        );
+        let connected = tokio::select! {
+            result = connect => result,
+            _ = commands.recv() => {
+                if let Some((_, old, _)) = best {
+                    disconnect_quietly(old).await;
+                }
+                return Err("Connection cancelled.");
+            }
+        };
+        let mut session = match connected {
+            Ok(Ok(session)) => session,
+            Ok(Err(error)) => {
+                let _ = options
+                    .events
+                    .send(Event::Detail(format!("SSH handshake ({host}): {error}")));
+                pick_error(&mut last_error, 1, "SSH connection failed.");
+                continue;
+            }
+            Err(_) => {
+                let _ = options.events.send(Event::Detail(format!(
+                    "SSH handshake ({host}): no answer within {handshake_seconds} s"
+                )));
+                pick_error(&mut last_error, 1, "SSH connection failed.");
+                continue;
+            }
+        };
+        // A slow handshake is the sign of a bridged link, and explains a slow
+        // install; the figure makes a later report specific.
+        let _ = options.events.send(Event::Detail(format!(
+            "SSH handshake took {:.1} s",
+            handshake_started.elapsed().as_secs_f32()
+        )));
+        if !sent_login_phase {
+            emit_phase(options.base + 1, "Logging in");
+            sent_login_phase = true;
+        }
+        let auth = tokio::select! {
+            result = tokio::time::timeout(
+                Duration::from_secs(auth_seconds),
+                session.authenticate_password(options.user.to_owned(), options.password.to_owned()),
+            ) => result,
+            _ = commands.recv() => {
+                if let Some((_, old, _)) = best {
+                    disconnect_quietly(old).await;
+                }
+                return Err("Connection cancelled.");
+            }
+        };
+        match auth {
+            Ok(Ok(ref result)) if result.success() => {}
+            Ok(Ok(_)) => {
+                let _ = options.events.send(Event::Detail(format!(
+                    "SSH authentication ({host}): password rejected."
+                )));
+                pick_error(
+                    &mut last_error,
+                    3,
+                    "SSH authentication failed: the head unit rejected the password.",
+                );
+                continue;
+            }
+            Ok(Err(error)) => {
+                let _ = options.events.send(Event::Detail(format!(
+                    "SSH authentication ({host}): {error}"
+                )));
+                pick_error(&mut last_error, 2, "SSH authentication failed.");
+                continue;
+            }
+            Err(_) => {
+                let _ = options.events.send(Event::Detail(format!(
+                    "SSH authentication ({host}): no answer in time."
+                )));
+                pick_error(
+                    &mut last_error,
+                    2,
+                    "SSH authentication failed: no answer in time.",
+                );
+                continue;
+            }
+        }
+        let link = Link {
+            session,
+            wire,
+            on_omap: false,
+        };
+        if !sent_probe_phase {
+            emit_phase(options.base + 2, "Checking the head unit");
+            sent_probe_phase = true;
+        }
+        let probe = tokio::select! {
+            result = probe_target(&link, options.events) => result,
+            _ = commands.recv() => {
+                disconnect_quietly(link).await;
+                if let Some((_, old, _)) = best {
+                    disconnect_quietly(old).await;
+                }
+                return Err("Connection cancelled.");
+            }
+        };
+        match &probe {
+            Probe::HmiDirect { node } => {
+                if let Some((_, old, _)) = best {
+                    disconnect_quietly(old).await;
+                }
+                if options.discovered {
+                    let _ = options
+                        .events
+                        .send(Event::Note(format!("Using {host} ({node}).")));
+                }
+                return Ok((host, link, probe));
+            }
+            Probe::ViaOmap { node } if remaining > 0 => {
+                let _ = options.events.send(Event::Detail(format!(
+                    "{host} is {node} (not the HMI processor); checking remaining SSH addresses…"
+                )));
+            }
+            Probe::OtherQnx { node } if remaining > 0 => {
+                let _ = options.events.send(Event::Detail(format!(
+                    "{host} is QNX ({node}) without the HMI filesystem; checking remaining SSH addresses…"
+                )));
+            }
+            Probe::Unsupported if remaining > 0 => {
+                let _ = options.events.send(Event::Detail(format!(
+                    "{host} did not answer as an NBT Evo QNX host; checking remaining SSH addresses…"
+                )));
+            }
+            _ => {}
+        }
+        let keep = best
+            .as_ref()
+            .is_none_or(|(_, _, existing)| probe.rank() > existing.rank());
+        if keep {
+            if let Some((_, old, _)) = best.replace((host, link, probe)) {
+                disconnect_quietly(old).await;
+            }
+        } else {
+            disconnect_quietly(link).await;
+        }
+    }
+    best.ok_or_else(|| {
+        last_error
+            .map(|(_, message)| message)
+            .unwrap_or("SSH connection failed.")
+    })
 }
 
 /// After a Connect, whether the head unit is coded for apps. The values are
@@ -1657,11 +1987,7 @@ pub fn start(
     commands
 }
 
-async fn run(
-    mut settings: Settings,
-    events: mpsc::Sender<Event>,
-    mut commands: async_mpsc::UnboundedReceiver<Command>,
-) -> &'static str {
+fn ssh_config() -> Arc<client::Config> {
     // The NBT-EVO runs an old sshd: AAD's documented command needs
     // `ssh -o HostKeyAlgorithms=+ssh-rsa -m hmac-sha1`, so it predates
     // rsa-sha2 signatures and hmac-sha2 (OpenSSH < 5.9) and has no
@@ -1680,7 +2006,7 @@ async fn run(
     ]);
     let mut ciphers = Preferred::default().cipher.to_vec();
     ciphers.extend([russh::cipher::AES_128_CBC, russh::cipher::AES_256_CBC]);
-    let config = client::Config {
+    Arc::new(client::Config {
         preferred: Preferred {
             kex: Cow::Owned(kex),
             key: Cow::Owned(keys),
@@ -1696,10 +2022,15 @@ async fn run(
         // OpenSSH's client, which works on the car, accepts 2048 bits.
         gex: client::GexParams::new(2048, 3072, 8192).expect("valid group exchange sizes"),
         ..Default::default()
-    };
-    let handler = Handler {
-        events: events.clone(),
-    };
+    })
+}
+
+async fn run(
+    mut settings: Settings,
+    events: mpsc::Sender<Event>,
+    mut commands: async_mpsc::UnboundedReceiver<Command>,
+) -> &'static str {
+    let config = ssh_config();
     let phase = |index: usize, count: usize, label: &str| {
         let _ = events.send(Event::Phase {
             index,
@@ -1727,18 +2058,20 @@ async fn run(
     };
     // The head unit may hold another address, on the car's own network, with
     // SSH already enabled there: look before concluding SSH is off.
-    let (tcp, discovered_gateways) = match tcp {
-        Some(stream) => (Some(stream), Vec::new()),
+    let (found, discovered_gateways) = match tcp {
+        Some(stream) => (Some(Found::Direct(stream)), Vec::new()),
         None => {
             let known = settings.gateway.into_iter().collect();
-            tokio::select! {
-                result = connect_elsewhere(&mut settings, &events, known, Duration::ZERO) => result,
+            let (hosts, gateways) = tokio::select! {
+                result = find_elsewhere(&settings, &events, known, Duration::ZERO) => result,
                 _ = commands.recv() => return "Connection cancelled.",
-            }
+            };
+            let found = (!hosts.is_empty()).then_some(Found::Discovered(hosts));
+            (found, gateways)
         }
     };
-    let stream = match tcp {
-        Some(stream) => stream,
+    let found = match found {
+        Some(found) => found,
         // Refused, unreachable or timed out: SSH is probably not enabled yet,
         // unless this computer has no address on the head unit's network.
         // (Failures after the TCP connection opens, such as a wrong password or
@@ -1822,68 +2155,86 @@ async fn run(
             )
             .await
             {
-                Ok(stream) => stream,
+                Ok(found) => found,
                 Err(error) => return error,
             }
         }
     };
-    let wire = Arc::new(AtomicUsize::new(0));
-    let handshake_started = std::time::Instant::now();
-    let connect = tokio::time::timeout(
-        Duration::from_secs(120),
-        client::connect_stream(
-            Arc::new(config),
-            Counted {
-                inner: stream,
-                written: wire.clone(),
-            },
-            handler,
+    let (candidates, discovered) = match found {
+        Found::Direct(stream) => (vec![(settings.host.clone(), settings.port, Some(stream))], false),
+        Found::Discovered(hosts) => (
+            hosts
+                .into_iter()
+                .map(|ip| (ip.to_string(), settings.port, None))
+                .collect(),
+            true,
         ),
-    );
-    let connected = tokio::select! {
-        result = connect => result,
-        _ = commands.recv() => return "Connection cancelled.",
     };
-    let mut session = match connected {
-        Ok(Ok(session)) => session,
-        Ok(Err(error)) => {
-            let _ = events.send(Event::Detail(format!("SSH handshake: {error}")));
-            return "SSH connection failed.";
-        }
-        Err(_) => {
-            let _ = events.send(Event::Detail(
-                "SSH handshake: no answer within 120 s".into(),
-            ));
-            return "SSH connection failed.";
-        }
-    };
-    // A slow handshake is the sign of a bridged link, and explains a slow
-    // install; the figure makes a later report specific.
-    let _ = events.send(Event::Detail(format!(
-        "SSH handshake took {:.1} s",
-        handshake_started.elapsed().as_secs_f32()
-    )));
-    phase(base + 1, count, "Logging in");
-    let secret = std::mem::take(&mut *settings.password);
-    let auth = tokio::select! {
-        result = tokio::time::timeout(Duration::from_secs(AUTH_SECONDS), session.authenticate_password(settings.user, secret)) => result,
-        _ = commands.recv() => return "Connection cancelled.",
-    };
-    match auth {
-        Ok(Ok(ref result)) if result.success() => {}
-        Ok(Ok(_)) => return "SSH authentication failed: the head unit rejected the password.",
-        Ok(Err(error)) => {
-            let _ = events.send(Event::Detail(format!("SSH authentication: {error}")));
-            return "SSH authentication failed.";
-        }
-        Err(_) => return "SSH authentication failed: no answer in time.",
+    if candidates.len() > MAX_SSH_CANDIDATES {
+        let _ = events.send(Event::Detail(format!(
+            "Found {} SSH hosts; checking the first {MAX_SSH_CANDIDATES}.",
+            candidates.len()
+        )));
     }
+    let secret = Zeroizing::new(std::mem::take(&mut *settings.password));
+    let connected = connect_candidates(
+        candidates,
+        &ConnectOptions {
+            user: &settings.user,
+            password: &secret,
+            config,
+            events: &events,
+            base,
+            count,
+            discovered,
+        },
+        &mut commands,
+    )
+    .await;
+    drop(secret);
+    let (chosen_host, mut link, probe) = match connected {
+        Ok(chosen) => chosen,
+        Err(error) => return error,
+    };
+    settings.host = chosen_host.clone();
     let _ = events.send(Event::Connected);
-    let mut link = Link { session, wire };
-    phase(base + 2, count, "Checking the head unit");
-    let target = tokio::select! {
-        result = qnx_probe(&link, REMOTE_SYSTEM, &events) => result,
-        _ = commands.recv() => return "Connection cancelled.",
+    let target = match probe {
+        Probe::HmiDirect { .. } => true,
+        Probe::ViaOmap { node } => {
+            link.on_omap = true;
+            let verified = tokio::select! {
+                result = probe_target(&link, &events) => result,
+                _ = commands.recv() => {
+                    disconnect_quietly(link).await;
+                    return "Connection cancelled.";
+                }
+            };
+            if matches!(verified, Probe::HmiDirect { .. }) {
+                let _ = events.send(Event::Note(format!(
+                    "Connected to {node} ({chosen_host}); running commands on hu-omap."
+                )));
+                true
+            } else {
+                link.on_omap = false;
+                let _ = events.send(Event::Note(format!(
+                    "Connected to {node} ({chosen_host}), but running commands on hu-omap over Qnet failed. Installation remains unavailable."
+                )));
+                false
+            }
+        }
+        Probe::OtherQnx { node } if node == "hu-jacinto" => {
+            let _ = events.send(Event::Note(format!(
+                "Connected to hu-jacinto ({chosen_host}), but the HMI processor (hu-omap) is not reachable over Qnet yet. Wait a moment and try again."
+            )));
+            false
+        }
+        Probe::OtherQnx { node } => {
+            if discovered {
+                let _ = events.send(Event::Note(format!("Using {chosen_host} ({node}).")));
+            }
+            true
+        }
+        Probe::Unsupported => false,
     };
     let _ = events.send(Event::Message(if target {
         "QNX responded. Storage and installation compatibility remain unverified."
@@ -2024,9 +2375,17 @@ mod tests {
         coding: Option<PathBuf>,
     }
 
+    #[derive(Clone, Copy)]
+    enum ServerRole {
+        Omap,
+        Jacinto { omap_reachable: bool },
+        OtherQnx(&'static str),
+    }
+
     #[derive(Clone)]
     struct TestServer {
         response: u8,
+        role: ServerRole,
         upload: Option<(String, Vec<u8>)>,
         install_path: Option<String>,
         native: Option<NativeTarget>,
@@ -2082,10 +2441,89 @@ mod tests {
             command: &[u8],
             session: &mut server::Session,
         ) -> Result<(), Self::Error> {
+            let (via_omap, command) = if let Some(rest) = command.strip_prefix(b"on -f hu-omap ") {
+                (true, rest)
+            } else {
+                (false, command)
+            };
             let command = command
                 .strip_prefix(b"/bin/sh -l -c '")
                 .and_then(|command| command.strip_suffix(b"'"))
                 .expect("every command runs in a login shell");
+            if via_omap {
+                match self.role {
+                    ServerRole::Jacinto {
+                        omap_reachable: true,
+                    } => {}
+                    ServerRole::Jacinto {
+                        omap_reachable: false,
+                    } => {
+                        session.channel_success(channel)?;
+                        session.extended_data(
+                            channel,
+                            1,
+                            b"on: No such file or directory (hu-omap)\n".to_vec(),
+                        )?;
+                        session.exit_status_request(channel, 1)?;
+                        session.eof(channel)?;
+                        session.close(channel)?;
+                        return Ok(());
+                    }
+                    ServerRole::Omap | ServerRole::OtherQnx(_) => {
+                        panic!("unexpected `on -f hu-omap` on non-Jacinto mock server");
+                    }
+                }
+            }
+            if command == TARGET_PROBE.as_bytes() {
+                session.channel_success(channel)?;
+                if via_omap {
+                    session.data(channel, b"QNX\nhu-omap\ndirect\n".to_vec())?;
+                    session.exit_status_request(channel, 0)?;
+                } else {
+                    match self.role {
+                        ServerRole::Omap => {
+                            let output: Vec<u8> = match self.response {
+                                1 => b"Linux\nmyhost\nother\n".to_vec(),
+                                2 => vec![b'X'; TARGET_PROBE_MAX + 4],
+                                _ => b"QNX\nhu-omap\ndirect\n".to_vec(),
+                            };
+                            session.data(channel, output)?;
+                            session.exit_status_request(
+                                channel,
+                                if self.response == 3 { 1 } else { 0 },
+                            )?;
+                        }
+                        ServerRole::Jacinto { omap_reachable } => {
+                            let output = if omap_reachable {
+                                b"QNX\nhu-jacinto\nhu-omap\n".to_vec()
+                            } else {
+                                b"QNX\nhu-jacinto\nother\n".to_vec()
+                            };
+                            session.data(channel, output)?;
+                            session.exit_status_request(channel, 0)?;
+                        }
+                        ServerRole::OtherQnx(name) => {
+                            session.data(channel, format!("QNX\n{name}\nother\n").into_bytes())?;
+                            session.exit_status_request(channel, 0)?;
+                        }
+                    }
+                }
+                session.eof(channel)?;
+                session.close(channel)?;
+                return Ok(());
+            }
+            if !via_omap && matches!(self.role, ServerRole::Jacinto { .. }) {
+                session.channel_success(channel)?;
+                session.extended_data(
+                    channel,
+                    1,
+                    b"mkdir: /tmp/nbt-manager-x: Function not implemented\n".to_vec(),
+                )?;
+                session.exit_status_request(channel, 1)?;
+                session.eof(channel)?;
+                session.close(channel)?;
+                return Ok(());
+            }
             // The remount makes the simulated plugin folder writable, as the
             // car's makes /fs/sda0 writable; response 11 refuses it.
             // The read-only remount restores the boot state; response 12
@@ -2140,13 +2578,13 @@ mod tests {
                 session.channel_failure(channel)?;
                 return Ok(());
             }
-            if self.shell.is_some() && command != REMOTE_SYSTEM.as_bytes() {
+            if self.shell.is_some() {
                 self.upload = Some((String::from_utf8_lossy(command).into_owned(), Vec::new()));
                 session.channel_success(channel)?;
                 return Ok(());
             }
             if self.response >= 4
-                && ((!command.starts_with(b"/") && command != REMOTE_SYSTEM.as_bytes())
+                && (!command.starts_with(b"/")
                     || (command.starts_with(b"/tmp/nbt-manager-")
                         && (command
                             .windows(19)
@@ -2177,20 +2615,7 @@ mod tests {
                 session.channel_success(channel)?;
                 return Ok(());
             }
-            if command != REMOTE_SYSTEM.as_bytes() {
-                session.channel_failure(channel)?;
-                return Ok(());
-            }
-            session.channel_success(channel)?;
-            let output: &[u8] = match self.response {
-                1 => b"Linux\n",
-                2 => &[b'X'; 65],
-                _ => b"QNX\n",
-            };
-            session.data(channel, output.to_vec())?;
-            session.exit_status_request(channel, if self.response == 3 { 1 } else { 0 })?;
-            session.eof(channel)?;
-            session.close(channel)?;
+            session.channel_failure(channel)?;
             Ok(())
         }
         async fn data(
@@ -2468,6 +2893,16 @@ mod tests {
         shell: Option<ShellTarget>,
         host_key: Algorithm,
     ) -> u16 {
+        serve_role(response, ServerRole::Omap, native, shell, host_key)
+    }
+
+    fn serve_role(
+        response: u8,
+        role: ServerRole,
+        native: Option<NativeTarget>,
+        shell: Option<ShellTarget>,
+        host_key: Algorithm,
+    ) -> u16 {
         let (send, receive) = mpsc::channel();
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -2494,6 +2929,7 @@ mod tests {
                     Duration::from_secs(30),
                     TestServer {
                         response,
+                        role,
                         upload: None,
                         install_path: None,
                         native,
@@ -2549,6 +2985,7 @@ mod tests {
         }
         commands.push(bench::REMOUNT.into());
         commands.push(bench::REMOUNT_READ_ONLY.into());
+        commands.push(TARGET_PROBE.into());
         commands.extend([
             coding::read_command(),
             coding::write_command(),
@@ -2562,10 +2999,14 @@ mod tests {
             "ab".repeat(32)
         ));
         for command in &commands {
-            // Each runs in a login shell, quoted once (`login_shell`).
+            // Each runs in a login shell, quoted once (`login_shell` / `remote_shell`).
             assert_eq!(
                 login_shell(command),
                 Some(format!("/bin/sh -l -c '{command}'"))
+            );
+            assert_eq!(
+                remote_shell(command, true),
+                Some(format!("on -f hu-omap /bin/sh -l -c '{command}'"))
             );
             for word in command.split(|c: char| !c.is_ascii_alphanumeric()) {
                 assert!(!["printf", "rmdir"].contains(&word), "{command}");
@@ -3661,6 +4102,7 @@ done
                     Duration::from_secs(30),
                     TestServer {
                         response: 0,
+                        role: ServerRole::Omap,
                         upload: None,
                         install_path: None,
                         native: None,
@@ -3933,5 +4375,369 @@ done
         assert!(!ok && message.contains("not installed"), "{message}");
         commands.send(Command::Disconnect).unwrap();
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn probe_parser_classifies_omap_jacinto_other_and_rejects_invalid() {
+        let out = |stdout: &[u8], exit: Option<u32>, truncated: bool| Output {
+            exit,
+            signal: None,
+            stdout: stdout.to_vec(),
+            stderr: Vec::new(),
+            truncated,
+        };
+        assert_eq!(
+            parse_probe(&out(b"QNX\nhu-omap\ndirect\n", Some(0), false)),
+            Probe::HmiDirect {
+                node: "hu-omap".into()
+            }
+        );
+        assert_eq!(
+            parse_probe(&out(b"QNX\r\nhu-jacinto\r\nhu-omap\r\n", Some(0), false)),
+            Probe::ViaOmap {
+                node: "hu-jacinto".into()
+            }
+        );
+        assert_eq!(
+            parse_probe(&out(b"QNX\nhu-jacinto\nother\n", Some(0), false)),
+            Probe::OtherQnx {
+                node: "hu-jacinto".into()
+            }
+        );
+        assert_eq!(
+            parse_probe(&out(b"Linux\nhu-omap\ndirect\n", Some(0), false)),
+            Probe::Unsupported
+        );
+        assert_eq!(
+            parse_probe(&out(b"QNX\nhu-omap\ndirect\n", Some(1), false)),
+            Probe::Unsupported
+        );
+        assert_eq!(
+            parse_probe(&out(b"QNX\nhu-omap\ndirect\n", Some(0), true)),
+            Probe::Unsupported
+        );
+        assert_eq!(
+            parse_probe(&out(b"QNX\nhu omap\ndirect\n", Some(0), false)),
+            Probe::Unsupported
+        );
+        assert_eq!(
+            parse_probe(&out(b"QNX\n\ndirect\n", Some(0), false)),
+            Probe::Unsupported
+        );
+        assert_eq!(
+            parse_probe(&out(b"QNX\nhu-omap\ndirect\nextra\n", Some(0), false)),
+            Probe::Unsupported
+        );
+    }
+
+    #[test]
+    fn multi_host_discovery_prefers_hu_omap_over_hu_jacinto() {
+        let jacinto_port = serve_role(
+            6,
+            ServerRole::Jacinto {
+                omap_reachable: true,
+            },
+            None,
+            None,
+            Algorithm::Ed25519,
+        );
+        let omap_port = serve(6);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let (send, receive) = mpsc::channel();
+            let (_cmd_send, mut cmd_recv) = async_mpsc::unbounded_channel();
+            let (host, link, probe) = connect_candidates(
+                vec![
+                    ("127.0.0.1".into(), jacinto_port, None),
+                    ("127.0.0.1".into(), omap_port, None),
+                ],
+                &ConnectOptions {
+                    user: "root",
+                    password: "test-secret",
+                    config: ssh_config(),
+                    events: &send,
+                    base: 0,
+                    count: 3,
+                    discovered: true,
+                },
+                &mut cmd_recv,
+            )
+            .await
+            .unwrap();
+            assert_eq!(host, "127.0.0.1");
+            assert!(!link.on_omap);
+            assert_eq!(
+                probe,
+                Probe::HmiDirect {
+                    node: "hu-omap".into()
+                }
+            );
+            let events: Vec<_> = receive.try_iter().collect();
+            assert!(events.iter().any(|event| matches!(
+                event,
+                Event::Detail(text) if text.contains("is hu-jacinto (not the HMI processor)")
+            )));
+            assert!(events.iter().any(|event| matches!(
+                event,
+                Event::Note(text) if text == "Using 127.0.0.1 (hu-omap)."
+            )));
+            let sha = crate::release::hash_hex(b"test-release");
+            install(
+                &link,
+                b"test-launcher",
+                b"test-release",
+                b"key",
+                &sha,
+                "demo-1",
+                &send,
+            )
+            .await
+            .unwrap();
+            disconnect_quietly(link).await;
+        });
+    }
+
+    #[test]
+    fn multi_host_discovery_falls_back_to_hu_jacinto_omap_hop() {
+        let other_port = serve_role(
+            6,
+            ServerRole::OtherQnx("kombi"),
+            None,
+            None,
+            Algorithm::Ed25519,
+        );
+        let jacinto_port = serve_role(
+            6,
+            ServerRole::Jacinto {
+                omap_reachable: true,
+            },
+            None,
+            None,
+            Algorithm::Ed25519,
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let (send, _receive) = mpsc::channel();
+            let (_cmd_send, mut cmd_recv) = async_mpsc::unbounded_channel();
+            let (_host, mut link, probe) = connect_candidates(
+                vec![
+                    ("127.0.0.1".into(), other_port, None),
+                    ("127.0.0.1".into(), jacinto_port, None),
+                ],
+                &ConnectOptions {
+                    user: "root",
+                    password: "test-secret",
+                    config: ssh_config(),
+                    events: &send,
+                    base: 0,
+                    count: 3,
+                    discovered: true,
+                },
+                &mut cmd_recv,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                probe,
+                Probe::ViaOmap {
+                    node: "hu-jacinto".into()
+                }
+            );
+            link.on_omap = true;
+            assert_eq!(
+                probe_target(&link, &send).await,
+                Probe::HmiDirect {
+                    node: "hu-omap".into()
+                }
+            );
+            let sha = crate::release::hash_hex(b"test-release");
+            install(
+                &link,
+                b"test-launcher",
+                b"test-release",
+                b"key",
+                &sha,
+                "demo-1",
+                &send,
+            )
+            .await
+            .unwrap();
+            disconnect_quietly(link).await;
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_connection_to_hu_jacinto_hops_to_hu_omap_for_install_and_tools() {
+        use std::os::unix::fs::PermissionsExt;
+        // 1. Install on hu-jacinto hops through `on -f hu-omap`.
+        let port = serve_role(
+            6,
+            ServerRole::Jacinto {
+                omap_reachable: true,
+            },
+            None,
+            None,
+            Algorithm::Ed25519,
+        );
+        let (send, receive) = mpsc::channel();
+        let commands = start(settings(port, "test-secret"), send);
+        let mut saw_hop_note = false;
+        loop {
+            match receive.recv_timeout(Duration::from_secs(15)).unwrap() {
+                Event::Note(text)
+                    if text.contains("Connected to hu-jacinto")
+                        && text.contains("running commands on hu-omap.") =>
+                {
+                    saw_hop_note = true;
+                }
+                Event::Target(ok) => {
+                    assert!(ok);
+                    break;
+                }
+                Event::Finished(message) => panic!("{message}"),
+                _ => {}
+            }
+        }
+        assert!(saw_hop_note);
+        commands
+            .send(Command::Install {
+                launcher: b"test-launcher",
+                release: b"test-release",
+                key: b"key",
+                sha256: crate::release::hash_hex(b"test-release"),
+                compatibility: "demo-1".into(),
+            })
+            .unwrap();
+        loop {
+            match next(&receive) {
+                Event::Message(_) | Event::Progress { .. } => {}
+                Event::RestartNeeded => {}
+                Event::InstallFinished(success) => {
+                    assert!(success);
+                    break;
+                }
+                _ => panic!("unexpected event during hopped install"),
+            }
+        }
+        commands.send(Command::Disconnect).unwrap();
+        assert!(matches!(next(&receive), Event::Finished(_)));
+
+        // 2. CollectAll, LogOn, and Coding tools also hop cleanly via `on -f hu-omap`.
+        let dir = std::env::temp_dir().join(format!(
+            "nbt-jacinto-tools-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("root");
+        let plugins = dir.join("Plugins");
+        std::fs::create_dir_all(root.join("manager")).unwrap();
+        std::fs::create_dir_all(root.join("state/manager")).unwrap();
+        std::fs::create_dir_all(root.join("apps")).unwrap();
+        std::fs::create_dir_all(&plugins).unwrap();
+        let values = dir.join("values");
+        std::fs::write(
+            &values,
+            "REMOTE_HMI=NICHT_AKTIV\nA4A=NICHT_AKTIV\nA4A_REMOTE_APPS=NICHT_AKTIV\n",
+        )
+        .unwrap();
+        let shell = dir.join("sysetshellevo");
+        std::fs::write(
+            &shell,
+            format!(
+                r##"#!/bin/sh
+values={values}
+: > "$values.marks"
+while read -r command rest; do
+  printf '\nsyset:>'
+  case "$command" in
+    dumpc) value=$(sed -n "s/^$rest=//p" "$values")
+      if [ -n "$value" ]; then echo "setc $rest=$value"; else echo "#ERROR:ERRCLN_FAILED_DUMPCB $rest"; fi ;;
+    setc) echo "$rest" >> "$values.marks"; echo "#SET RESULT: SUCCESS" ;;
+    store) while IFS== read -r name value; do
+        grep -v "^$name=" "$values" > "$values.new"; echo "$name=$value" >> "$values.new"; mv "$values.new" "$values"
+      done < "$values.marks"; : > "$values.marks"; echo "#SET RESULT: SUCCESS" ;;
+    exit) exit 0 ;;
+  esac
+done
+"##,
+                values = values.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let port = serve_role(
+            0,
+            ServerRole::Jacinto {
+                omap_reachable: true,
+            },
+            None,
+            Some(ShellTarget {
+                root: root.clone(),
+                plugins,
+                launcher: None,
+                coding: Some(shell),
+            }),
+            Algorithm::Ed25519,
+        );
+        let (commands, receive) = connect_trusted(port);
+        assert!(bench_result(&commands, &receive, bench::Action::LogOn, None).0);
+        let (ok, message, report) =
+            bench_result(&commands, &receive, bench::Action::CollectAll, None);
+        assert!(ok, "{message}");
+        let report = String::from_utf8_lossy(&report.unwrap()).into_owned();
+        assert!(report.contains("===== debug log ====="), "{report}");
+        let (ok, message, _) =
+            bench_result(&commands, &receive, bench::Action::CodeForApps, None);
+        assert!(ok, "{message}");
+        assert!(std::fs::read_to_string(&values).unwrap().contains("REMOTE_HMI=AKTIV"));
+        commands.send(Command::Disconnect).unwrap();
+        assert!(matches!(next(&receive), Event::Finished(_)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hu_jacinto_without_reachable_omap_fails_closed() {
+        let port = serve_role(
+            6,
+            ServerRole::Jacinto {
+                omap_reachable: false,
+            },
+            None,
+            None,
+            Algorithm::Ed25519,
+        );
+        let (send, receive) = mpsc::channel();
+        let commands = start(settings(port, "test-secret"), send);
+        let mut saw_note = false;
+        loop {
+            match receive.recv_timeout(Duration::from_secs(15)).unwrap() {
+                Event::Note(text)
+                    if text.contains("hu-jacinto")
+                        && text.contains("hu-omap) is not reachable over Qnet") =>
+                {
+                    saw_note = true;
+                }
+                Event::Target(ok) => {
+                    assert!(!ok);
+                    break;
+                }
+                Event::Finished(message) => panic!("{message}"),
+                _ => {}
+            }
+        }
+        assert!(saw_note);
+        commands.send(Command::Disconnect).unwrap();
+        assert!(matches!(next(&receive), Event::Finished(_)));
     }
 }

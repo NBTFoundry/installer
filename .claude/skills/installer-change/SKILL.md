@@ -21,7 +21,10 @@ Rules:
   `sloginfo`, `OnOffDSICommander`, `sysetshellevo`, `on`; no `printf`, no `rmdir` (the head unit has
   neither; a test keeps them out); never chain on `rm`'s exit status; every
   command ends with an `echo` acknowledgement the installer checks; no user
-  input in a command line (data travels on standard input).
+  input in a command line (data travels on standard input). Multi-host SSH
+  sweeps probe and prefer `hu-omap` over `hu-jacinto`, and when SSH lands on
+  `hu-jacinto` with `/net/hu-omap` reachable, remote commands execute via
+  `on -f hu-omap /bin/sh -l -c '…'`.
 - **Install and Update** run the release's own launcher from a private
   `/tmp/nbt-manager-<random>`; remount the plugin partition read-only and
   remove the staging folder after a failure too. The installed launcher is
@@ -39,10 +42,13 @@ Rules:
   output, validated, on standard input; the values are read again after
   every write. Errors the user can act
   on go through `known_error` in `ssh.rs`.
-- **Phone:** the same core runs in the phone app. After a core change, the
-  app rebuilds it with `yarn installer-core` (NBTFoundry/mobile-app,
-  `scripts/build-installer-core.sh`); a changed UniFFI interface changes its
-  Kotlin binding and `modules/car-install`.
+- **Phone:** the same core runs in the phone app. After a core change,
+  changing the Rust installer core requires moving `INSTALLER_REF` in
+  `NBTFoundry/mobile-app`'s `eas/pins.env` and shipping a store build
+  (`yarn play:closed`) — not `yarn ota`, because `libnbt_installer.so` is
+  compiled native code. Locally, the app rebuilds it with `yarn installer-core`
+  (NBTFoundry/mobile-app, `scripts/build-installer-core.sh`); a changed UniFFI
+  interface changes its Kotlin binding and `modules/car-install`.
 
 Check:
 

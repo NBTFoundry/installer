@@ -19,6 +19,12 @@ use zeroize::Zeroizing;
 
 uniffi::setup_scaffolding!();
 
+/// The installer core's version (its Cargo package version).
+#[uniffi::export]
+pub fn core_version() -> String {
+    env!("CARGO_PKG_VERSION").into()
+}
+
 /// A manager release: the one built into this app, or one it downloaded.
 #[derive(uniffi::Record)]
 pub struct Release {
@@ -464,6 +470,13 @@ fn convert(event: ssh::Event, pending: &Mutex<Option<oneshot::Sender<bool>>>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn core_version_matches_package_version() {
+        let version = core_version();
+        assert!(!version.is_empty());
+        assert_eq!(version, env!("CARGO_PKG_VERSION"));
+    }
 
     #[test]
     fn connection_fields_are_checked_as_on_the_computer() {

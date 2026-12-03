@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Check the actual SSH endpoint after the one approved activation attempt.
-use super::{Command, Event, SEARCH_AFTER_ACTIVATION, Settings, connect_elsewhere, connect_tcp};
+use super::{Command, Event, Found, SEARCH_AFTER_ACTIVATION, Settings, connect_tcp, find_elsewhere};
 use std::{net::Ipv4Addr, sync::mpsc, time::Duration};
-use tokio::{net::TcpStream, sync::mpsc::UnboundedReceiver};
+use tokio::sync::mpsc::UnboundedReceiver;
 
 pub(super) async fn after_activation(
     activation: Result<bool, String>,
@@ -11,7 +11,7 @@ pub(super) async fn after_activation(
     commands: &mut UnboundedReceiver<Command>,
     gateway: Ipv4Addr,
     direct: bool,
-) -> Result<TcpStream, &'static str> {
+) -> Result<Found, &'static str> {
     let confirmed = match activation {
         Ok(true) => true,
         Ok(false) => return Err("The activation service reported failure; SSH is not enabled."),
@@ -25,7 +25,6 @@ pub(super) async fn after_activation(
     if confirmed {
         let _ = events.send(Event::Message("SSH enabled; connecting…"));
     }
-    let mut result = None;
     let attempts = if direct {
         if confirmed { 10 } else { 1 }
     } else {
@@ -33,7 +32,9 @@ pub(super) async fn after_activation(
     };
     for i in 0..attempts {
         tokio::select! {
-            attempt = connect_tcp(&settings.host, settings.port) => if attempt.is_some() { result = attempt; break; },
+            attempt = connect_tcp(&settings.host, settings.port) => if let Some(stream) = attempt {
+                return Ok(Found::Direct(stream));
+            },
             _ = commands.recv() => return Err("Connection cancelled."),
         }
         if i + 1 < attempts {
@@ -43,30 +44,31 @@ pub(super) async fn after_activation(
             }
         }
     }
-    if result.is_none() {
-        let patience = if direct || !confirmed {
-            Duration::ZERO
-        } else {
-            SEARCH_AFTER_ACTIVATION
-        };
-        result = tokio::select! {
-            (found, _) = connect_elsewhere(settings, events, vec![gateway], patience) => found,
-            _ = commands.recv() => return Err("Connection cancelled."),
-        };
-    }
-    if result.is_none() && !direct && confirmed {
-        let _ = events.send(Event::Note(format!(
-            "Nothing on the car's network accepted SSH within {} seconds. If you \
-             know the head unit's address on the adapter's network, type it under \
-             Connection settings and press Connect.",
-            SEARCH_AFTER_ACTIVATION.as_secs()
-        )));
-    }
-    result.ok_or(if confirmed {
-        "Activation reported success, but SSH did not become reachable."
+    let patience = if direct || !confirmed {
+        Duration::ZERO
     } else {
-        "Activation did not complete and SSH did not become reachable."
-    })
+        SEARCH_AFTER_ACTIVATION
+    };
+    let found = tokio::select! {
+        (found, _) = find_elsewhere(settings, events, vec![gateway], patience) => found,
+        _ = commands.recv() => return Err("Connection cancelled."),
+    };
+    if found.is_empty() {
+        if !direct && confirmed {
+            let _ = events.send(Event::Note(format!(
+                "Nothing on the car's network accepted SSH within {} seconds. If you \
+                 know the head unit's address on the adapter's network, type it under \
+                 Connection settings and press Connect.",
+                SEARCH_AFTER_ACTIVATION.as_secs()
+            )));
+        }
+        return Err(if confirmed {
+            "Activation reported success, but SSH did not become reachable."
+        } else {
+            "Activation did not complete and SSH did not become reachable."
+        });
+    }
+    Ok(Found::Discovered(found))
 }
 
 #[cfg(test)]
@@ -97,6 +99,7 @@ mod tests {
         )
         .await;
         assert!(connected.is_ok(), "SSH is already accepting: {connected:?}");
+        assert!(matches!(connected.unwrap(), Found::Direct(_)));
         let notes: Vec<_> = notes.try_iter().collect();
         assert!(notes.iter().any(|event| matches!(event, Event::Note(text) if text.contains("Invalid activation response"))));
         assert!(
@@ -166,7 +169,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(result.unwrap_err(), "Connection cancelled.");
+        assert!(matches!(result, Err("Connection cancelled.")));
     }
 
     #[tokio::test]
@@ -193,9 +196,9 @@ mod tests {
         )
         .await
         .expect("must not wait 60s when activation never succeeded");
-        assert_eq!(
-            result.unwrap_err(),
-            "Activation did not complete and SSH did not become reachable."
-        );
+        assert!(matches!(
+            result,
+            Err("Activation did not complete and SSH did not become reachable.")
+        ));
     }
 }

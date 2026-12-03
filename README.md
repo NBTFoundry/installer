@@ -271,7 +271,11 @@ exchange is the only key exchange it shares with a modern client, and it may
 answer with the 2048-bit group 14. The client therefore accepts groups from 2048
 bits, as OpenSSH does, and appends HMAC-SHA1, the SHA-1 key exchanges and AES-CBC
 after the modern algorithms. A test server configured the same way covers this.
-After authentication the client runs `uname -s` to check for QNX.
+After authentication the client probes `uname -s`, `uname -n` and the HMI
+filesystem to distinguish `hu-omap` (which mounts `/opt/hmi`), `hu-jacinto` (which
+sees `/net/hu-omap/opt/hmi`) and other QNX modules. When SSH lands on `hu-jacinto`
+with `/net/hu-omap` reachable, remote commands run on the HMI processor via
+`on -f hu-omap /bin/sh -l -c '…'`.
 
 **Progress:** two bars over the log show the operation's steps and the current
 step's bytes, speed and time left. Upload progress counts bytes written to the
@@ -319,8 +323,9 @@ the built-in head-unit address is unreachable, while the head unit itself takes 
 DHCP address on the adapter's network. When the configured address does not
 answer, the installer searches for the SSH port on the networks a vehicle gateway
 answered on, leaving out this device's own addresses and the gateways (which
-refuse SSH, and must not be offered the password). Whatever answers still has to
-pass `uname -s`. Only those networks are searched; the link-local `/16` is too
+refuse SSH, and must not be offered the password). When more than one address
+answers, each candidate is probed so `hu-omap` (the HMI processor) is preferred
+over `hu-jacinto` and other QNX modules. Only those networks are searched; the link-local `/16` is too
 large, so the built-in address covers the cable. The search runs before the
 Enable SSH offer, since SSH is often already on, and again after enabling it.
 Without a `169.254` address (a phone, or a computer behind the adapter), the
