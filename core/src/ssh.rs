@@ -1275,6 +1275,10 @@ fn known_error(stderr: &[u8]) -> Option<String> {
         }
         "insufficient HMI storage" => "There is not enough space for the iDrive plugin.".into(),
         "unsupported platform" => "The head unit is not a supported QNX 6.5 ARMv7 host.".into(),
+        "unsafe HMI plugin directory" => "The head unit refused /opt/hmi/ID5/data/ro/Plugins \
+            (unexpected permissions, ownership, symbolic link, or files). Run Collect everything \
+            in Test tools to inspect it."
+            .into(),
         "existing HMI plugin conflicts with release" => {
             "A different NBT Manager iDrive plugin is installed. Remove NBT Manager first.".into()
         }
@@ -2329,6 +2333,19 @@ mod tests {
             known_error(b"HMI layout: owner\n")
                 .unwrap()
                 .contains("plugin folder: owner.")
+        );
+        assert!(
+            known_error(b"HMI layout: Plugins writable by other users (mode 0777, gid 0)\n")
+                .unwrap()
+                .contains("Plugins writable by other users (mode 0777, gid 0).")
+        );
+        let unsafe_dir =
+            known_error(b"/bin/sh: /etc/profile[28]: bind: cannot bind, not a tty\nunsafe HMI plugin directory\n")
+                .unwrap();
+        assert!(
+            unsafe_dir.contains("/opt/hmi/ID5/data/ro/Plugins")
+                && unsafe_dir.contains("Collect everything"),
+            "{unsafe_dir}"
         );
         let car = b"/bin/sh: /etc/profile[28]: bind: cannot bind, not a tty\nmanager operation is in progress\n";
         assert!(known_error(car).unwrap().contains("Close it and try again"));

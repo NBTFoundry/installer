@@ -7,7 +7,7 @@
 //! limit and timeout; a section that fails is noted and the rest still run.
 //! Nothing here writes on the head unit.
 
-use crate::bench::{LOG_MAX, ROOT, SYSTEM_LOG_MAX};
+use crate::bench::{LOG_MAX, PLUGINS, ROOT, SYSTEM_LOG_MAX};
 
 /// 16 applications, two logs of 64 KiB each, and their name lines.
 const APP_LOGS_MAX: usize = 16 * 2 * 64 * 1024 + 16 * 1024;
@@ -87,6 +87,18 @@ pub fn sections() -> Vec<Section> {
             format!("ls -lR {manager} {ROOT}/state {ROOT}/apps"),
             128 * 1024,
             30,
+        ),
+        section(
+            "HMI plugins",
+            format!(
+                "ls -ld /opt/hmi/ID5/data/ro {PLUGINS}; \
+                 if test -d {PLUGINS}; then ls -la {PLUGINS}/; fi; \
+                 for d in NbtManager .NbtManager.setup .NbtManager.old; do \
+                 if test -d {PLUGINS}/$d; then echo \"--- $d\"; \
+                 ls -la {PLUGINS}/$d/; fi; done; exit 0"
+            ),
+            32 * 1024,
+            15,
         ),
         section("shared memory", "ls -l /dev/shmem".into(), 16 * 1024, 15),
     ]
@@ -171,6 +183,8 @@ mod tests {
         let audio = all.iter().find(|s| s.name == "audio connections").unwrap();
         assert!(audio.command.contains("LD_PRELOAD= $a -l &"));
         assert!(!audio.command.contains(" -b") && !audio.command.contains(" -r"));
+        let hmi = all.iter().find(|s| s.name == "HMI plugins").unwrap();
+        assert!(hmi.command.contains(PLUGINS), "{}", hmi.command);
         // Every application's log, the older file first, each named.
         let apps = all.iter().find(|s| s.name == "application logs").unwrap();
         assert_eq!(
