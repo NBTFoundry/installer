@@ -2232,7 +2232,7 @@ dependencies = [
 
 [[package]]
 name = "nbt-installer-core"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "futures-util",
  "if-addrs",
@@ -2253,7 +2253,7 @@ dependencies = [
 
 [[package]]
 name = "nbt-installer-mobile"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "nbt-installer-core",
  "rand 0.10.3",
@@ -2264,7 +2264,7 @@ dependencies = [
 
 [[package]]
 name = "nbt-manager-installer"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "directories",
  "eframe",
