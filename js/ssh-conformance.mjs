@@ -19,10 +19,13 @@ const host = {
   nonce: () => '1'.repeat(32),
   parseCoding: (output, fields) => request({ op: 'parseCoding', output, fields }),
   codingScript: (values, save) => request({ op: 'codingScript', values, save }),
+  thirdPartyEvents: true,
 };
 const program = new Function(source())();
 const actions = program.create(host, event => notify({ op: 'event', event }));
 const operation = process.argv[2];
-if (operation === 'install' || operation === 'update') await actions[operation](null);
-else await actions.tool(operation, null);
+const argument = process.argv[3] ?? null;
+if (operation === 'connected') await actions.connected();
+else if (operation === 'install' || operation === 'update') await actions[operation](argument);
+else await actions.tool(operation, argument);
 notify({ op: 'done' });

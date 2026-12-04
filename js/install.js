@@ -10,6 +10,7 @@ async function installManager(c, file, update) {
     path = '/tmp/nbt-manager-' + nonce;
     c.phase(0, 6, 'Making the iDrive plugin folder writable');
     await c.step(REMOUNT, 'OK\n');
+    try { await c.execute(TIGHTEN_PLUGINS, '', '', 256, 30); } catch {}
     c.phase(1, 6, 'Uploading the launcher', r.launcherSize);
     await c.step(`umask 077; mkdir ${path} && echo CREATED`, 'CREATED\n');
     ownsFolder = true;

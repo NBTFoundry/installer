@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { source } from './build.mjs';
-function fixture(answer = () => 'OK\n') {
+function fixture(answer = () => 'OK\n', thirdPartyEvents = true) {
   const events = [], calls = [];
   const host = {
     async execute(command, stdin, source, limit, seconds) {
@@ -25,6 +25,7 @@ function fixture(answer = () => 'OK\n') {
     codingScript(values, save) { return values.map(v => `setc ${v.target}=${v.value}\n`).join('') + (save ? 'store\ngetlast\nexit\n' : ''); },
     async saveLog(kind, text) { return { type: 'log', kind, uri: 'file://log', size: text.length }; },
     testApp: () => null,
+    thirdPartyEvents,
     disconnect() { calls.push({ disconnected: true }); },
   };
   const program = new Function(source())();
@@ -136,6 +137,144 @@ test('corrupt retained coding backup prevents any write', async () => {
   await f.actions.tool('codeForApps', null);
   assert.equal(f.events.at(-1).ok, false);
   assert(!f.calls.some(c => c.stdin?.includes('store\n')), 'no coding write without a valid backup');
+});
+test('install runs TIGHTEN_PLUGINS after remounting writable', async () => {
+  const f = fixture(installAnswer);
+  await f.actions.install('file://release');
+  const remountIdx = f.calls.findIndex(c => c.command?.startsWith('mount -uw'));
+  const tightenIdx = f.calls.findIndex(c => c.command?.includes('chmod 755 /opt/hmi/ID5/data/ro/Plugins'));
+  const uploadIdx = f.calls.findIndex(c => c.command?.includes('mkdir /tmp/'));
+  assert(remountIdx >= 0 && tightenIdx > remountIdx && uploadIdx > tightenIdx);
+});
+test('connected inspects coding and third-party plugins with conflicts and invalid names', async () => {
+  const sample = [
+    '===PLUGIN ro NbtAad',
+    '===MANIFEST',
+    '<plugin><pluginAppConnector><id>210</id></pluginAppConnector></plugin>',
+    '===XML',
+    '<pluginApps><pluginApp entryButtonFocusID="32752"/></pluginApps>',
+    '===PLUGIN var Custom',
+    '===MANIFEST',
+    '<plugin><pluginAppConnector><id>220</id></pluginAppConnector></plugin>',
+    '===XML',
+    '<pluginApps><pluginApp entryButtonFocusID="32756"/></pluginApps>',
+    '===PLUGIN ro Bad Name',
+    '===SYMLINK',
+    '===PLUGIN ro SignedStock',
+    '===SIGNED',
+    '===PLUGIN ro ActiveSeating',
+    '===COMPANION opt_aa',
+    '===COMPANION var_nbtapp',
+    '===END',
+    '',
+  ].join('\n');
+  const f = fixture(c => c.includes('sysetshellevo') ? coding('AKTIV')
+    : c.includes('===PLUGIN') ? sample : 'OK\n');
+  await f.actions.connected();
+  const thirdParty = f.events.find(e => e.type === 'thirdParty');
+  assert(thirdParty?.known);
+  assert.equal(thirdParty.items.length, 4);
+  assert.deepEqual(thirdParty.items[0].paths, ['/opt/hmi/ID5/data/ro/Plugins/NbtAad', '/opt/aa']);
+  assert.equal(thirdParty.items[0].runtimeConflict, true);
+  assert.equal(thirdParty.items[0].needsRemount, true);
+  assert.equal(thirdParty.items[0].needsRestart, true);
+  assert.equal(thirdParty.items[1].idConflict, true);
+  assert.equal(thirdParty.items[1].needsRemount, false);
+  assert.equal(thirdParty.items[2].removable, false);
+  assert.deepEqual(thirdParty.items[2].paths, []);
+  assert.equal(thirdParty.items[3].id, 'companion:nbtapp');
+  assert.equal(thirdParty.items[3].stopAgent, true);
+
+  const fOldHost = fixture(c => c.includes('sysetshellevo') ? coding('AKTIV')
+    : c.includes('===PLUGIN') ? sample : 'OK\n', false);
+  await fOldHost.actions.connected();
+  assert(!fOldHost.events.some(e => e.type === 'thirdParty'));
+  assert(!fOldHost.calls.some(c => c.command?.includes('===PLUGIN')));
+});
+test('removeThirdParty handles remount, slay nbtagent (never nbt-aad), restartNeeded, and input validation', async () => {
+  let inspect = [
+    '===PLUGIN ro NbtAad',
+    '===MANIFEST',
+    '<plugin><pluginAppConnector><id>210</id></pluginAppConnector></plugin>',
+    '===COMPANION opt_aa',
+    '===COMPANION var_nbtapp',
+    '===END',
+    '',
+  ].join('\n');
+  const f = fixture(c => {
+    if (c.includes('===PLUGIN')) return inspect;
+    if (c.includes('rm -rf')) {
+      inspect = '===COMPANION var_nbtapp\n===END\n';
+      return 'REMOVED\n';
+    }
+    return 'OK\n';
+  });
+  await f.actions.tool('removeThirdParty', 'plugin:ro:NbtAad');
+  assert(f.calls.some(c => c.command?.startsWith('mount -uw')));
+  assert(f.calls.some(c => c.command?.startsWith('mount -ur')));
+  const rmAad = f.calls.find(c => c.command?.includes('rm -rf /opt/hmi/ID5/data/ro/Plugins/NbtAad /opt/aa'));
+  assert(rmAad && !rmAad.command.includes('slay nbt-aad'));
+  assert(f.events.some(e => e.type === 'restartNeeded'));
+  assert.equal(f.events.at(-1).ok, true);
+
+  const f2 = fixture(c => c.includes('===PLUGIN') ? '===COMPANION var_nbtapp\n===END\n'
+    : c.includes('rm -rf') ? 'REMOVED\n' : 'OK\n');
+  await f2.actions.tool('removeThirdParty', 'companion:nbtapp');
+  assert(!f2.calls.some(c => c.command?.startsWith('mount -u')));
+  const rmNbt = f2.calls.find(c => c.command?.includes('rm -rf /var/opt/nbtapp'));
+  assert(rmNbt && rmNbt.command.includes('slay nbtagent') && !rmNbt.command.includes('nbt-aad'));
+  assert(!f2.events.some(e => e.type === 'restartNeeded'));
+  assert.equal(f2.events.at(-1).ok, true);
+
+  const fBad = fixture();
+  await fBad.actions.tool('removeThirdParty', '../bad');
+  assert.equal(fBad.calls.length, 0);
+  assert.equal(fBad.events.at(-1).ok, false);
+});
+test('cleanThirdParty removes multiple items in one pass with race-free nbtagent stop and strict validation', async () => {
+  let inspect = [
+    '===PLUGIN ro NbtAad',
+    '===MANIFEST',
+    '<plugin><pluginAppConnector><id>210</id></pluginAppConnector></plugin>',
+    '===PLUGIN var NbtLauncher',
+    '===PLUGIN var NbtApp',
+    '===MANIFEST',
+    '<plugin><pluginAppConnector><id>211</id></pluginAppConnector></plugin>',
+    '===COMPANION opt_aa',
+    '===COMPANION var_nbtapp',
+    '===END',
+    '',
+  ].join('\n');
+  const f = fixture(c => {
+    if (c.includes('===PLUGIN')) return inspect;
+    if (c.includes('rm -rf')) {
+      inspect = '===END\n';
+      return 'REMOVED\n';
+    }
+    return 'OK\n';
+  });
+  await f.actions.tool('cleanThirdParty', 'plugin:ro:NbtAad\nplugin:var:NbtLauncher\nplugin:var:NbtApp\nplugin:ro:NbtAad');
+  assert.equal(f.calls.filter(c => c.command?.startsWith('mount -uw')).length, 1);
+  assert.equal(f.calls.filter(c => c.command?.startsWith('mount -ur')).length, 1);
+  const rmCmd = f.calls.find(c => c.command?.includes('rm -rf /var/opt/nbtapp/agent'));
+  assert(rmCmd);
+  assert(rmCmd.command.startsWith('(slay nbtagent) >/dev/null 2>&1; rm -rf /var/opt/nbtapp/agent; (slay nbtagent) >/dev/null 2>&1; '));
+  assert(rmCmd.command.includes('rm -rf /opt/hmi/ID5/data/ro/Plugins/NbtAad /opt/aa /var/opt/hmi/data/ID5/Plugins/NbtLauncher /var/opt/hmi/data/ID5/Plugins/NbtApp /var/opt/nbtapp;'));
+  assert(!rmCmd.command.includes('nbt-aad'));
+  assert(f.events.some(e => e.type === 'restartNeeded'));
+  assert.equal(f.events.at(-1).ok, true);
+
+  for (const bad of ['', 'plugin:ro:NbtAad\n../bad', 'plugin:ro:ActiveSeating', Array(65).fill('companion:aa').join('\n')]) {
+    const fReject = fixture();
+    await fReject.actions.tool('cleanThirdParty', bad);
+    assert.equal(fReject.calls.length, 0);
+    assert.equal(fReject.events.at(-1).ok, false);
+  }
+
+  const fMissing = fixture(c => c.includes('===PLUGIN') ? '===COMPANION var_nbtapp\n===END\n' : 'OK\n');
+  await fMissing.actions.tool('cleanThirdParty', 'companion:nbtapp\nplugin:ro:Missing');
+  assert(!fMissing.calls.some(c => c.command?.includes('rm -rf')));
+  assert.equal(fMissing.events.at(-1).ok, false);
 });
 test('new coding backup must read back the values found before writing', async () => {
   const f = fixture((c, input) => input.startsWith('dumpc') ? coding('NICHT_AKTIV')

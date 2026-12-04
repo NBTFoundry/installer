@@ -4,7 +4,7 @@ return {
   create(host, emit) {
     const c = context(host, emit);
     return {
-      connected: () => checkCoding(c),
+      async connected() { await checkCoding(c); if (host.thirdPartyEvents) await checkThirdParty(c); },
       async install(file) {
         try { await installManager(c, file, false); emit({ type: 'installFinished', ok: true }); }
         catch { emit({ type: 'installFinished', ok: false }); }

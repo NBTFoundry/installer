@@ -3,7 +3,12 @@ const ROOT = '/var/opt/nbt-manager';
 const MANAGER = ROOT + '/manager';
 const LAUNCHER = MANAGER + '/nbt-manager-launcher';
 const PLUGINS = '/opt/hmi/ID5/data/ro/Plugins';
+const VAR_PLUGINS = '/var/opt/hmi/data/ID5/Plugins';
+const OPT_AA = '/opt/aa';
+const VAR_AA = '/var/opt/aa';
+const VAR_NBTAPP = '/var/opt/nbtapp';
 const REMOUNT = 'mount -uw /net/hu-omap/fs/sda0 && echo OK';
+const TIGHTEN_PLUGINS = `if test ! -L ${PLUGINS} && test -d ${PLUGINS}; then chmod 755 ${PLUGINS}; fi; echo OK`;
 const READ_ONLY = 'mount -ur /net/hu-omap/fs/sda0 && echo OK';
 function succeeded(r, expected) {
   return r.exit === 0 && !r.signal && !r.truncated && r.stdout === expected;

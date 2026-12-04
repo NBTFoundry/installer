@@ -6,7 +6,7 @@ mod terminal;
 
 use nbt_installer_core::{
     DEFAULT_HOST, DEFAULT_PASSWORD, DEFAULT_PORT, DEFAULT_USER, activation, bench, bundle, coding,
-    fetch, ssh,
+    fetch, ssh, third_party,
 };
 
 use eframe::egui::{self, FontId, RichText};
@@ -79,6 +79,14 @@ struct App {
     coding: coding::Status,
     /// Code for apps or Restore coding, waiting for the user's confirmation.
     confirm_coding: Option<bench::Action>,
+    /// Third-party plugins and companion installs detected on the head unit.
+    third_party: third_party::Status,
+    /// Third-party item waiting for the user's confirmation before removal.
+    confirm_third_party: Option<third_party::Item>,
+    /// Pre-install third-party cleanup prompt waiting for user choice.
+    confirm_preinstall_cleanup: bool,
+    /// Start Install once the confirmed pre-install cleanup finishes cleanly.
+    pending_install_after_cleanup: bool,
     /// The head unit has to restart to load the new plugin or apply new
     /// coding: offer it once the operation that asked has finished.
     restart_prompt: bool,
@@ -139,6 +147,10 @@ impl Default for App {
             confirm_removal: false,
             coding: coding::Status::default(),
             confirm_coding: None,
+            third_party: third_party::Status::default(),
+            confirm_third_party: None,
+            confirm_preinstall_cleanup: false,
+            pending_install_after_cleanup: false,
             restart_prompt: false,
             log_file: None,
             started: std::time::Instant::now(),
@@ -648,6 +660,7 @@ impl App {
                 }
                 ssh::Event::RestartNeeded => self.restart_prompt = true,
                 ssh::Event::Coding(status) => self.coding = status,
+                ssh::Event::ThirdParty(status) => self.third_party = status,
                 ssh::Event::BenchFinished { ok, message } => {
                     self.phase = None;
                     self.updating = false;
@@ -656,6 +669,19 @@ impl App {
                     } else {
                         format!("Failed: {message}")
                     });
+                    if self.pending_install_after_cleanup {
+                        self.pending_install_after_cleanup = false;
+                        if ok
+                            && self.connected
+                            && self.target
+                            && let (Some(commands), Some(bundle)) = (&self.commands, &self.bundle)
+                            && commands.send(bundle.install()).is_ok()
+                        {
+                            self.start_transfer();
+                        } else if !ok {
+                            self.log("Install was cancelled because cleanup did not complete.");
+                        }
+                    }
                 }
                 ssh::Event::LogFetched { system, data } => self.save_log(system, &data),
                 ssh::Event::Collected(data) => {
@@ -673,6 +699,10 @@ impl App {
                     self.restart_prompt = false;
                     self.coding = coding::Status::default();
                     self.confirm_coding = None;
+                    self.third_party = third_party::Status::default();
+                    self.confirm_third_party = None;
+                    self.confirm_preinstall_cleanup = false;
+                    self.pending_install_after_cleanup = false;
                 }
             }
         }
@@ -768,12 +798,16 @@ impl eframe::App for App {
                         egui::Button::new("Install"),
                     )
                     .clicked()
-                    && let (Some(commands), Some(bundle)) = (&self.commands, &self.bundle)
-                    && commands
-                        .send(bundle.install())
-                        .is_ok()
                 {
-                    self.start_transfer();
+                    if third_party::cleanup_candidates(&self.third_party).is_empty() {
+                        if let (Some(commands), Some(bundle)) = (&self.commands, &self.bundle)
+                            && commands.send(bundle.install()).is_ok()
+                        {
+                            self.start_transfer();
+                        }
+                    } else {
+                        self.confirm_preinstall_cleanup = true;
+                    }
                 }
                 if ui
                     .add_enabled(
@@ -874,6 +908,78 @@ impl eframe::App for App {
                             .clicked()
                     {
                         self.confirm_coding = Some(bench::Action::RestoreCoding);
+                    }
+                });
+            }
+            if self.connected
+                && self.target
+                && self.third_party.known
+                && !self.third_party.items.is_empty()
+            {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    let has_conflict = self
+                        .third_party
+                        .items
+                        .iter()
+                        .any(|item| item.id_conflict || item.runtime_conflict);
+                    let heading =
+                        RichText::new("Other iDrive plugins found on this head unit").strong();
+                    ui.label(if has_conflict {
+                        heading.color(ui.visuals().warn_fg_color)
+                    } else {
+                        heading
+                    });
+                    let idle = !self.updating;
+                    for item in &self.third_party.items {
+                        ui.horizontal_wrapped(|ui| {
+                            let mut summary = item.name.clone();
+                            let mut details = Vec::new();
+                            if !item.connector_ids.is_empty() {
+                                details.push(format!(
+                                    "connector {}",
+                                    item.connector_ids
+                                        .iter()
+                                        .map(u32::to_string)
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                ));
+                            }
+                            if !item.focus_ids.is_empty() {
+                                details.push(format!(
+                                    "focus {}",
+                                    item.focus_ids
+                                        .iter()
+                                        .map(u32::to_string)
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                ));
+                            }
+                            if !details.is_empty() {
+                                summary.push_str(&format!(" ({})", details.join("; ")));
+                            }
+                            ui.label(summary);
+                            if item.id_conflict {
+                                ui.label(
+                                    RichText::new("Conflicts with NBT Manager IDs")
+                                        .color(ui.visuals().warn_fg_color),
+                                );
+                            } else if item.runtime_conflict {
+                                let note = if item.stop_agent {
+                                    "NBTApps — may compete for Bluetooth"
+                                } else {
+                                    "Standalone Android Auto — conflicts with NBT Manager's Android Auto"
+                                };
+                                ui.label(RichText::new(note).color(ui.visuals().warn_fg_color));
+                            }
+                            if item.removable
+                                && ui
+                                    .add_enabled(idle, egui::Button::new("Remove…"))
+                                    .on_hover_text(item.paths.join("\n"))
+                                    .clicked()
+                            {
+                                self.confirm_third_party = Some(item.clone());
+                            }
+                        });
                     }
                 });
             }
@@ -1089,6 +1195,135 @@ impl eframe::App for App {
                 self.confirm_removal = false;
                 if remove && self.connected && self.target && !self.updating {
                     self.bench(bench::Action::RemoveAll);
+                }
+            }
+        }
+        if let Some(item) = self.confirm_third_party.clone() {
+            let mut choice = None;
+            egui::Window::new("Remove third-party plugin?")
+                .collapsible(false)
+                .resizable(false)
+                .show(ui.ctx(), |ui| {
+                    ui.set_max_width(420.0);
+                    ui.label(RichText::new(&item.name).strong());
+                    ui.label("This permanently removes these paths from the head unit:");
+                    for path in &item.paths {
+                        ui.monospace(path);
+                    }
+                    if item.stop_agent {
+                        ui.label("If nbtagent is running, it will be stopped first.");
+                    }
+                    if item.needs_restart {
+                        ui.label("A head unit restart will be offered afterwards so iDrive unloads the plugin.");
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Remove").clicked() {
+                            choice = Some(true);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            choice = Some(false);
+                        }
+                    });
+                });
+            if let Some(confirmed) = choice {
+                self.confirm_third_party = None;
+                if confirmed && self.connected && self.target && !self.updating {
+                    self.bench(bench::Action::RemoveThirdParty(item.id));
+                }
+            }
+        }
+        if self.confirm_preinstall_cleanup {
+            let candidates = third_party::cleanup_candidates(&self.third_party);
+            if candidates.is_empty() {
+                self.confirm_preinstall_cleanup = false;
+            } else {
+                let has_nbtapps = self.third_party.items.iter().any(|item| item.stop_agent);
+                let unremovable: Vec<String> = self
+                    .third_party
+                    .items
+                    .iter()
+                    .filter(|item| !item.removable)
+                    .map(|item| item.name.clone())
+                    .collect();
+                let ids: Vec<String> = candidates.iter().map(|item| item.id.clone()).collect();
+                let mut action_choice = None;
+                egui::Window::new("Clean up before installing?")
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(ui.ctx(), |ui| {
+                        ui.set_max_width(460.0);
+                        ui.label(if has_nbtapps {
+                            "NBTApps and other third-party iDrive plugins were found on this head unit. Removing them restores a clean stock state and avoids plugin ID and Bluetooth conflicts with NBT Manager."
+                        } else {
+                            "Third-party iDrive plugins or companion files were found on this head unit. Removing them restores a clean stock state before installing NBT Manager."
+                        });
+                        ui.add_space(4.0);
+                        ui.label("These paths will be permanently removed:");
+                        for item in &candidates {
+                            ui.label(RichText::new(&item.name).strong());
+                            for path in &item.paths {
+                                ui.monospace(path);
+                            }
+                        }
+                        if has_nbtapps {
+                            ui.add_space(4.0);
+                            ui.label("If nbtagent is running, it will be stopped first.");
+                        }
+                        if !unremovable.is_empty() {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "Skipped (remove manually over SSH if needed): {}",
+                                    unremovable.join(", ")
+                                ))
+                                .color(ui.visuals().warn_fg_color),
+                            );
+                        }
+                        ui.add_space(4.0);
+                        ui.label("A head unit restart will be offered after installation completes.");
+                        ui.add_space(6.0);
+                        let can_run = self.connected && self.target && self.sendable();
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add_enabled(can_run, egui::Button::new("Clean up & install"))
+                                .clicked()
+                            {
+                                action_choice = Some(Some(true));
+                            }
+                            if ui
+                                .add_enabled(can_run, egui::Button::new("Install without removing"))
+                                .clicked()
+                            {
+                                action_choice = Some(Some(false));
+                            }
+                            if ui.button("Cancel").clicked() {
+                                action_choice = Some(None);
+                            }
+                        });
+                    });
+                match action_choice {
+                    Some(Some(true)) => {
+                        self.confirm_preinstall_cleanup = false;
+                        if self.connected && self.target && self.sendable() {
+                            self.pending_install_after_cleanup = true;
+                            self.bench(bench::Action::CleanThirdParty(ids));
+                        }
+                    }
+                    Some(Some(false)) => {
+                        self.confirm_preinstall_cleanup = false;
+                        if self.connected
+                            && self.target
+                            && self.sendable()
+                            && let (Some(commands), Some(bundle)) = (&self.commands, &self.bundle)
+                            && commands.send(bundle.install()).is_ok()
+                        {
+                            self.start_transfer();
+                        }
+                    }
+                    Some(None) => {
+                        self.confirm_preinstall_cleanup = false;
+                    }
+                    None => {}
                 }
             }
         }

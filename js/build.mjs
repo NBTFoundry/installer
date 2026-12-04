@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 const root = dirname(fileURLToPath(import.meta.url));
 export function source() {
-  return "'use strict';\n" + ['common', 'coding', 'install', 'tools', 'collect', 'index']
+  return "'use strict';\n" + ['common', 'coding', 'third_party', 'install', 'tools', 'collect', 'index']
     .map(name => readFileSync(resolve(root, name + '.js'), 'utf8')).join('\n');
 }
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

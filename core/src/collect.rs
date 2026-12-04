@@ -8,6 +8,7 @@
 //! Nothing here writes on the head unit.
 
 use crate::bench::{LOG_MAX, PLUGINS, ROOT, SYSTEM_LOG_MAX};
+use crate::third_party::{OPT_AA, VAR_AA, VAR_NBTAPP, VAR_PLUGINS};
 
 /// 16 applications, two logs of 64 KiB each, and their name lines.
 const APP_LOGS_MAX: usize = 16 * 2 * 64 * 1024 + 16 * 1024;
@@ -95,7 +96,11 @@ pub fn sections() -> Vec<Section> {
                  if test -d {PLUGINS}; then ls -la {PLUGINS}/; fi; \
                  for d in NbtManager .NbtManager.setup .NbtManager.old; do \
                  if test -d {PLUGINS}/$d; then echo \"--- $d\"; \
-                 ls -la {PLUGINS}/$d/; fi; done; exit 0"
+                 ls -la {PLUGINS}/$d/; fi; done; \
+                 if test -d {VAR_PLUGINS}; then echo \"--- var Plugins\"; \
+                 ls -la {VAR_PLUGINS}/; fi; \
+                 for p in {OPT_AA} {VAR_AA} {VAR_NBTAPP}; do \
+                 if test -e $p || test -L $p; then ls -ld $p; fi; done; exit 0"
             ),
             32 * 1024,
             15,

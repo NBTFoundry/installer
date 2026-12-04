@@ -22,6 +22,7 @@ pub mod relay_codec;
 pub mod release;
 pub mod ssh;
 pub mod sweep;
+pub mod third_party;
 
 /// The head unit's connection details, prefilled so the only step is Connect.
 ///

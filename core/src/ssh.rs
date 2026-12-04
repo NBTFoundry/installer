@@ -6,7 +6,7 @@ mod transport;
 pub use transport::Output;
 use transport::{Counted, Link, execute, printable};
 
-use crate::{activation, bench, coding, discovery, sweep};
+use crate::{activation, bench, coding, discovery, sweep, third_party};
 use rand::TryRng;
 use russh::{
     ChannelMsg, Preferred, client,
@@ -68,6 +68,9 @@ pub enum Event {
     /// The head unit's coding for apps, read after Connect and after each
     /// coding change (coding.rs).
     Coding(coding::Status),
+    /// Third-party iDrive plugins and companion installs found on the head unit
+    /// after Connect and after removing an item (third_party.rs).
+    ThirdParty(third_party::Status),
     /// A bench action ended; the message says how.
     BenchFinished {
         ok: bool,
@@ -746,6 +749,151 @@ async fn plugin_status(link: &Link, events: &mpsc::Sender<Event>, warn: bool) {
     }
 }
 
+async fn third_party_check(link: &Link, events: &mpsc::Sender<Event>, announce: bool) {
+    let status = match inspect_third_party(link, events).await {
+        Ok(status) => status,
+        Err(error) => {
+            let _ = events.send(Event::Detail(format!("Third-party plugins not inspected: {error}")));
+            let _ = events.send(Event::ThirdParty(third_party::Status::default()));
+            return;
+        }
+    };
+    let _ = events.send(Event::ThirdParty(status.clone()));
+    if !announce || status.items.is_empty() {
+        return;
+    }
+    let names = status
+        .items
+        .iter()
+        .map(|item| item.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if status.items.iter().any(|item| item.id_conflict) {
+        let _ = events.send(Event::Note(format!(
+            "Found other iDrive plugin(s) with conflicting IDs ({names}). Remove conflicting entries before or after installing NBT Manager."
+        )));
+    } else if status.items.iter().any(|item| item.runtime_conflict) {
+        let _ = events.send(Event::Note(format!(
+            "Found companion or standalone software on the head unit ({names}). Review or remove it above if you intend to use NBT Manager's built-in equivalent."
+        )));
+    } else {
+        let _ = events.send(Event::Note(format!(
+            "Found other iDrive plugin(s) on the head unit: {names}."
+        )));
+    }
+}
+
+async fn inspect_third_party(
+    link: &Link,
+    events: &mpsc::Sender<Event>,
+) -> Result<third_party::Status, String> {
+    let output = execute(
+        link,
+        third_party::INSPECT_COMMAND,
+        &[],
+        third_party::INSPECT_MAX,
+        third_party::INSPECT_SECONDS,
+        |_| {},
+    )
+    .await?;
+    let _ = events.send(Event::Detail(format!(
+        "Third-party inspect: {}",
+        output.describe()
+    )));
+    if output.exit != Some(0) || output.truncated {
+        return Err(output.describe());
+    }
+    third_party::parse(&output.stdout).ok_or_else(|| "unexpected inspect output".into())
+}
+
+async fn run_remove_third_party(
+    link: &Link,
+    ids: &[String],
+    events: &mpsc::Sender<Event>,
+) -> (bool, String) {
+    if ids.is_empty()
+        || ids.len() > 64
+        || !ids.iter().all(|id| third_party::valid_item_id(id))
+    {
+        return (false, "Invalid third-party plugin identifier.".into());
+    }
+    let mut unique_ids = Vec::with_capacity(ids.len());
+    for id in ids {
+        if !unique_ids.contains(&id.as_str()) {
+            unique_ids.push(id.as_str());
+        }
+    }
+    let status = match inspect_third_party(link, events).await {
+        Ok(status) => status,
+        Err(error) => return (false, format!("Could not inspect the head unit: {error}")),
+    };
+    let mut matched = Vec::with_capacity(unique_ids.len());
+    for id in &unique_ids {
+        let Some(item) = status.items.iter().find(|entry| entry.id == *id) else {
+            let _ = events.send(Event::ThirdParty(status));
+            return (false, format!("{id} was not found on the head unit."));
+        };
+        if !item.removable {
+            let name = item.name.clone();
+            let _ = events.send(Event::ThirdParty(status));
+            return (false, format!("{name} cannot be removed automatically."));
+        }
+        matched.push(item.clone());
+    }
+    let refs: Vec<&third_party::Item> = matched.iter().collect();
+    let Some(command) = third_party::clean_command(&refs) else {
+        let _ = events.send(Event::ThirdParty(status));
+        return (false, "Third-party item has no removable paths.".into());
+    };
+    let needs_remount = matched.iter().any(|item| item.needs_remount);
+    let needs_restart = matched.iter().any(|item| item.needs_restart);
+    let steps = if needs_remount { 3 } else { 1 };
+    if needs_remount {
+        phase(events, 0, steps, "Making the iDrive plugin folder writable", 0);
+        if let Err(error) = make_writable(link, events).await {
+            return (false, error);
+        }
+    }
+    phase(
+        events,
+        usize::from(needs_remount),
+        steps,
+        "Removing third-party files",
+        0,
+    );
+    let _ = events.send(Event::Detail(format!("Running: {command}")));
+    let names = matched
+        .iter()
+        .map(|item| item.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let result = match execute(link, &command, &[], 256, 120, |_| {}).await {
+        Ok(output) if output.succeeded(b"REMOVED\n") => {
+            let message = if needs_restart {
+                if matched.len() == 1 {
+                    format!("Removed {names}. Restart the head unit for iDrive to unload it.")
+                } else {
+                    format!("Removed {names}. Restart the head unit for iDrive to unload them.")
+                }
+            } else {
+                format!("Removed {names}.")
+            };
+            (true, message)
+        }
+        Ok(output) => (false, format!("Removal failed ({}).", output.describe())),
+        Err(error) => (false, format!("The command did not complete: {error}")),
+    };
+    if needs_remount {
+        phase(events, 2, steps, READ_ONLY_STEP, 0);
+        make_read_only(link, events).await;
+    }
+    third_party_check(link, events, false).await;
+    if result.0 && needs_restart {
+        let _ = events.send(Event::RestartNeeded);
+    }
+    result
+}
+
 /// The coding shell starts in a second or two; reading or writing three values
 /// is quick. The limit only bounds a shell that never ends.
 const CODING_SECONDS: u64 = 60;
@@ -1157,6 +1305,27 @@ async fn make_writable(link: &Link, events: &mpsc::Sender<Event>) -> Result<(), 
     .map_err(|_| "The head unit refused to make the iDrive plugin folder writable.".to_owned())
 }
 
+async fn tighten_plugins(link: &Link, events: &mpsc::Sender<Event>) {
+    let _ = events.send(Event::Detail(format!(
+        "Tightening plugin folder permissions: {}",
+        bench::TIGHTEN_PLUGINS
+    )));
+    match execute(link, bench::TIGHTEN_PLUGINS, &[], 256, 30, |_| {}).await {
+        Ok(output) if output.succeeded(b"OK\n") => {}
+        Ok(output) => {
+            let _ = events.send(Event::Detail(format!(
+                "Tightening plugin folder permissions returned {}",
+                output.describe()
+            )));
+        }
+        Err(error) => {
+            let _ = events.send(Event::Detail(format!(
+                "Tightening plugin folder permissions skipped: {error}"
+            )));
+        }
+    }
+}
+
 /* Back to read-only, as after boot, whatever the outcome. A failure only
  * leaves the partition writable until the next reboot, so it is reported
  * as a note and does not change the operation's own result. */
@@ -1251,6 +1420,7 @@ async fn install_writable(
     let path = format!("/tmp/nbt-manager-{}", nonce()?);
     phase(events, 0, count, INSTALL_STEPS[0], 0);
     make_writable(link, events).await?;
+    tighten_plugins(link, events).await;
     let _ = events.send(Event::Detail(format!(
         "Sending launcher ({} bytes), key ({} bytes) and release ({} bytes) to {path}.",
         launcher.len(),
@@ -1357,6 +1527,7 @@ async fn update_writable(
     let path = format!("/tmp/nbt-manager-{}", nonce()?);
     phase(events, 0, count, UPDATE_STEPS[0], 0);
     make_writable(link, events).await?;
+    tighten_plugins(link, events).await;
     phase(events, 1, count, UPDATE_STEPS[1], launcher.len());
     // A failed mkdir means the folder is not ours: nothing to clean up.
     step(
@@ -1526,6 +1697,12 @@ async fn run_bench(
         bench::Action::CodeForApps | bench::Action::RestoreCoding
     ) {
         return run_coding(link, action, events).await;
+    }
+    if let bench::Action::RemoveThirdParty(ref id) = action {
+        return run_remove_third_party(link, std::slice::from_ref(id), events).await;
+    }
+    if let bench::Action::CleanThirdParty(ref ids) = action {
+        return run_remove_third_party(link, ids, events).await;
     }
     if action != bench::Action::RemoveAll {
         return run_bench_command(link, action, test_app, events).await;
@@ -2033,6 +2210,7 @@ async fn run<const ACTIONS: bool>(
     if target && !ACTIONS {
         // Installed-but-not-loaded means the head unit is not coded for apps.
         coding_check(&link, &events).await;
+        third_party_check(&link, &events, true).await;
     }
     loop {
         tokio::select! {
@@ -2403,9 +2581,24 @@ mod tests {
                 && (command.windows(13).any(|part| part == b"sysetshellevo")
                     || command
                         .windows(coding::BACKUP_DIR.len())
-                        .any(|part| part == coding::BACKUP_DIR.as_bytes()))
+                        .any(|part| part == coding::BACKUP_DIR.as_bytes())
+                    || command == third_party::INSPECT_COMMAND.as_bytes())
             {
                 session.channel_failure(channel)?;
+                return Ok(());
+            }
+            if self.shell.is_none() && command == bench::TIGHTEN_PLUGINS.as_bytes() {
+                session.channel_success(channel)?;
+                if let Some(native) = &self.native {
+                    let plugins = native.hmi.join("Plugins");
+                    if std::fs::symlink_metadata(&plugins).is_ok_and(|meta| meta.is_dir()) {
+                        set_mode(&plugins, 0o755);
+                    }
+                }
+                session.data(channel, b"OK\n".to_vec())?;
+                session.exit_status_request(channel, 0)?;
+                session.eof(channel)?;
+                session.close(channel)?;
                 return Ok(());
             }
             if self.shell.is_some() {
@@ -2489,6 +2682,22 @@ mod tests {
                         );
                     script = script
                         .replace(bench::PLUGINS, shell.plugins.to_str().unwrap())
+                        .replace(
+                            third_party::VAR_PLUGINS,
+                            shell.root.with_extension("var-plugins").to_str().unwrap(),
+                        )
+                        .replace(
+                            third_party::VAR_AA,
+                            shell.root.with_extension("var-aa").to_str().unwrap(),
+                        )
+                        .replace(
+                            third_party::OPT_AA,
+                            shell.root.with_extension("opt-aa").to_str().unwrap(),
+                        )
+                        .replace(
+                            third_party::VAR_NBTAPP,
+                            shell.root.with_extension("var-nbtapp").to_str().unwrap(),
+                        )
                         .replace(
                             bench::CAPTURE,
                             hmi_root.join("NbtCapture").to_str().unwrap(),
@@ -2811,7 +3020,11 @@ mod tests {
     fn next(receive: &mpsc::Receiver<Event>) -> Event {
         loop {
             match receive.recv_timeout(Duration::from_secs(15)).unwrap() {
-                Event::Note(_) | Event::Detail(_) | Event::Phase { .. } | Event::Coding(_) => {}
+                Event::Note(_)
+                | Event::Detail(_)
+                | Event::Phase { .. }
+                | Event::Coding(_)
+                | Event::ThirdParty(_) => {}
                 event => return event,
             }
         }
@@ -2836,8 +3049,49 @@ mod tests {
             commands.push(bench::command(&action).unwrap());
         }
         commands.push(bench::REMOUNT.into());
+        commands.push(bench::TIGHTEN_PLUGINS.into());
         commands.push(bench::REMOUNT_READ_ONLY.into());
         commands.push(TARGET_PROBE.into());
+        commands.push(third_party::INSPECT_COMMAND.into());
+        let sample = third_party::Item {
+            id: "plugin:ro:NbtApp".into(),
+            kind: third_party::Kind::Plugin,
+            name: "NbtApp".into(),
+            location: third_party::Location::Ro,
+            paths: vec![
+                format!("{}/NbtApp", third_party::RO_PLUGINS),
+                third_party::VAR_NBTAPP.into(),
+            ],
+            connector_ids: vec![211],
+            focus_ids: vec![32754],
+            id_conflict: false,
+            runtime_conflict: true,
+            removable: true,
+            needs_restart: true,
+            needs_remount: true,
+            stop_agent: true,
+        };
+        let sample_aad = third_party::Item {
+            id: "plugin:ro:NbtAad".into(),
+            kind: third_party::Kind::Plugin,
+            name: "NbtAad".into(),
+            location: third_party::Location::Ro,
+            paths: vec![
+                format!("{}/NbtAad", third_party::RO_PLUGINS),
+                third_party::OPT_AA.into(),
+                third_party::VAR_AA.into(),
+            ],
+            connector_ids: vec![210],
+            focus_ids: vec![32752],
+            id_conflict: false,
+            runtime_conflict: true,
+            removable: true,
+            needs_restart: true,
+            needs_remount: true,
+            stop_agent: false,
+        };
+        commands.push(third_party::remove_command(&sample).unwrap());
+        commands.push(third_party::clean_command(&[&sample, &sample_aad]).unwrap());
         commands.extend([
             coding::read_command(),
             coding::write_command(),
@@ -2884,18 +3138,12 @@ mod tests {
                         .contains("&&"),
                 "{command}"
             );
-            assert!(
-                !command.contains("rm -rf")
-                    || !command
-                        .split("rm -rf")
-                        .nth(1)
-                        .unwrap()
-                        .split(';')
-                        .next()
-                        .unwrap()
-                        .contains("&&"),
-                "{command}"
-            );
+            for after_rm in command.split("rm -rf").skip(1) {
+                assert!(
+                    !after_rm.split(';').next().unwrap().contains("&&"),
+                    "{command}"
+                );
+            }
         }
     }
 
@@ -3034,7 +3282,11 @@ mod tests {
                     {
                         saw_writable = true
                     }
-                    Event::Message(_) | Event::Note(_) | Event::Detail(_) | Event::Coding(_) => {}
+                    Event::Message(_)
+                    | Event::Note(_)
+                    | Event::Detail(_)
+                    | Event::Coding(_)
+                    | Event::ThirdParty(_) => {}
                     Event::RestartNeeded => restart = true,
                     Event::InstallFinished(success) => {
                         assert_eq!(success, response != 7);
@@ -4630,5 +4882,274 @@ done
         assert!(saw_note);
         commands.send(Command::Disconnect).unwrap();
         assert!(matches!(next(&receive), Event::Finished(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn third_party_plugins_are_detected_and_removed_over_ssh() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!(
+            "nbt-third-party-ssh-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let plugins = base.join("Plugins");
+        let var_plugins = root.with_extension("var-plugins");
+        let opt_aa = root.with_extension("opt-aa");
+        let var_aa = root.with_extension("var-aa");
+        let var_nbtapp = root.with_extension("var-nbtapp");
+        for path in [
+            &root,
+            &plugins.join("NbtManager"),
+            &plugins.join("NbtAad"),
+            &var_plugins.join("Other"),
+            &opt_aa,
+            &var_aa,
+            &var_nbtapp,
+        ] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        std::fs::write(
+            plugins.join("NbtAad/NbtAad.manifest"),
+            "<plugin><pluginAppConnector><id>210</id></pluginAppConnector></plugin>",
+        )
+        .unwrap();
+        std::fs::write(
+            plugins.join("NbtAad/NbtAad.xml"),
+            "<pluginApps><pluginApp entryButtonFocusID=\"32752\"/></pluginApps>",
+        )
+        .unwrap();
+        std::fs::write(
+            var_plugins.join("Other/Other.manifest"),
+            "<plugin><pluginAppConnector><id>220</id></pluginAppConnector></plugin>",
+        )
+        .unwrap();
+        std::fs::write(
+            var_plugins.join("Other/Other.xml"),
+            "<pluginApps><pluginApp entryButtonFocusID=\"32755\"/></pluginApps>",
+        )
+        .unwrap();
+        // Start read-only like /opt/hmi/ID5/data/ro/Plugins after boot.
+        set_mode(&plugins, 0o555);
+
+        let port = serve_target(
+            0,
+            None,
+            Some(ShellTarget {
+                root: root.clone(),
+                plugins: plugins.clone(),
+                launcher: None,
+                coding: None,
+            }),
+            Algorithm::Ed25519,
+        );
+        let (send, receive) = mpsc::channel();
+        let commands = start(settings(port, "test-secret"), send);
+        let status = loop {
+            match receive.recv_timeout(Duration::from_secs(30)).unwrap() {
+                Event::ThirdParty(found) => break found,
+                Event::Finished(message) => panic!("{message}"),
+                _ => {}
+            }
+        };
+        assert!(status.known);
+        assert_eq!(status.items.len(), 3);
+        let aad = status
+            .items
+            .iter()
+            .find(|item| item.id == "plugin:ro:NbtAad")
+            .unwrap();
+        assert!(aad.runtime_conflict && aad.needs_remount && aad.needs_restart);
+        assert_eq!(aad.paths.len(), 3);
+        let other = status
+            .items
+            .iter()
+            .find(|item| item.id == "plugin:var:Other")
+            .unwrap();
+        assert!(other.id_conflict && !other.needs_remount && other.needs_restart);
+        let nbtapp = status
+            .items
+            .iter()
+            .find(|item| item.id == "companion:nbtapp")
+            .unwrap();
+        assert!(nbtapp.stop_agent && !nbtapp.needs_remount && !nbtapp.needs_restart);
+
+        // Removing companion:nbtapp does not need a restart or remount.
+        commands
+            .send(Command::Bench {
+                action: bench::Action::RemoveThirdParty("companion:nbtapp".into()),
+                test_app: None,
+            })
+            .unwrap();
+        let mut restart = false;
+        let mut latest = None;
+        let ok = loop {
+            match receive.recv_timeout(Duration::from_secs(30)).unwrap() {
+                Event::ThirdParty(found) => latest = Some(found),
+                Event::RestartNeeded => restart = true,
+                Event::BenchFinished { ok, .. } => break ok,
+                Event::Finished(message) => panic!("{message}"),
+                _ => {}
+            }
+        };
+        assert!(ok && !restart);
+        assert!(!var_nbtapp.exists());
+        assert_eq!(latest.unwrap().items.len(), 2);
+
+        // Removing plugin:ro:NbtAad remounts writable, deletes AAD + companions,
+        // keeps NbtManager untouched, remounts read-only, and asks for restart.
+        commands
+            .send(Command::Bench {
+                action: bench::Action::RemoveThirdParty("plugin:ro:NbtAad".into()),
+                test_app: None,
+            })
+            .unwrap();
+        let mut restart = false;
+        let mut latest = None;
+        let ok = loop {
+            match receive.recv_timeout(Duration::from_secs(30)).unwrap() {
+                Event::ThirdParty(found) => latest = Some(found),
+                Event::RestartNeeded => restart = true,
+                Event::BenchFinished { ok, .. } => break ok,
+                Event::Finished(message) => panic!("{message}"),
+                _ => {}
+            }
+        };
+        assert!(ok && restart);
+        assert!(!plugins.join("NbtAad").exists());
+        assert!(!opt_aa.exists() && !var_aa.exists());
+        assert!(plugins.join("NbtManager").exists());
+        assert_eq!(
+            std::fs::metadata(&plugins).unwrap().permissions().mode() & 0o777,
+            0o555
+        );
+        assert_eq!(latest.unwrap().items.len(), 1);
+
+        set_mode(&plugins, 0o755);
+        commands.send(Command::Disconnect).unwrap();
+        assert!(matches!(next(&receive), Event::Finished(_)));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clean_third_party_removes_nbtapps_and_plugins_in_one_pass_over_ssh() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!(
+            "nbt-clean-third-party-ssh-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let plugins = base.join("Plugins");
+        let var_plugins = root.with_extension("var-plugins");
+        let opt_aa = root.with_extension("opt-aa");
+        let var_aa = root.with_extension("var-aa");
+        let var_nbtapp = root.with_extension("var-nbtapp");
+        for path in [
+            &root,
+            &plugins.join("NbtManager"),
+            &plugins.join("NbtAad"),
+            &var_plugins.join("NbtApp"),
+            &var_plugins.join("MenuTweaks"),
+            &opt_aa,
+            &var_aa,
+            &var_nbtapp.join("agent"),
+        ] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        std::fs::write(var_nbtapp.join("agent/nbtagent"), b"agent").unwrap();
+        std::fs::write(
+            plugins.join("NbtAad/NbtAad.manifest"),
+            "<plugin><pluginAppConnector><id>210</id></pluginAppConnector></plugin>",
+        )
+        .unwrap();
+        std::fs::write(
+            var_plugins.join("NbtApp/NbtApp.manifest"),
+            "<plugin><pluginAppConnector><id>211</id></pluginAppConnector></plugin>",
+        )
+        .unwrap();
+        std::fs::write(
+            var_plugins.join("MenuTweaks/MenuTweaks.manifest"),
+            "<plugin><pluginAppConnector><id>299</id></pluginAppConnector></plugin>",
+        )
+        .unwrap();
+        set_mode(&plugins, 0o555);
+
+        let port = serve_target(
+            0,
+            None,
+            Some(ShellTarget {
+                root: root.clone(),
+                plugins: plugins.clone(),
+                launcher: None,
+                coding: None,
+            }),
+            Algorithm::Ed25519,
+        );
+        let (send, receive) = mpsc::channel();
+        let commands = start(settings(port, "test-secret"), send);
+        let status = loop {
+            match receive.recv_timeout(Duration::from_secs(30)).unwrap() {
+                Event::ThirdParty(found) => break found,
+                Event::Finished(message) => panic!("{message}"),
+                _ => {}
+            }
+        };
+        let ids: Vec<String> = third_party::cleanup_candidates(&status)
+            .into_iter()
+            .map(|item| item.id.clone())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "plugin:ro:NbtAad",
+                "plugin:var:MenuTweaks",
+                "plugin:var:NbtApp",
+            ]
+        );
+
+        commands
+            .send(Command::Bench {
+                action: bench::Action::CleanThirdParty(ids),
+                test_app: None,
+            })
+            .unwrap();
+        let mut restart = false;
+        let mut latest = None;
+        let ok = loop {
+            match receive.recv_timeout(Duration::from_secs(30)).unwrap() {
+                Event::ThirdParty(found) => latest = Some(found),
+                Event::RestartNeeded => restart = true,
+                Event::BenchFinished { ok, .. } => break ok,
+                Event::Finished(message) => panic!("{message}"),
+                _ => {}
+            }
+        };
+        assert!(ok && restart);
+        assert!(!plugins.join("NbtAad").exists());
+        assert!(!var_plugins.join("NbtApp").exists());
+        assert!(!var_plugins.join("MenuTweaks").exists());
+        assert!(!opt_aa.exists() && !var_aa.exists() && !var_nbtapp.exists());
+        assert!(plugins.join("NbtManager").exists());
+        assert_eq!(
+            std::fs::metadata(&plugins).unwrap().permissions().mode() & 0o777,
+            0o555
+        );
+        assert!(latest.unwrap().items.is_empty());
+
+        set_mode(&plugins, 0o755);
+        commands.send(Command::Disconnect).unwrap();
+        assert!(matches!(next(&receive), Event::Finished(_)));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

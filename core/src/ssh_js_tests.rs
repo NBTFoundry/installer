@@ -30,17 +30,31 @@ fn javascript_and_desktop_actions_agree_over_ssh() {
 }
 
 fn run_javascript_ssh(port: u16, operation: &str) -> (bool, bool) {
+    run_javascript_ssh_with_arg(port, operation, None).0
+}
+
+fn run_javascript_ssh_with_arg(
+    port: u16,
+    operation: &str,
+    argument: Option<&str>,
+) -> ((bool, bool), Option<serde_json::Value>) {
     use std::{io::{BufRead, BufReader, Write}, process::{Command as Process, Stdio}};
     use serde_json::{Value, json};
     let (send, receive) = mpsc::channel();
     let commands = start_actions(settings(port, "test-secret"), send);
     while !matches!(next(&receive), Event::Target(true)) {}
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../js/ssh-conformance.mjs");
-    let mut child = Process::new("node").arg(script).arg(operation)
+    let mut cmd = Process::new("node");
+    cmd.arg(script).arg(operation);
+    if let Some(arg) = argument {
+        cmd.arg(arg);
+    }
+    let mut child = cmd
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
     let stdout = BufReader::new(child.stdout.take().unwrap());
     let (mut finished, mut restart, mut closed) = (None, false, false);
+    let mut third_party = None;
     for line in stdout.lines() {
         let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
         let reply = match request["op"].as_str().unwrap() {
@@ -48,6 +62,7 @@ fn run_javascript_ssh(port: u16, operation: &str) -> (bool, bool) {
                 let event = &request["event"];
                 match event["type"].as_str().unwrap() {
                     "restartNeeded" => restart = true,
+                    "thirdParty" => third_party = Some(event.clone()),
                     "installFinished" | "updateFinished" | "toolFinished" => finished = event["ok"].as_bool(),
                     _ => {}
                 }
@@ -99,7 +114,12 @@ fn run_javascript_ssh(port: u16, operation: &str) -> (bool, bool) {
     assert!(child.wait().unwrap().success());
     if operation == "install" || operation == "update" { assert!(closed, "prepared release not closed"); }
     commands.send(Command::Disconnect).unwrap();
-    (finished.expect("JS did not report an outcome"), restart)
+    let outcome = if operation == "connected" {
+        (true, restart)
+    } else {
+        (finished.expect("JS did not report an outcome"), restart)
+    };
+    (outcome, third_party)
 }
 
 #[cfg(unix)]
@@ -134,4 +154,70 @@ done
     found.sort(); expected.sort(); assert_eq!(found, expected);
     assert!(!dir.join("root.coding/backup").exists());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn javascript_third_party_inspect_and_removal_agree_with_rust_over_ssh() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = std::env::temp_dir().join(format!("nbt-js-third-party-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let root = base.join("root");
+    let plugins = base.join("Plugins");
+    let var_plugins = root.with_extension("var-plugins");
+    let opt_aa = root.with_extension("opt-aa");
+    let var_nbtapp = root.with_extension("var-nbtapp");
+    for path in [
+        &root,
+        &plugins.join("NbtManager"),
+        &plugins.join("NbtAad"),
+        &var_plugins.join("Conflict"),
+        &opt_aa,
+        &var_nbtapp,
+    ] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    std::fs::write(
+        plugins.join("NbtAad/NbtAad.manifest"),
+        "<plugin><pluginAppConnector><id>210</id></pluginAppConnector></plugin>",
+    )
+    .unwrap();
+    std::fs::write(
+        var_plugins.join("Conflict/Conflict.manifest"),
+        "<plugin><pluginAppConnector><id>220</id></pluginAppConnector></plugin>",
+    )
+    .unwrap();
+    set_mode(&plugins, 0o555);
+    let target = ShellTarget {
+        root: root.clone(),
+        plugins: plugins.clone(),
+        launcher: None,
+        coding: None,
+    };
+    let port = serve_target(0, None, Some(target), Algorithm::Ed25519);
+
+    let ((ok, _), status) = run_javascript_ssh_with_arg(port, "connected", None);
+    assert!(ok);
+    let items = status.unwrap()["items"].as_array().unwrap().clone();
+    assert_eq!(items.len(), 3);
+
+    let ((ok, restart), _) = run_javascript_ssh_with_arg(port, "removeThirdParty", Some("companion:nbtapp"));
+    assert!(ok && !restart);
+    assert!(!var_nbtapp.exists());
+
+    let ((ok, restart), after) =
+        run_javascript_ssh_with_arg(port, "cleanThirdParty", Some("plugin:ro:NbtAad\nplugin:var:Conflict"));
+    assert!(ok && restart);
+    assert!(!plugins.join("NbtAad").exists());
+    assert!(!var_plugins.join("Conflict").exists());
+    assert!(!opt_aa.exists());
+    assert!(plugins.join("NbtManager").exists());
+    assert_eq!(
+        std::fs::metadata(&plugins).unwrap().permissions().mode() & 0o777,
+        0o555
+    );
+    assert!(after.unwrap()["items"].as_array().unwrap().is_empty());
+
+    set_mode(&plugins, 0o755);
+    let _ = std::fs::remove_dir_all(&base);
 }

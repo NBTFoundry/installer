@@ -27,6 +27,9 @@ pub const CAPTURE_SHIM: &str = "/var/opt/nbt-manager/state/manager/libnbt-captur
 /// (read/write). Install and removal run it first, every time; remounting an
 /// already writable partition changes nothing.
 pub const REMOUNT: &str = "mount -uw /net/hu-omap/fs/sda0 && echo OK";
+/// Tightens an overly permissive root-owned Plugins directory (left `0777` by
+/// third-party installers) to `0755` without following symlinks.
+pub const TIGHTEN_PLUGINS: &str = "if test ! -L /opt/hmi/ID5/data/ro/Plugins && test -d /opt/hmi/ID5/data/ro/Plugins; then chmod 755 /opt/hmi/ID5/data/ro/Plugins; fi; echo OK";
 /// Puts the partition back to read-only, as it is after boot: install and
 /// removal run it last, whether they succeeded or not (`mount -ur`).
 pub const REMOUNT_READ_ONLY: &str = "mount -ur /net/hu-omap/fs/sda0 && echo OK";
@@ -78,6 +81,10 @@ pub enum Action {
     CodeForApps,
     /// Puts back the coding values saved before the first CodeForApps.
     RestoreCoding,
+    /// Removes a third-party plugin or companion install inspected by `third_party`.
+    RemoveThirdParty(String),
+    /// Removes multiple third-party plugins and companions in one operation.
+    CleanThirdParty(Vec<String>),
 }
 
 /// The remote command for an action, as typed in an SSH session (`ssh.rs`
@@ -118,7 +125,9 @@ pub fn command(action: &Action) -> Option<String> {
         Action::ProvisionTestApp
         | Action::CollectAll
         | Action::CodeForApps
-        | Action::RestoreCoding => return None,
+        | Action::RestoreCoding
+        | Action::RemoveThirdParty(_)
+        | Action::CleanThirdParty(_) => return None,
     })
 }
 
@@ -226,6 +235,8 @@ pub fn failure(action: &Action, exit: Option<u32>, errors: &[u8]) -> &'static st
         }
         (Action::TryShim, _) => "The shim trial did not pass; its steps are in the details.",
         (Action::Shim(_), _) => "The head unit refused; the reason is in the details.",
+        (Action::RemoveThirdParty(_), _) => "Removal failed; see the details.",
+        (Action::CleanThirdParty(_), _) => "Cleanup failed; see the details.",
         _ => "The head unit reported an error.",
     }
 }
@@ -248,6 +259,8 @@ pub fn done(action: &Action, bytes: usize) -> String {
         Action::CollectAll => format!("Collected {bytes} bytes: logs (the applications' too), audio connections, processes and the manager's files."),
         Action::CodeForApps => "Coded for apps: REMOTE_HMI, A4A and A4A_REMOTE_APPS are aktiv. Restart the head unit: iDrive applies coding when it starts, then App Manager appears.".into(),
         Action::RestoreCoding => "Coding restored to the values found before the installer changed it. Restart the head unit to apply it.".into(),
+        Action::RemoveThirdParty(id) => format!("Removed {id}."),
+        Action::CleanThirdParty(_) => "Removed third-party files.".into(),
     }
 }
 

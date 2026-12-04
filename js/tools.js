@@ -14,6 +14,8 @@ async function runTool(c, name, text) {
   if (name === 'codeForApps' || name === 'restoreCoding') return changeCoding(c, name === 'restoreCoding');
   if (name === 'collectAll') return collect(c);
   if (name === 'provisionTestApp') return provision(c);
+  if (name === 'removeThirdParty') return removeThirdParty(c, text);
+  if (name === 'cleanThirdParty') return cleanThirdParty(c, text);
   const command = TOOL_COMMANDS[name];
   if (!command) throw failure();
   if (name === 'writeConfig' && (typeof text !== 'string' || text.length > 1024
