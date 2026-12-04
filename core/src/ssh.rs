@@ -934,6 +934,16 @@ async fn save_backup(
     .await
     {
         Ok(output) if output.succeeded(b"SAVED\n") || output.succeeded(b"KEPT\n") => {
+            let saved = load_backup(link, events).await?;
+            if saved
+                .values
+                .iter()
+                .zip(&found.values)
+                .any(|(a, b)| a.target != b.target)
+                || (output.succeeded(b"SAVED\n") && !saved.same_values(found))
+            {
+                return Err("The coding backup could not be verified; nothing changed.".into());
+            }
             let _ = events.send(Event::Detail(format!(
                 "Coding backup {}: {}",
                 coding::BACKUP,
@@ -2093,6 +2103,7 @@ async fn run<const ACTIONS: bool>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    include!("ssh_js_tests.rs");
     use russh::{
         keys::{Algorithm, PrivateKey},
         server::{self, Server as _},
@@ -2455,7 +2466,6 @@ mod tests {
         ) -> Result<(), Self::Error> {
             if let Some((command, bytes)) = self.upload.take() {
                 if let Some(shell) = &self.shell {
-                    use std::io::Write as _;
                     use std::process::{Command, Stdio};
                     let mut script = command.clone();
                     if let Some(launcher) = &shell.launcher {
@@ -2484,7 +2494,7 @@ mod tests {
                             hmi_root.join("NbtCapture").to_str().unwrap(),
                         )
                         .replace(bench::ROOT, shell.root.to_str().unwrap());
-                    let mut child = Command::new("/bin/sh")
+                    let child = Command::new("/bin/sh")
                         .arg("-c")
                         .arg(script)
                         .env("NBT_TEST_MANAGER_ROOT", &shell.root)
@@ -2494,8 +2504,7 @@ mod tests {
                         .stderr(Stdio::piped())
                         .spawn()
                         .unwrap();
-                    child.stdin.take().unwrap().write_all(&bytes).unwrap();
-                    let output = child.wait_with_output().unwrap();
+                    let output = finish_child(child, &bytes);
                     if !output.stdout.is_empty() {
                         session.data(channel, output.stdout)?;
                     }
@@ -2546,12 +2555,30 @@ mod tests {
                     let nonce = path.strip_prefix("/tmp/nbt-manager-").unwrap();
                     assert!(nonce.len() == 32 && nonce.bytes().all(|b| b.is_ascii_hexdigit()));
                     assert!(self.remounted, "uploaded before the remount");
+                    if command.ends_with("&& echo CREATED") {
+                        assert!(bytes.is_empty());
+                        self.install_path = Some(path.to_owned());
+                        session.data(channel, b"CREATED\n".to_vec())?;
+                        session.exit_status_request(channel, 0)?;
+                        session.eof(channel)?;
+                        session.close(channel)?;
+                        return Ok(());
+                    }
                     if let Some(native) = &self.native {
                         assert_eq!(bytes, native.launcher);
                     } else {
                         assert_eq!(bytes, b"test-launcher");
                     }
                     self.install_path = Some(path.to_owned());
+                    session.data(channel, b"READY\n".to_vec())?;
+                    session.exit_status_request(channel, 0)?;
+                } else if command.starts_with("cat > /tmp/nbt-manager-") {
+                    let path = self.install_path.as_ref().unwrap();
+                    assert_eq!(
+                        command,
+                        format!("cat > {path}/launcher && chmod 700 {path}/launcher && echo READY")
+                    );
+                    assert_eq!(bytes, b"test-launcher");
                     session.data(channel, b"READY\n".to_vec())?;
                     session.exit_status_request(channel, 0)?;
                 } else if command.ends_with("--refresh-setup")
@@ -2582,26 +2609,11 @@ mod tests {
                 } else if command.contains("--bootstrap-manager") {
                     let path = self.install_path.as_ref().unwrap();
                     if let Some(native) = &self.native {
-                        use std::io::Write as _;
-                        use std::process::{Command, Stdio};
                         let words: Vec<_> = command.split_ascii_whitespace().collect();
                         assert_eq!(words.len(), 6);
                         assert_eq!(words[0], format!("{path}/launcher"));
                         assert_eq!(words[1], "--bootstrap-manager");
-                        let group = group_of(&native.hmi);
-                        let mut child = Command::new(&native.executable)
-                            .args(&words[1..])
-                            .env("NBT_TEST_MANAGER_ROOT", &native.root)
-                            .env("NBT_TEST_HMI_ROOT", &native.hmi)
-                            // The car's folder is root:root 0775: this group stands in for root's.
-                            .env("NBT_TEST_HMI_TRUSTED_GID", group.to_string())
-                            .stdin(Stdio::piped())
-                            .stdout(Stdio::piped())
-                            .stderr(Stdio::piped())
-                            .spawn()
-                            .unwrap();
-                        child.stdin.take().unwrap().write_all(&bytes).unwrap();
-                        let output = child.wait_with_output().unwrap();
+                        let output = run_native(native, &command, &bytes);
                         if !output.stdout.is_empty() {
                             session.data(channel, output.stdout)?;
                         }
@@ -2660,13 +2672,35 @@ mod tests {
         }
     }
 
-    /// Runs the host build of the launcher for an uploaded launcher's command,
-    /// as the head unit would, on the native target's folders.
-    fn run_native(native: &NativeTarget, command: &str, input: &[u8]) -> std::process::Output {
+    /// A remote command can reject its input and still return a useful exit status.
+    fn finish_child(mut child: std::process::Child, input: &[u8]) -> std::process::Output {
         use std::io::Write as _;
+        if let Err(error) = child.stdin.take().unwrap().write_all(input) {
+            assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe, "{error}");
+        }
+        child.wait_with_output().unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mock_command_can_reject_stdin_without_losing_its_exit_status() {
+        use std::process::{Command, Stdio};
+        let child = Command::new("/bin/sh")
+            .args(["-c", "exec 0<&-; echo REFUSED >&2; exit 7"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = finish_child(child, &vec![b'x'; 128 * 1024]);
+        assert_eq!(output.status.code(), Some(7));
+        assert_eq!(output.stderr, b"REFUSED\n");
+    }
+
+    fn run_native(native: &NativeTarget, command: &str, input: &[u8]) -> std::process::Output {
         use std::process::{Command, Stdio};
         let words: Vec<_> = command.split_ascii_whitespace().collect();
-        let mut child = Command::new(&native.executable)
+        let child = Command::new(&native.executable)
             .args(&words[1..])
             .env("NBT_TEST_MANAGER_ROOT", &native.root)
             .env("NBT_TEST_HMI_ROOT", &native.hmi)
@@ -2680,8 +2714,7 @@ mod tests {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        child.stdin.take().unwrap().write_all(input).unwrap();
-        child.wait_with_output().unwrap()
+        finish_child(child, input)
     }
 
     fn send_output(
@@ -3780,6 +3813,13 @@ done
                 restorable: false
             }
         );
+        std::fs::create_dir_all(backup.parent().unwrap()).unwrap();
+        std::fs::write(&backup, "setc REMOTE_HMI=NICHT_AKTIV\n").unwrap();
+        let before = sorted();
+        let (ok, _, _, restart) = run(&commands, &receive, bench::Action::CodeForApps);
+        assert!(!ok && !restart);
+        assert_eq!(sorted(), before, "no write with an incomplete backup");
+        std::fs::remove_file(&backup).unwrap();
         let (ok, message, statuses, restart) = run(&commands, &receive, bench::Action::CodeForApps);
         assert!(ok && restart, "{message}");
         assert!(message.starts_with("Coded for apps"), "{message}");

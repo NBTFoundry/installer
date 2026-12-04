@@ -22,6 +22,13 @@ async function checkCoding(c) {
   try { codingState(c, await readCoding(c)); }
   catch { c.emit({ type: 'coding', known: false, coded: false, codable: false, restorable: false }); }
 }
+async function readBackup(c, found) {
+  const r = await c.execute(`test -f ${BACKUP} || exit 6; cat ${BACKUP}`, '', '', 32768);
+  if (!completed(r)) throw failure();
+  const values = c.host.parseCoding(r.stdout, CODING_FIELDS);
+  if (values.some((v, i) => v.target !== found.values[i].target)) throw failure();
+  return values;
+}
 async function changeCoding(c, restore) {
   c.phase(0, 4, 'Reading the coding');
   const found = await readCoding(c);
@@ -29,17 +36,15 @@ async function changeCoding(c, restore) {
   let desired;
   c.phase(1, 4, restore ? 'Reading the saved coding' : 'Saving the coding found');
   if (restore) {
-    const r = await c.execute(`test -f ${BACKUP} || exit 6; cat ${BACKUP}`, '', '', 32768);
-    if (!completed(r)) throw failure();
-    desired = c.host.parseCoding(r.stdout, CODING_FIELDS);
-    // A backup may restore values, never redirect writes to other coding targets.
-    if (desired.some((v, i) => v.target !== found.values[i].target)) throw failure();
+    desired = await readBackup(c, found);
   } else {
     if (state.coded) return;
     if (!state.codable) throw failure();
     desired = found.values.map(v => ({ ...v, value: v.value.replace(/^nicht_/i, '') }));
     const backup = await c.execute(`umask 077; test -d ${CODING_FOLDER} || mkdir ${CODING_FOLDER} || exit 6; test -e ${BACKUP} && echo KEPT && exit 0; cat > ${BACKUP} && chmod 600 ${BACKUP} && echo SAVED`, c.host.codingScript(found.values, false));
     if (!succeeded(backup, 'SAVED\n') && !succeeded(backup, 'KEPT\n')) throw failure();
+    const saved = await readBackup(c, found);
+    if (succeeded(backup, 'SAVED\n') && saved.some((v, i) => v.value !== found.values[i].value)) throw failure();
   }
   if (restore && desired.every((v, i) => v.target === found.values[i].target && v.value === found.values[i].value)) {
     await c.step(`rm -rf ${CODING_FOLDER}; test ! -e ${CODING_FOLDER} && echo OK`, 'OK\n');

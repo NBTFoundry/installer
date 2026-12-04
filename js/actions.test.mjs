@@ -12,7 +12,7 @@ function fixture(answer = () => 'OK\n') {
       return { stdout: output, stderr: '', exit: 0, signal: null, truncated: false };
     },
     async prepareRelease() { return { size: 5400000, launcherSize: 200000, keySize: 625,
-      compatibility: 'nbt-evo-dev', sha256: 'a'.repeat(64) }; },
+      handle: 1, compatibility: 'nbt-evo-dev', sha256: 'a'.repeat(64) }; },
     releasePrepared() { calls.push({ closed: true }); },
     nonce: () => '1'.repeat(32),
     parseCoding(output, fields) {
@@ -31,7 +31,8 @@ function fixture(answer = () => 'OK\n') {
   assert.equal(program.host, 1);
   return { host, events, calls, actions: program.create(host, e => events.push(e)) };
 }
-const installAnswer = command => command.includes('mkdir /tmp/') ? 'READY\n'
+const installAnswer = command => command.includes('mkdir /tmp/') ? 'CREATED\n'
+  : command.includes('cat > /tmp/') ? 'READY\n'
   : command.includes('--bootstrap-manager') ? 'INSTALLED\n' : command.startsWith('rm -rf /tmp/') ? '' : 'OK\n';
 test('install streams native components and always cleans up', async () => {
   const f = fixture(installAnswer);
@@ -50,6 +51,13 @@ test('failed bootstrap still cleans only its staging folder and remounts read-on
   assert(f.calls.some(c => c.command?.startsWith('rm -rf /tmp/')));
   assert(f.calls.some(c => c.command?.startsWith('mount -ur')));
   assert(!f.events.some(e => e.type === 'restartNeeded'));
+});
+test('a failed launcher upload removes the folder it already created', async () => {
+  const f = fixture((c, input, source) => source === 'launcher' ? new Error('transport') : installAnswer(c));
+  await f.actions.install(null);
+  assert.equal(f.events.at(-1).ok, false);
+  assert(f.calls.some(c => c.command?.startsWith('rm -rf /tmp/')), 'owned folder must be cleaned');
+  assert(f.calls.some(c => c.command?.startsWith('mount -ur')));
 });
 test('failed mkdir never removes an unowned staging folder', async () => {
   const f = fixture(c => c.includes('mkdir /tmp/') ? 'WRONG\n' : 'OK\n');
@@ -72,6 +80,7 @@ test('coding data comes from JS, is backed up and read back', async () => {
   const f = fixture((c, input) => {
     if (input.startsWith('dumpc')) return coding(wrote ? 'AKTIV' : 'NICHT_AKTIV');
     if (input.includes('store\n')) { wrote = true; return ''; }
+    if (c.includes('test -f /var/opt/nbt-manager-coding/backup')) return coding('NICHT_AKTIV');
     if (c.includes('echo SAVED')) return 'SAVED\n';
     return 'OK\n';
   });
@@ -82,7 +91,7 @@ test('coding data comes from JS, is backed up and read back', async () => {
   assert(f.events.some(e => e.type === 'restartNeeded'));
 });
 test('unchanged read-back refuses success and retains backup', async () => {
-  const f = fixture((c, input) => input.startsWith('dumpc') ? coding('NICHT_AKTIV') : c.includes('echo SAVED') ? 'SAVED\n' : '');
+  const f = fixture((c, input) => input.startsWith('dumpc') ? coding('NICHT_AKTIV') : c.includes('echo SAVED') ? 'SAVED\n' : c.includes('test -f /var/opt/nbt-manager-coding/backup') ? coding('NICHT_AKTIV') : '');
   await f.actions.tool('codeForApps', null);
   assert.equal(f.events.at(-1).ok, false);
   assert(!f.calls.some(c => c.command?.startsWith('rm -rf /var/opt/nbt-manager-coding')));
@@ -119,4 +128,19 @@ test('collection continues past failed commands', async () => {
   assert.equal(f.events.at(-1).ok, true);
   assert(f.calls.some(c => c.command === 'ls -l /dev/shmem'));
   assert(f.events.some(e => e.type === 'log' && e.kind === 'collection'));
+});
+
+test('corrupt retained coding backup prevents any write', async () => {
+  const f = fixture((c, input) => input.startsWith('dumpc') ? coding('NICHT_AKTIV')
+    : c.includes('echo SAVED') ? 'KEPT\n' : 'setc REMOTE_HMI=NICHT_AKTIV\n');
+  await f.actions.tool('codeForApps', null);
+  assert.equal(f.events.at(-1).ok, false);
+  assert(!f.calls.some(c => c.stdin?.includes('store\n')), 'no coding write without a valid backup');
+});
+test('new coding backup must read back the values found before writing', async () => {
+  const f = fixture((c, input) => input.startsWith('dumpc') ? coding('NICHT_AKTIV')
+    : c.includes('echo SAVED') ? 'SAVED\n' : coding('AKTIV'));
+  await f.actions.tool('codeForApps', null);
+  assert.equal(f.events.at(-1).ok, false);
+  assert(!f.calls.some(c => c.stdin?.includes('store\n')));
 });

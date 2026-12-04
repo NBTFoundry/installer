@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: MPL-2.0
+// Test-only synchronous pipe host. Rust executes requests over its real SSH transport.
+import { readSync, writeSync } from 'node:fs';
+import { source } from './build.mjs';
+const notify = value => writeSync(1, JSON.stringify(value) + '\n');
+function request(value) {
+  notify(value);
+  let line = '';
+  const byte = Buffer.alloc(1);
+  while (readSync(0, byte, 0, 1, null) === 1 && byte[0] !== 10) line += byte.toString();
+  const result = JSON.parse(line);
+  if (result.error) throw new Error(result.error);
+  return result.value;
+}
+const host = {
+  execute: async (command, stdin, source, limit, seconds) => request({ op: 'execute', command, stdin, source, limit, seconds }),
+  prepareRelease: async () => request({ op: 'release' }),
+  releasePrepared: handle => request({ op: 'close', handle }),
+  nonce: () => '1'.repeat(32),
+  parseCoding: (output, fields) => request({ op: 'parseCoding', output, fields }),
+  codingScript: (values, save) => request({ op: 'codingScript', values, save }),
+};
+const program = new Function(source())();
+const actions = program.create(host, event => notify({ op: 'event', event }));
+const operation = process.argv[2];
+if (operation === 'install' || operation === 'update') await actions[operation](null);
+else await actions.tool(operation, null);
+notify({ op: 'done' });

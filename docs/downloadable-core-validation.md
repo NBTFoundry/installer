@@ -9,7 +9,7 @@ NBTFoundry.github.io and the manager's offline kit builder.
   coding parser. A real mock SSH server checks raw action results. The ignored
   native-launcher integration test was run separately: install followed by update
   through SSH with the manager's host launcher passed.
-- Ten JS workflow tests cover native bulk sources, staging cleanup, failed
+- Thirteen JS workflow tests cover native bulk sources, staging cleanup, failed
   bootstrap, failed staging-folder creation, staged updates, coding backup,
   read-back failure, restoration, unknown coding values, controller input and
   partial collection failures. Two Python packaging tests check signatures,
@@ -42,3 +42,19 @@ verified catalog entry, before a store build uses downloaded actions. This
 branch has not been landed or released. Actual Wi-Fi ENET/cable install,
 update, coding and restore, and comparative transfer timing on the car, remain
 unverified. No head unit was contacted during this implementation.
+
+## Second pass
+
+The recheck found and corrected the ignored native public key, a mock-command
+broken-pipe panic, staging cleanup after a failed launcher upload, incomplete
+coding backups, an asynchronous loader/session race, cancellation-time release
+buffer ownership and loss of older native interfaces from the catalog window.
+Each now has a focused regression check. JS install/update and coding/restore
+also run over the real Rust SSH executor against the same mock head unit as the
+desktop flow, including failure outcomes.
+
+Connection orchestration (discovery, activation retry policy and SSH target
+classification) still lives in Rust. This is a remaining difference from the
+original plan's JS connection-policy proposal; downloaded command actions and
+coding data are implemented. Actual-car acceptance and release publication
+remain pending.
