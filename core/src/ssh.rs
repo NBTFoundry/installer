@@ -6,7 +6,7 @@ mod transport;
 pub use transport::Output;
 use transport::{Counted, Link, execute, printable};
 
-use crate::{activation, bench, coding, discovery, sweep, third_party};
+use crate::{activation, bench, coding, discovery, sweep, third_party, unit};
 use rand::TryRng;
 use russh::{
     ChannelMsg, Preferred, client,
@@ -664,6 +664,39 @@ async fn connect_candidates(
     })
 }
 
+/// After a Connect, whether the head unit is an original NBT (unit.rs), which
+/// NBT Manager cannot run on: then a note says so and nothing is offered.
+/// Best effort: a unit that does not answer is not stopped.
+async fn original_nbt(link: &Link, events: &mpsc::Sender<Event>) -> bool {
+    let unit = match execute(
+        link,
+        unit::COMMAND,
+        &[],
+        unit::MAX_OUTPUT,
+        PROBE_SECONDS,
+        |_| {},
+    )
+    .await
+    {
+        Ok(output) if output.exit == Some(0) && !output.truncated => unit::parse(&output.stdout),
+        _ => None,
+    };
+    let Some(unit) = unit else {
+        let _ = events.send(Event::Detail("Head unit software not read.".into()));
+        return false;
+    };
+    if unit.original_nbt() {
+        let _ = events.send(Event::Note(format!(
+            "This head unit is an original NBT ({}), not an NBT Evo. NBT Manager runs only on \
+             NBT Evo head units, so the installer stops here; nothing was changed.",
+            unit.describe()
+        )));
+        return true;
+    }
+    let _ = events.send(Event::Detail(format!("Head unit: {}.", unit.describe())));
+    false
+}
+
 /// After a Connect, whether the head unit is coded for apps. The values are
 /// read with iDrive's coding shell (coding.rs, read-only); when they are off,
 /// App Manager cannot appear and the window offers Code for apps. Where they
@@ -753,7 +786,9 @@ async fn third_party_check(link: &Link, events: &mpsc::Sender<Event>, announce: 
     let status = match inspect_third_party(link, events).await {
         Ok(status) => status,
         Err(error) => {
-            let _ = events.send(Event::Detail(format!("Third-party plugins not inspected: {error}")));
+            let _ = events.send(Event::Detail(format!(
+                "Third-party plugins not inspected: {error}"
+            )));
             let _ = events.send(Event::ThirdParty(third_party::Status::default()));
             return;
         }
@@ -811,10 +846,7 @@ async fn run_remove_third_party(
     ids: &[String],
     events: &mpsc::Sender<Event>,
 ) -> (bool, String) {
-    if ids.is_empty()
-        || ids.len() > 64
-        || !ids.iter().all(|id| third_party::valid_item_id(id))
-    {
+    if ids.is_empty() || ids.len() > 64 || !ids.iter().all(|id| third_party::valid_item_id(id)) {
         return (false, "Invalid third-party plugin identifier.".into());
     }
     let mut unique_ids = Vec::with_capacity(ids.len());
@@ -849,7 +881,13 @@ async fn run_remove_third_party(
     let needs_restart = matched.iter().any(|item| item.needs_restart);
     let steps = if needs_remount { 3 } else { 1 };
     if needs_remount {
-        phase(events, 0, steps, "Making the iDrive plugin folder writable", 0);
+        phase(
+            events,
+            0,
+            steps,
+            "Making the iDrive plugin folder writable",
+            0,
+        );
         if let Err(error) = make_writable(link, events).await {
             return (false, error);
         }
@@ -2205,7 +2243,11 @@ async fn run<const ACTIONS: bool>(
         }
         Probe::Unsupported => false,
     };
-    let _ = events.send(Event::Message(if target {
+    let original = target && original_nbt(&link, &events).await;
+    let target = target && !original;
+    let _ = events.send(Event::Message(if original {
+        "This head unit is an original NBT, not an NBT Evo. Installation remains unavailable."
+    } else if target {
         "QNX responded. Storage and installation compatibility remain unverified."
     } else {
         "Could not verify that the head unit runs QNX. Installation remains unavailable."
@@ -2520,6 +2562,23 @@ mod tests {
                         }
                     }
                 }
+                session.eof(channel)?;
+                session.close(channel)?;
+                return Ok(());
+            }
+            // The head unit's processor and build (unit.rs); response 13 is
+            // an original NBT.
+            if command == unit::COMMAND.as_bytes() {
+                session.channel_success(channel)?;
+                session.data(
+                    channel,
+                    if self.response == 13 {
+                        b"x86\nNBT_I13072A\r\n\nnbt-unit-end\n".to_vec()
+                    } else {
+                        b"armle\nNBTevo_Y21432J\r\n\nnbt-unit-end\n".to_vec()
+                    },
+                )?;
+                session.exit_status_request(channel, 0)?;
                 session.eof(channel)?;
                 session.close(channel)?;
                 return Ok(());
@@ -3847,6 +3906,38 @@ mod tests {
             commands.send(Command::Disconnect).unwrap();
             assert!(matches!(next(&receive), Event::Finished(_)));
         }
+    }
+
+    #[test]
+    fn original_nbt_stops_with_a_note() {
+        let port = serve(13);
+        let (send, receive) = mpsc::channel();
+        let commands = start(settings(port, "test-secret"), send);
+        let mut note = None;
+        loop {
+            match receive.recv_timeout(Duration::from_secs(15)).unwrap() {
+                Event::Note(text) if text.contains("original NBT") => note = Some(text),
+                Event::Message(text) if text.contains("original NBT") => {
+                    assert_eq!(
+                        text,
+                        "This head unit is an original NBT, not an NBT Evo. Installation remains unavailable."
+                    );
+                    break;
+                }
+                Event::Target(_) | Event::Finished(_) => panic!("no original NBT message"),
+                _ => {}
+            }
+        }
+        let note = note.expect("the original NBT note");
+        assert!(
+            note.starts_with(
+                "This head unit is an original NBT (software NBT_I13072A), not an NBT Evo."
+            ),
+            "{note}"
+        );
+        assert!(matches!(next(&receive), Event::Target(false)));
+        commands.send(Command::Disconnect).unwrap();
+        assert!(matches!(next(&receive), Event::Finished(_)));
     }
 
     #[cfg(unix)]

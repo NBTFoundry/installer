@@ -177,6 +177,13 @@ A failure leaves the connection usable, so Install can be retried at once. After
 an install, or an update that replaced the iDrive plugin, the installer offers to
 restart the head unit; the application never reboots it on its own.
 
+## Original NBT
+
+NBT Manager runs on NBT Evo head units only. On every Connect the installer
+reads the processor (`uname -p`) and the software build
+(`/opt/sys/etc/nbt_version.txt`, `core/src/unit.rs`): an x86 processor or an
+`NBT_…` build is an original NBT, and the installer says so and offers nothing.
+
 ## Coding for apps
 
 iDrive loads the plugin only on a head unit coded for apps: HU_NBT

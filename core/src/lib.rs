@@ -23,6 +23,7 @@ pub mod release;
 pub mod ssh;
 pub mod sweep;
 pub mod third_party;
+pub mod unit;
 
 /// The head unit's connection details, prefilled so the only step is Connect.
 ///
