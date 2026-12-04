@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-const ROOT = '/var/opt/nbt-manager';
+const VAR_OPT = '/var/opt';
+const ROOT = VAR_OPT + '/nbt-manager';
 const MANAGER = ROOT + '/manager';
 const LAUNCHER = MANAGER + '/nbt-manager-launcher';
 const PLUGINS = '/opt/hmi/ID5/data/ro/Plugins';
@@ -9,6 +10,7 @@ const VAR_AA = '/var/opt/aa';
 const VAR_NBTAPP = '/var/opt/nbtapp';
 const REMOUNT = 'mount -uw /net/hu-omap/fs/sda0 && echo OK';
 const TIGHTEN_PLUGINS = `if test ! -L ${PLUGINS} && test -d ${PLUGINS}; then chmod 755 ${PLUGINS}; fi; echo OK`;
+const TIGHTEN_VAR_OPT = `if test ! -L ${VAR_OPT} && test -d ${VAR_OPT}; then chmod 755 ${VAR_OPT}; fi; echo OK`;
 const READ_ONLY = 'mount -ur /net/hu-omap/fs/sda0 && echo OK';
 function succeeded(r, expected) {
   return r.exit === 0 && !r.signal && !r.truncated && r.stdout === expected;

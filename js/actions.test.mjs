@@ -138,13 +138,17 @@ test('corrupt retained coding backup prevents any write', async () => {
   assert.equal(f.events.at(-1).ok, false);
   assert(!f.calls.some(c => c.stdin?.includes('store\n')), 'no coding write without a valid backup');
 });
-test('install runs TIGHTEN_PLUGINS after remounting writable', async () => {
-  const f = fixture(installAnswer);
-  await f.actions.install('file://release');
-  const remountIdx = f.calls.findIndex(c => c.command?.startsWith('mount -uw'));
-  const tightenIdx = f.calls.findIndex(c => c.command?.includes('chmod 755 /opt/hmi/ID5/data/ro/Plugins'));
-  const uploadIdx = f.calls.findIndex(c => c.command?.includes('mkdir /tmp/'));
-  assert(remountIdx >= 0 && tightenIdx > remountIdx && uploadIdx > tightenIdx);
+test('install and update tighten Plugins and /var/opt after remounting writable', async () => {
+  for (const op of ['install', 'update']) {
+    const f = fixture(c => c.includes('--stage-update') ? 'PENDING\n'
+      : c.includes('--refresh-setup') ? 'REFRESHED plugin\n' : installAnswer(c));
+    await f.actions[op]('file://release');
+    const remountIdx = f.calls.findIndex(c => c.command?.startsWith('mount -uw'));
+    const pluginsIdx = f.calls.findIndex(c => c.command?.includes('chmod 755 /opt/hmi/ID5/data/ro/Plugins'));
+    const varOptIdx = f.calls.findIndex(c => c.command?.includes('chmod 755 /var/opt'));
+    const uploadIdx = f.calls.findIndex(c => c.command?.includes('mkdir /tmp/'));
+    assert(remountIdx >= 0 && pluginsIdx > remountIdx && varOptIdx > pluginsIdx && uploadIdx > varOptIdx, op);
+  }
 });
 test('connected inspects coding and third-party plugins with conflicts and invalid names', async () => {
   const sample = [

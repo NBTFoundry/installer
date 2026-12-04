@@ -1306,22 +1306,26 @@ async fn make_writable(link: &Link, events: &mpsc::Sender<Event>) -> Result<(), 
 }
 
 async fn tighten_plugins(link: &Link, events: &mpsc::Sender<Event>) {
-    let _ = events.send(Event::Detail(format!(
-        "Tightening plugin folder permissions: {}",
-        bench::TIGHTEN_PLUGINS
-    )));
-    match execute(link, bench::TIGHTEN_PLUGINS, &[], 256, 30, |_| {}).await {
-        Ok(output) if output.succeeded(b"OK\n") => {}
-        Ok(output) => {
-            let _ = events.send(Event::Detail(format!(
-                "Tightening plugin folder permissions returned {}",
-                output.describe()
-            )));
-        }
-        Err(error) => {
-            let _ = events.send(Event::Detail(format!(
-                "Tightening plugin folder permissions skipped: {error}"
-            )));
+    for (name, command) in [
+        ("plugin folder", bench::TIGHTEN_PLUGINS),
+        ("/var/opt", bench::TIGHTEN_VAR_OPT),
+    ] {
+        let _ = events.send(Event::Detail(format!(
+            "Tightening {name} permissions: {command}"
+        )));
+        match execute(link, command, &[], 256, 30, |_| {}).await {
+            Ok(output) if output.succeeded(b"OK\n") => {}
+            Ok(output) => {
+                let _ = events.send(Event::Detail(format!(
+                    "Tightening {name} permissions returned {}",
+                    output.describe()
+                )));
+            }
+            Err(error) => {
+                let _ = events.send(Event::Detail(format!(
+                    "Tightening {name} permissions skipped: {error}"
+                )));
+            }
         }
     }
 }
@@ -2587,12 +2591,21 @@ mod tests {
                 session.channel_failure(channel)?;
                 return Ok(());
             }
-            if self.shell.is_none() && command == bench::TIGHTEN_PLUGINS.as_bytes() {
+            if self.shell.is_none()
+                && (command == bench::TIGHTEN_PLUGINS.as_bytes()
+                    || command == bench::TIGHTEN_VAR_OPT.as_bytes())
+            {
                 session.channel_success(channel)?;
                 if let Some(native) = &self.native {
-                    let plugins = native.hmi.join("Plugins");
-                    if std::fs::symlink_metadata(&plugins).is_ok_and(|meta| meta.is_dir()) {
-                        set_mode(&plugins, 0o755);
+                    let target = if command == bench::TIGHTEN_PLUGINS.as_bytes() {
+                        Some(native.hmi.join("Plugins"))
+                    } else {
+                        native.root.parent().map(std::path::Path::to_path_buf)
+                    };
+                    if let Some(target) = target
+                        && std::fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_dir())
+                    {
+                        set_mode(&target, 0o755);
                     }
                 }
                 session.data(channel, b"OK\n".to_vec())?;
@@ -2702,7 +2715,11 @@ mod tests {
                             bench::CAPTURE,
                             hmi_root.join("NbtCapture").to_str().unwrap(),
                         )
-                        .replace(bench::ROOT, shell.root.to_str().unwrap());
+                        .replace(bench::ROOT, shell.root.to_str().unwrap())
+                        .replace(
+                            bench::VAR_OPT,
+                            shell.root.parent().unwrap().to_str().unwrap(),
+                        );
                     let child = Command::new("/bin/sh")
                         .arg("-c")
                         .arg(script)
@@ -3050,6 +3067,7 @@ mod tests {
         }
         commands.push(bench::REMOUNT.into());
         commands.push(bench::TIGHTEN_PLUGINS.into());
+        commands.push(bench::TIGHTEN_VAR_OPT.into());
         commands.push(bench::REMOUNT_READ_ONLY.into());
         commands.push(TARGET_PROBE.into());
         commands.push(third_party::INSPECT_COMMAND.into());
@@ -3539,9 +3557,14 @@ mod tests {
         let info = crate::release::verify(&release, &public, Some("demo-1")).unwrap();
         let launcher = release[info.launcher].to_vec();
         let launcher_bytes = launcher.clone();
+        // Exercise a world-writable /var/opt parent (as seen when third-party installers
+        // widen /var/opt) and confirm TIGHTEN_VAR_OPT tightens it to 0755 before bootstrap.
+        let var_opt = dir.join("var-opt");
+        std::fs::create_dir(&var_opt).unwrap();
+        set_mode(&var_opt, 0o777);
         let target = NativeTarget {
             executable: launcher_host,
-            root: dir.join("manager"),
+            root: var_opt.join("manager"),
             hmi: hmi.clone(),
             launcher: launcher.clone(),
         };
@@ -3574,8 +3597,12 @@ mod tests {
                 _ => panic!("unexpected install event"),
             }
         }
-        assert!(dir.join("manager/state/manager/activation").is_file());
-        assert!(dir.join("manager/manager/nbt-manager-launcher").is_file());
+        assert_eq!(
+            std::fs::metadata(&var_opt).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert!(var_opt.join("manager/state/manager/activation").is_file());
+        assert!(var_opt.join("manager/manager/nbt-manager-launcher").is_file());
         assert!(hmi.join("Plugins/NbtManager/NbtManager.manifest").is_file());
         // Read-only again after the install, as after boot.
         assert_eq!(

@@ -7,7 +7,7 @@
 //! limit and timeout; a section that fails is noted and the rest still run.
 //! Nothing here writes on the head unit.
 
-use crate::bench::{LOG_MAX, PLUGINS, ROOT, SYSTEM_LOG_MAX};
+use crate::bench::{LOG_MAX, PLUGINS, ROOT, SYSTEM_LOG_MAX, VAR_OPT};
 use crate::third_party::{OPT_AA, VAR_AA, VAR_NBTAPP, VAR_PLUGINS};
 
 /// 16 applications, two logs of 64 KiB each, and their name lines.
@@ -85,7 +85,7 @@ pub fn sections() -> Vec<Section> {
         ),
         section(
             "manager files",
-            format!("ls -lR {manager} {ROOT}/state {ROOT}/apps"),
+            format!("ls -ld /var {VAR_OPT}; ls -lR {manager} {ROOT}/state {ROOT}/apps"),
             128 * 1024,
             30,
         ),
@@ -190,6 +190,8 @@ mod tests {
         assert!(!audio.command.contains(" -b") && !audio.command.contains(" -r"));
         let hmi = all.iter().find(|s| s.name == "HMI plugins").unwrap();
         assert!(hmi.command.contains(PLUGINS), "{}", hmi.command);
+        let files = all.iter().find(|s| s.name == "manager files").unwrap();
+        assert!(files.command.contains(VAR_OPT), "{}", files.command);
         // Every application's log, the older file first, each named.
         let apps = all.iter().find(|s| s.name == "application logs").unwrap();
         assert_eq!(

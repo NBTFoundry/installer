@@ -14,6 +14,7 @@
 //! typed by the user reaches a shell except the controller configuration,
 //! which travels on standard input after validation.
 
+pub const VAR_OPT: &str = "/var/opt";
 pub const ROOT: &str = "/var/opt/nbt-manager";
 /// Applications' files (games, media) on the head unit's hard disk, which
 /// NBT Manager keeps apart from ROOT (manager docs/files-bridge.md).
@@ -30,6 +31,10 @@ pub const REMOUNT: &str = "mount -uw /net/hu-omap/fs/sda0 && echo OK";
 /// Tightens an overly permissive root-owned Plugins directory (left `0777` by
 /// third-party installers) to `0755` without following symlinks.
 pub const TIGHTEN_PLUGINS: &str = "if test ! -L /opt/hmi/ID5/data/ro/Plugins && test -d /opt/hmi/ID5/data/ro/Plugins; then chmod 755 /opt/hmi/ID5/data/ro/Plugins; fi; echo OK";
+/// Tightens an overly permissive `/var/opt` parent directory (e.g. `0777` or
+/// non-root group-writable) to `0755` without following symlinks so
+/// `nbt_fs_setup_root` accepts `/var/opt/nbt-manager`'s parent.
+pub const TIGHTEN_VAR_OPT: &str = "if test ! -L /var/opt && test -d /var/opt; then chmod 755 /var/opt; fi; echo OK";
 /// Puts the partition back to read-only, as it is after boot: install and
 /// removal run it last, whether they succeeded or not (`mount -ur`).
 pub const REMOUNT_READ_ONLY: &str = "mount -ur /net/hu-omap/fs/sda0 && echo OK";

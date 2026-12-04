@@ -8,7 +8,7 @@ const COLLECTION = [
  ['processes', 'pidin arg', 262144, 30],
  ['process manager', 'cat /dev/starter/status/overview', 65536, 15],
  ['capture shim', `cat ${ROOT}/state/manager/shim-state; ls -l ${ROOT}/state/manager/hmi.env ${ROOT}/state/manager/libnbt-capture.so /opt/sys/etc/starter.cfg`, 4096, 15],
- ['manager files', `ls -lR ${MANAGER} ${ROOT}/state ${ROOT}/apps`, 131072, 30],
+ ['manager files', `ls -ld /var ${VAR_OPT}; ls -lR ${MANAGER} ${ROOT}/state ${ROOT}/apps`, 131072, 30],
  ['HMI plugins', `ls -ld /opt/hmi/ID5/data/ro ${PLUGINS}; if test -d ${PLUGINS}; then ls -la ${PLUGINS}/; fi; for d in NbtManager .NbtManager.setup .NbtManager.old; do if test -d ${PLUGINS}/$d; then echo "--- $d"; ls -la ${PLUGINS}/$d/; fi; done; if test -d ${VAR_PLUGINS}; then echo "--- var Plugins"; ls -la ${VAR_PLUGINS}/; fi; for p in ${OPT_AA} ${VAR_AA} ${VAR_NBTAPP}; do if test -e $p || test -L $p; then ls -ld $p; fi; done; exit 0`, 32768, 15],
  ['shared memory', 'ls -l /dev/shmem', 16384, 15],
 ];
