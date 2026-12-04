@@ -10,6 +10,11 @@
 //! (`android.net.Network.getNetworkHandle()`): car sockets are tied to the
 //! adapter's Wi-Fi and the activation service's to mobile data, with its
 //! name resolved there too.
+//!
+//! On iOS the handles are interface indexes (`if_nametoindex`): car sockets
+//! are bound to the adapter's Wi-Fi or the USB Ethernet cable with
+//! `IP_BOUND_IF`. iOS keeps its default route on mobile data while the Wi-Fi
+//! has no internet, so the activation service needs no handle there.
 
 use std::{
     io,
@@ -138,9 +143,55 @@ async fn resolve(host: &str, port: u16, _network: Option<u64>) -> io::Result<Vec
     Ok(tokio::net::lookup_host((host, port)).await?.collect())
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn tie<S>(_socket: &S, _network: Option<u64>) -> io::Result<()> {
     Ok(())
+}
+
+#[cfg(target_os = "ios")]
+fn tie<S: std::os::fd::AsRawFd>(socket: &S, network: Option<u64>) -> io::Result<()> {
+    match network {
+        Some(index) => ios::tie(index, socket.as_raw_fd()),
+        None => Ok(()),
+    }
+}
+
+/// iOS: a socket leaves through one interface only (`IP_BOUND_IF`, or
+/// `IPV6_BOUND_IF` for an IPv6 socket), so the routing table cannot send car
+/// traffic over mobile data.
+#[cfg(target_os = "ios")]
+mod ios {
+    use std::{
+        ffi::{c_int, c_uint, c_void},
+        io,
+    };
+
+    pub fn tie(index: u64, fd: c_int) -> io::Result<()> {
+        let index = c_uint::try_from(index)
+            .ok()
+            .filter(|index| *index != 0)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let set = |level: c_int, option: c_int| {
+            // SAFETY: `fd` is an open socket owned by the caller for this
+            // call; the value is a c_uint of the size passed.
+            unsafe {
+                libc::setsockopt(
+                    fd,
+                    level,
+                    option,
+                    (&index as *const c_uint).cast::<c_void>(),
+                    size_of::<c_uint>() as libc::socklen_t,
+                )
+            }
+        };
+        if set(libc::IPPROTO_IP, libc::IP_BOUND_IF) == 0
+            || set(libc::IPPROTO_IPV6, libc::IPV6_BOUND_IF) == 0
+        {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
 }
 
 #[cfg(target_os = "android")]
