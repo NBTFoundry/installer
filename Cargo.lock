@@ -2256,6 +2256,7 @@ name = "nbt-installer-mobile"
 version = "0.6.1"
 dependencies = [
  "nbt-installer-core",
+ "rand 0.10.3",
  "tokio",
  "uniffi",
  "zeroize",

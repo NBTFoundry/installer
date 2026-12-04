@@ -27,9 +27,6 @@ pub const BACKUP_DIR: &str = "/var/opt/nbt-manager-coding";
 pub const BACKUP: &str = "/var/opt/nbt-manager-coding/backup";
 /// Printed first by the read command when a backup exists.
 const BACKUP_MARK: &str = "NBT_CODING_BACKUP";
-/// The longest name or value accepted from the head unit.
-const TOKEN_MAX: usize = 64;
-
 /// Runs the coding shell with the commands on standard input, on the HMI
 /// processor wherever SSH landed: a unit whose SSH lands on `hu-jacinto` has
 /// no `/opt/sys` there and runs it on `hu-omap` (QNX `on -f`). Exit status 5:
@@ -211,69 +208,23 @@ fn finish(mut script: String) -> Vec<u8> {
     script.into_bytes()
 }
 
-fn token(text: &str) -> bool {
-    !text.is_empty()
-        && text.len() <= TOKEN_MAX
-        && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
-
-/// The function a `setc` name addresses: `NAME`, or `KEY.NAME`/`NAME.FUNC`
-/// with one of the dotted parts being a wanted function.
-fn function_of(target: &str) -> Option<&'static str> {
-    let mut parts = target.split('.');
-    let (first, second, rest) = (parts.next()?, parts.next(), parts.next());
-    if rest.is_some() || !token(first) || second.is_some_and(|part| !token(part)) {
-        return None;
-    }
-    FUNCTIONS
-        .into_iter()
-        .find(|function| first == *function || second == Some(*function))
-}
-
-/// The `setc NAME=VALUE` lines in the shell's output (after any `syset:>`
-/// prompt), as `dumpc` prints them or the backup holds them. Each of the
-/// three functions must appear exactly once; anything else is an error that
-/// names what was missing.
+/// Parse with the same generic mechanics used by downloaded phone actions.
 pub fn parse(output: &[u8]) -> Result<Coding, String> {
-    let text = String::from_utf8_lossy(output);
-    let mut values: Vec<Value> = Vec::new();
-    let mut backup = false;
-    for line in text.lines() {
-        let line = line.trim();
-        if line == BACKUP_MARK {
-            backup = true;
-            continue;
-        }
-        let Some(at) = line.find("setc ") else {
-            continue;
-        };
-        let Some((target, value)) = line[at + 5..].trim().split_once('=') else {
-            continue;
-        };
-        let (target, value) = (target.trim(), value.trim());
-        let Some(function) = function_of(target) else {
-            continue;
-        };
-        if !token(value) {
-            return Err(format!("unexpected value for {function}: {value:?}"));
-        }
-        if values.iter().any(|known| known.function == function) {
-            return Err(format!("{function} appears twice"));
-        }
-        values.push(Value {
-            function,
-            target: target.to_owned(),
-            value: value.to_owned(),
-        });
-    }
-    let missing: Vec<_> = FUNCTIONS
+    let fields = FUNCTIONS
+        .iter()
+        .map(|f| (*f).to_owned())
+        .collect::<Vec<_>>();
+    let values = crate::coding_data::parse(output, &fields)?
         .into_iter()
-        .filter(|function| !values.iter().any(|value| value.function == *function))
+        .map(|v| Value {
+            function: FUNCTIONS.into_iter().find(|f| *f == v.function).unwrap(),
+            target: v.target,
+            value: v.value,
+        })
         .collect();
-    if !missing.is_empty() {
-        return Err(format!("no value for {}", missing.join(", ")));
-    }
-    values.sort_by_key(|value| FUNCTIONS.iter().position(|f| *f == value.function));
+    let backup = String::from_utf8_lossy(output)
+        .lines()
+        .any(|line| line.trim() == BACKUP_MARK);
     Ok(Coding { values, backup })
 }
 

@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 #[path = "ssh_reconnect.rs"]
 mod reconnect;
+#[path = "ssh_transport.rs"]
+mod transport;
+pub use transport::Output;
+use transport::{Counted, Link, execute, printable};
 
 use crate::{activation, bench, coding, discovery, sweep};
 use rand::TryRng;
@@ -90,6 +94,10 @@ pub struct TestApp {
 }
 
 pub enum Command {
+    Execute {
+        request: Execution,
+        reply: oneshot::Sender<Result<Output, String>>,
+    },
     Disconnect,
     Install {
         launcher: &'static [u8],
@@ -111,6 +119,14 @@ pub enum Command {
         action: bench::Action,
         test_app: Option<TestApp>,
     },
+}
+
+/// A bounded command from a verified action program. Bulk inputs stay in Rust.
+pub struct Execution {
+    pub command: String,
+    pub inputs: Vec<Arc<[u8]>>,
+    pub max_stdout: usize,
+    pub seconds: u64,
 }
 
 pub struct Settings {
@@ -361,276 +377,17 @@ fn login_shell(command: &str) -> Option<String> {
     remote_shell(command, false)
 }
 
-/* Counts the bytes written to the SSH socket. Upload progress follows what
- * has left the computer, not what was queued: the SSH window lets megabytes
- * queue ahead of a slow link. */
-struct Counted<S> {
-    inner: S,
-    written: Arc<AtomicUsize>,
-}
-
-impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_read(cx, buf)
-    }
-}
-
-impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        let this = &mut *self;
-        let result = Pin::new(&mut this.inner).poll_write(cx, buf);
-        if let Poll::Ready(Ok(bytes)) = result {
-            this.written.fetch_add(bytes, Ordering::Relaxed);
-        }
-        result
-    }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
-}
-
-/// An authenticated session and its socket's byte counter.
-struct Link {
-    session: client::Handle<Handler>,
-    wire: Arc<AtomicUsize>,
-    on_omap: bool,
-}
-
-/// Standard error kept per command, for the log; the rest is dropped.
-const STDERR_KEPT: usize = 4096;
-
-/// What one remote command did, kept whole so the log can show it.
-#[derive(Default)]
-struct Output {
-    exit: Option<u32>,
-    signal: Option<String>,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-    /// Output beyond the kept bytes was dropped.
-    truncated: bool,
-}
-
-fn keep(buffer: &mut Vec<u8>, data: &[u8], limit: usize, truncated: &mut bool) {
-    let room = limit.saturating_sub(buffer.len());
-    if data.len() > room {
-        *truncated = true;
-    }
-    buffer.extend_from_slice(&data[..data.len().min(room)]);
-}
-
-/// Bytes from the head unit as one quoted, escaped line (at most 2 KiB shown).
-fn printable(bytes: &[u8]) -> String {
-    if bytes.is_empty() {
-        return "(none)".into();
-    }
-    let shown = &bytes[..bytes.len().min(2048)];
-    let mut text = format!("{:?}", String::from_utf8_lossy(shown));
-    if shown.len() < bytes.len() {
-        text.push('…');
-    }
-    text
-}
-
-impl Output {
-    fn record(&mut self, message: ChannelMsg, max_stdout: usize) {
-        match message {
-            ChannelMsg::Data { data } => {
-                keep(&mut self.stdout, &data, max_stdout, &mut self.truncated)
-            }
-            ChannelMsg::ExtendedData { data, .. } => {
-                keep(&mut self.stderr, &data, STDERR_KEPT, &mut self.truncated)
-            }
-            ChannelMsg::ExitStatus { exit_status } => {
-                self.exit.get_or_insert(exit_status);
-            }
-            ChannelMsg::ExitSignal {
-                signal_name,
-                error_message,
-                ..
-            } => {
-                self.signal = Some(format!("{signal_name:?} {error_message}"));
-            }
-            _ => {}
-        }
-    }
-
-    /// Exit status 0, no signal and exactly `expected` on standard output.
-    fn succeeded(&self, expected: &[u8]) -> bool {
-        self.exit == Some(0) && self.signal.is_none() && !self.truncated && self.stdout == expected
-    }
-
-    fn describe(&self) -> String {
-        let mut text = match self.exit {
-            Some(code) => format!("exit status {code}"),
-            None => "no exit status".into(),
-        };
-        if let Some(signal) = &self.signal {
-            text += &format!(", signal {signal}");
-        }
-        text += &format!(
-            "; stdout {}; stderr {}",
-            printable(&self.stdout),
-            printable(&self.stderr)
-        );
-        if self.truncated {
-            text += " (output truncated)";
-        }
-        text
-    }
-}
-
-/* Runs `command`, streams `inputs` to its standard input followed by EOF and
- * collects its output until the channel closes. Output is read while input
- * is still being sent, so a command that exits early is reported with its
- * exit status and error text instead of as a stalled upload. An error names
- * the step that broke and includes what the command printed by then.
- * `progress` receives the input bytes that have reached the socket so far
- * (bounded by those queued), at most five times a second. */
-async fn execute(
-    link: &Link,
-    command: &str,
-    inputs: &[&[u8]],
-    max_stdout: usize,
-    seconds: u64,
-    mut progress: impl FnMut(usize),
-) -> Result<Output, String> {
-    let session = &link.session;
-    let mut deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
-    let channel = match tokio::time::timeout_at(deadline, session.channel_open_session()).await {
-        Ok(Ok(channel)) => channel,
-        Ok(Err(error)) => return Err(format!("could not open an SSH channel: {error}")),
-        Err(_) => return Err("timed out opening an SSH channel".into()),
-    };
-    let (mut reader, writer) = channel.split();
-    let Some(command) = remote_shell(command, link.on_omap) else {
-        return Err("command contains a single quote".into());
-    };
-    match tokio::time::timeout_at(deadline, writer.exec(true, command)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => return Err(format!("could not send the command: {error}")),
-        Err(_) => return Err("timed out sending the command".into()),
-    }
-    let mut output = Output::default();
-    // Input starts once the server accepts the command; anything else that
-    // arrives first (window adjustments, early output) is kept or skipped.
-    loop {
-        match tokio::time::timeout_at(deadline, reader.wait()).await {
-            Err(_) => {
-                return Err(format!(
-                    "no answer to the command request; {}",
-                    output.describe()
-                ));
-            }
-            Ok(None | Some(ChannelMsg::Close)) => {
-                return Err(format!(
-                    "the channel closed before the command started; {}",
-                    output.describe()
-                ));
-            }
-            Ok(Some(ChannelMsg::Failure)) => {
-                return Err("the head unit refused to run the command".into());
-            }
-            Ok(Some(ChannelMsg::Success)) => break,
-            Ok(Some(message)) => output.record(message, max_stdout),
-        }
-    }
-    let total: usize = inputs.iter().map(|input| input.len()).sum();
-    let start = link.wire.load(Ordering::Relaxed);
-    let mut reported = 0usize;
-    let mut ticker = tokio::time::interval(Duration::from_millis(200));
-    let written = std::cell::Cell::new(0usize);
-    let send = async {
-        for input in inputs {
-            for chunk in input.chunks(32768) {
-                match tokio::time::timeout(
-                    Duration::from_secs(30),
-                    writer.data_bytes(chunk.to_vec()),
-                )
-                .await
-                {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => return Err(format!("sending failed: {error}")),
-                    Err(_) => {
-                        return Err("the head unit accepted no data for 30 seconds".into());
-                    }
-                }
-                written.set(written.get() + chunk.len());
-            }
-        }
-        writer
-            .eof()
-            .await
-            .map_err(|error| format!("could not end the input: {error}"))
-    };
-    let mut send = std::pin::pin!(send);
-    let mut sending = true;
-    let mut send_error = None;
-    loop {
-        tokio::select! {
-            _ = ticker.tick(), if reported < total => {
-                let on_wire = link
-                    .wire
-                    .load(Ordering::Relaxed)
-                    .saturating_sub(start)
-                    .min(written.get());
-                if on_wire > reported {
-                    reported = on_wire;
-                    progress(on_wire);
-                }
-            }
-            result = &mut send, if sending => {
-                sending = false;
-                if let Err(error) = result {
-                    // Collect what the command says about it, briefly.
-                    send_error = Some(error);
-                    deadline = deadline.min(tokio::time::Instant::now() + Duration::from_secs(5));
-                }
-            }
-            message = tokio::time::timeout_at(deadline, reader.wait()) => match message {
-                Err(_) => {
-                    let reason = send_error.unwrap_or_else(|| format!("no end after {seconds} s"));
-                    return Err(format!(
-                        "{reason} ({} of {total} bytes sent); {}",
-                        written.get(),
-                        output.describe()
-                    ));
-                }
-                Ok(None | Some(ChannelMsg::Close)) => break,
-                Ok(Some(message)) => output.record(message, max_stdout),
-            }
-        }
-    }
-    // A command that exits with a failure before reading all its input refused
-    // it (the launcher checks before it reads): its own output says why, and
-    // the caller reports that, not a broken link.
-    if written.get() < total && output.exit.map_or(true, |status| status == 0) {
-        let reason = send_error.unwrap_or_else(|| "the command ended".into());
-        return Err(format!(
-            "{reason} after {} of {total} bytes; {}",
-            written.get(),
-            output.describe()
-        ));
-    }
-    if reported < total {
-        progress(total);
-    }
-    Ok(output)
-}
-
 async fn probe_target(link: &Link, events: &mpsc::Sender<Event>) -> Probe {
     let started = std::time::Instant::now();
-    let result = execute(link, TARGET_PROBE, &[], TARGET_PROBE_MAX, PROBE_SECONDS, |_| {}).await;
+    let result = execute(
+        link,
+        TARGET_PROBE,
+        &[],
+        TARGET_PROBE_MAX,
+        PROBE_SECONDS,
+        |_| {},
+    )
+    .await;
     let scope = if link.on_omap { " on hu-omap" } else { "" };
     let _ = events.send(Event::Detail(format!(
         "`{TARGET_PROBE}`{scope} took {:.1} s",
@@ -1977,13 +1734,27 @@ pub fn start(
     settings: Settings,
     events: mpsc::Sender<Event>,
 ) -> async_mpsc::UnboundedSender<Command> {
+    start_mode::<false>(settings, events)
+}
+
+pub fn start_actions(
+    settings: Settings,
+    events: mpsc::Sender<Event>,
+) -> async_mpsc::UnboundedSender<Command> {
+    start_mode::<true>(settings, events)
+}
+
+fn start_mode<const ACTIONS: bool>(
+    settings: Settings,
+    events: mpsc::Sender<Event>,
+) -> async_mpsc::UnboundedSender<Command> {
     let (commands, receive) = async_mpsc::unbounded_channel();
     std::thread::spawn(move || {
         let result = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
         {
-            Ok(runtime) => runtime.block_on(run(settings, events.clone(), receive)),
+            Ok(runtime) => runtime.block_on(run::<ACTIONS>(settings, events.clone(), receive)),
             Err(_) => "Could not start the SSH worker.",
         };
         let _ = events.send(Event::Finished(result));
@@ -2029,7 +1800,7 @@ fn ssh_config() -> Arc<client::Config> {
     })
 }
 
-async fn run(
+async fn run<const ACTIONS: bool>(
     mut settings: Settings,
     events: mpsc::Sender<Event>,
     mut commands: async_mpsc::UnboundedReceiver<Command>,
@@ -2165,7 +1936,10 @@ async fn run(
         }
     };
     let (candidates, discovered) = match found {
-        Found::Direct(stream) => (vec![(settings.host.clone(), settings.port, Some(stream))], false),
+        Found::Direct(stream) => (
+            vec![(settings.host.clone(), settings.port, Some(stream))],
+            false,
+        ),
         Found::Discovered(hosts) => (
             hosts
                 .into_iter()
@@ -2246,7 +2020,7 @@ async fn run(
         "Could not verify that the head unit runs QNX. Installation remains unavailable."
     }));
     let _ = events.send(Event::Target(target));
-    if target {
+    if target && !ACTIONS {
         // Installed-but-not-loaded means the head unit is not coded for apps.
         coding_check(&link, &events).await;
     }
@@ -2255,7 +2029,24 @@ async fn run(
             command = commands.recv() => match command {
                 // Each operation checks the head unit again: `target` only
                 // enables the buttons.
-                Some(Command::Install { launcher, release, key, sha256, compatibility }) => {
+                Some(Command::Execute { request, reply }) => {
+                    if !target || !ACTIONS {
+                        let _ = reply.send(Err("invalid".into()));
+                        continue;
+                    }
+                    let inputs: Vec<&[u8]> = request.inputs.iter().map(|b| b.as_ref()).collect();
+                    let command = execute(&link, &request.command, &inputs, request.max_stdout, request.seconds,
+                        |sent| { let _ = events.send(Event::Progress { sent, total: inputs.iter().map(|b| b.len()).sum() }); });
+                    let result = tokio::select! {
+                        result = command => result,
+                        _ = commands.recv() => {
+                            let _ = reply.send(Err("cancelled".into()));
+                            break;
+                        }
+                    };
+                    let _ = reply.send(result);
+                }
+                Some(Command::Install { launcher, release, key, sha256, compatibility }) if !ACTIONS => {
                     let result = install(&link, launcher, release, key, &sha256, &compatibility, &events).await;
                     match &result {
                         // A new plugin loads only when iDrive restarts.
@@ -2264,14 +2055,14 @@ async fn run(
                     }
                     let _ = events.send(Event::InstallFinished(result.is_ok()));
                 }
-                Some(Command::Update { launcher, release, sha256 }) => {
+                Some(Command::Update { launcher, release, sha256 }) if !ACTIONS => {
                     let result = update(&link, launcher, release, &sha256, &events).await;
                     if let Err(error) = &result {
                         let _ = events.send(Event::Note(error.clone()));
                     }
                     let _ = events.send(Event::UpdateFinished(result.is_ok()));
                 }
-                Some(Command::Bench { action, test_app }) => {
+                Some(Command::Bench { action, test_app }) if !ACTIONS => {
                     let restart = action == bench::Action::RestartIdrive;
                     let (ok, message) = run_bench(&link, action, test_app, &events).await;
                     let _ = events.send(Event::BenchFinished { ok, message });
@@ -2318,6 +2109,17 @@ mod tests {
     }
     #[cfg(not(unix))]
     fn set_mode(_: &std::path::Path, _: u32) {}
+
+    #[test]
+    fn phone_destinations_stay_on_the_selected_network() {
+        // Network policy itself is covered in net's tests; preserve command quoting here.
+        assert!(
+            remote_shell("echo OK", true)
+                .unwrap()
+                .starts_with("on -f hu-omap")
+        );
+        assert!(remote_shell("echo 'oops'", false).is_none());
+    }
 
     #[test]
     fn known_errors_are_read_past_the_login_profile() {
@@ -3062,6 +2864,35 @@ mod tests {
                 "{command}"
             );
         }
+    }
+
+    #[test]
+    fn action_worker_returns_uninterpreted_output_over_real_ssh() {
+        let port = serve(0);
+        let (send, receive) = mpsc::channel();
+        let commands = start_actions(settings(port, "test-secret"), send);
+        loop {
+            if matches!(next(&receive), Event::Target(true)) {
+                break;
+            }
+        }
+        let (reply, result) = oneshot::channel();
+        commands
+            .send(Command::Execute {
+                request: Execution {
+                    command: bench::REMOUNT.into(),
+                    inputs: vec![],
+                    max_stdout: 64,
+                    seconds: 5,
+                },
+                reply,
+            })
+            .unwrap();
+        let output = result.blocking_recv().unwrap().unwrap();
+        assert_eq!(output.exit, Some(0));
+        assert_eq!(output.stdout, b"OK\n");
+        assert!(!output.truncated);
+        commands.send(Command::Disconnect).unwrap();
     }
 
     #[test]
@@ -4714,10 +4545,13 @@ done
         assert!(ok, "{message}");
         let report = String::from_utf8_lossy(&report.unwrap()).into_owned();
         assert!(report.contains("===== debug log ====="), "{report}");
-        let (ok, message, _) =
-            bench_result(&commands, &receive, bench::Action::CodeForApps, None);
+        let (ok, message, _) = bench_result(&commands, &receive, bench::Action::CodeForApps, None);
         assert!(ok, "{message}");
-        assert!(std::fs::read_to_string(&values).unwrap().contains("REMOTE_HMI=AKTIV"));
+        assert!(
+            std::fs::read_to_string(&values)
+                .unwrap()
+                .contains("REMOTE_HMI=AKTIV")
+        );
         commands.send(Command::Disconnect).unwrap();
         assert!(matches!(next(&receive), Event::Finished(_)));
         let _ = std::fs::remove_dir_all(&dir);

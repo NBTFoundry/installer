@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: MPL-2.0
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { source } from './build.mjs';
+function fixture(answer = () => 'OK\n') {
+  const events = [], calls = [];
+  const host = {
+    async execute(command, stdin, source, limit, seconds) {
+      calls.push({ command, stdin, source, limit, seconds });
+      const output = answer(command, stdin, source);
+      if (output instanceof Error) throw output;
+      return { stdout: output, stderr: '', exit: 0, signal: null, truncated: false };
+    },
+    async prepareRelease() { return { size: 5400000, launcherSize: 200000, keySize: 625,
+      compatibility: 'nbt-evo-dev', sha256: 'a'.repeat(64) }; },
+    releasePrepared() { calls.push({ closed: true }); },
+    nonce: () => '1'.repeat(32),
+    parseCoding(output, fields) {
+      return fields.map(functionName => {
+        const line = output.split('\n').find(l => l.startsWith('setc ' + functionName + '='));
+        if (!line) throw new Error('coding');
+        return { function: functionName, target: functionName, value: line.split('=')[1] };
+      });
+    },
+    codingScript(values, save) { return values.map(v => `setc ${v.target}=${v.value}\n`).join('') + (save ? 'store\ngetlast\nexit\n' : ''); },
+    async saveLog(kind, text) { return { type: 'log', kind, uri: 'file://log', size: text.length }; },
+    testApp: () => null,
+    disconnect() { calls.push({ disconnected: true }); },
+  };
+  const program = new Function(source())();
+  assert.equal(program.host, 1);
+  return { host, events, calls, actions: program.create(host, e => events.push(e)) };
+}
+const installAnswer = command => command.includes('mkdir /tmp/') ? 'READY\n'
+  : command.includes('--bootstrap-manager') ? 'INSTALLED\n' : command.startsWith('rm -rf /tmp/') ? '' : 'OK\n';
+test('install streams native components and always cleans up', async () => {
+  const f = fixture(installAnswer);
+  await f.actions.install('file://release');
+  assert.equal(f.calls.find(c => c.source === 'keyRelease').stdin, '');
+  assert.equal(f.calls.filter(c => c.source === 'launcher').length, 1);
+  assert(f.calls.some(c => c.command?.startsWith('rm -rf /tmp/nbt-manager-')));
+  assert(f.calls.some(c => c.command?.startsWith('mount -ur')));
+  assert(f.events.some(e => e.type === 'restartNeeded'));
+  assert.deepEqual(f.events.at(-1), { type: 'installFinished', ok: true });
+});
+test('failed bootstrap still cleans only its staging folder and remounts read-only', async () => {
+  const f = fixture(c => c.includes('--bootstrap-manager') ? 'WRONG\n' : installAnswer(c));
+  await f.actions.install(null);
+  assert.equal(f.events.at(-1).ok, false);
+  assert(f.calls.some(c => c.command?.startsWith('rm -rf /tmp/')));
+  assert(f.calls.some(c => c.command?.startsWith('mount -ur')));
+  assert(!f.events.some(e => e.type === 'restartNeeded'));
+});
+test('failed mkdir never removes an unowned staging folder', async () => {
+  const f = fixture(c => c.includes('mkdir /tmp/') ? 'WRONG\n' : 'OK\n');
+  await f.actions.install(null);
+  assert(!f.calls.some(c => c.command?.startsWith('rm -rf /tmp/')));
+  assert(f.calls.some(c => c.command?.startsWith('mount -ur')));
+});
+test('staged update stays successful if refresh is unavailable', async () => {
+  const f = fixture(c => c.includes('--stage-update') ? 'PENDING\n'
+    : c.includes('--refresh-setup') ? 'WRONG\n' : installAnswer(c));
+  await f.actions.update(null);
+  assert.equal(f.events.at(-1).ok, true);
+  assert(f.calls.some(c => c.source === 'release'));
+  assert(!f.calls.some(c => c.command?.includes('manager/nbt-manager-launcher --stage')));
+});
+const fields = ['REMOTE_HMI', 'A4A', 'A4A_REMOTE_APPS'];
+const coding = value => fields.map(f => `setc ${f}=${value}\n`).join('');
+test('coding data comes from JS, is backed up and read back', async () => {
+  let wrote = false;
+  const f = fixture((c, input) => {
+    if (input.startsWith('dumpc')) return coding(wrote ? 'AKTIV' : 'NICHT_AKTIV');
+    if (input.includes('store\n')) { wrote = true; return ''; }
+    if (c.includes('echo SAVED')) return 'SAVED\n';
+    return 'OK\n';
+  });
+  await f.actions.tool('codeForApps', null);
+  assert.equal(f.events.at(-1).ok, true);
+  assert.equal(f.calls.filter(c => c.stdin?.startsWith('dumpc')).length, 2);
+  assert(f.calls.some(c => c.stdin === coding('NICHT_AKTIV')));
+  assert(f.events.some(e => e.type === 'restartNeeded'));
+});
+test('unchanged read-back refuses success and retains backup', async () => {
+  const f = fixture((c, input) => input.startsWith('dumpc') ? coding('NICHT_AKTIV') : c.includes('echo SAVED') ? 'SAVED\n' : '');
+  await f.actions.tool('codeForApps', null);
+  assert.equal(f.events.at(-1).ok, false);
+  assert(!f.calls.some(c => c.command?.startsWith('rm -rf /var/opt/nbt-manager-coding')));
+});
+test('restore checks read-back before removing the backup', async () => {
+  let wrote = false;
+  const f = fixture((c, input) => {
+    if (input.startsWith('dumpc')) return coding(wrote ? 'NICHT_AKTIV' : 'AKTIV');
+    if (c.includes('cat /var/opt/nbt-manager-coding/backup')) return coding('NICHT_AKTIV');
+    if (input.includes('store\n')) { wrote = true; return ''; }
+    return 'OK\n';
+  });
+  await f.actions.tool('restoreCoding', null);
+  assert.equal(f.events.at(-1).ok, true);
+  assert(f.calls.some(c => c.command?.startsWith('rm -rf /var/opt/nbt-manager-coding')));
+});
+test('unrecognized coding values are never written', async () => {
+  const f = fixture(() => coding('UNKNOWN'));
+  await f.actions.tool('codeForApps', null);
+  assert.equal(f.events.at(-1).ok, false);
+  assert.equal(f.calls.length, 1);
+});
+test('controller contents stay on stdin; invalid content starts nothing', async () => {
+  const f = fixture();
+  await f.actions.tool('writeConfig', 'not a config');
+  assert.equal(f.calls.length, 0);
+  await f.actions.tool('writeConfig', 'NBTCTL1\nfoo=bar\n');
+  assert.equal(f.calls[0].stdin, 'NBTCTL1\nfoo=bar\n');
+  assert(!f.calls[0].command.includes('foo=bar'));
+});
+test('collection continues past failed commands', async () => {
+  const f = fixture(c => c === 'sloginfo' ? new Error('transport') : 'data');
+  await f.actions.tool('collectAll', null);
+  assert.equal(f.events.at(-1).ok, true);
+  assert(f.calls.some(c => c.command === 'ls -l /dev/shmem'));
+  assert(f.events.some(e => e.type === 'log' && e.kind === 'collection'));
+});

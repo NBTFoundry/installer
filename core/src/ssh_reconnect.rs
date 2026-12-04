@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Check the actual SSH endpoint after the one approved activation attempt.
-use super::{Command, Event, Found, SEARCH_AFTER_ACTIVATION, Settings, connect_tcp, find_elsewhere};
+use super::{
+    Command, Event, Found, SEARCH_AFTER_ACTIVATION, Settings, connect_tcp, find_elsewhere,
+};
 use std::{net::Ipv4Addr, sync::mpsc, time::Duration};
 use tokio::sync::mpsc::UnboundedReceiver;
 

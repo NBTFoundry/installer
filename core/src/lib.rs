@@ -12,6 +12,7 @@ pub mod activation;
 pub mod bench;
 pub mod bundle;
 pub mod coding;
+pub mod coding_data;
 pub mod collect;
 pub mod discovery;
 #[cfg(feature = "fetch")]

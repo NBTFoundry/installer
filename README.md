@@ -82,7 +82,7 @@ The workspace has three crates:
 | --- | --- | --- |
 | `nbt-installer-core` | `core/` | Everything but the window: the SSH session with Install, Update and the test tools, gateway discovery, the activation relay, the head-unit search, and the release and test application a test kit embeds at build time (`core/build.rs`, `core/src/bundle.rs`). Feature `fetch` (`core/src/fetch.rs`, the desktop installer only): looking up and downloading the release from the online catalog. Every socket is opened through `core/src/net.rs`. |
 | `nbt-manager-installer` | `.` | The egui window and the terminal launcher. |
-| `nbt-installer-mobile` (library `nbt_installer`) | `mobile/` | The core for the phone app through UniFFI: a `Session` with a `Listener` for events; `confirm_activation`, `install`, `update`, `tool` and `disconnect` act on it. `install_file` and `update_file` send a release the app downloaded. |
+| `nbt-installer-mobile` (library `nbt_installer`) | `mobile/` | The core for the phone app through UniFFI: a transport `Session` with a `Listener`, `confirm_activation`, `execute` and `disconnect`; verified release handles and generic coding parsing. JS supplies the actions. |
 
 `core/src/release.rs` is tested against packages made by NBT Manager's own
 packer (`core/tests/fixtures/release/`). After a change to the release format,
@@ -382,3 +382,26 @@ Original NBTFoundry logos, artwork and screenshots are under **MPL-2.0**, includ
 See [legal/README.md](legal/README.md) for third-party license notices.
 
 The shared Rust core (`core/`) and mobile bindings (`mobile/`) are **MPL-2.0**, including their tests and build scripts; their directories contain the applicable LICENSE. This lets the MPL-licensed phone app use the same core.
+
+## Phone installer actions
+
+The phone app keeps the compiled Rust transport and coding mechanics. Its
+commands, coding definitions, workflows and result checks are the signed
+JavaScript package built from `js/` and attached to full installer releases.
+See [the implementation plan](docs/downloadable-core-plan.md) for the interface
+and rollout requirements.
+
+```sh
+node --test js/*.test.mjs
+node js/build.mjs dist/installer-core.js
+python3 tools/core_package.py dist/installer-core.js dist/nbt-installer-core-X.Y.Z.nbtc \
+  --version X.Y.Z --key /path/to/installer-core-private.pem
+```
+
+The package uses `NBTCORE1`, a bounded manifest and a UTF-8 JS payload, signed
+with RSA-3072 / SHA-256 PKCS#1 v1.5. The public half is
+`release/installer-core-public.pem`. CI uses `INSTALLER_CORE_SIGNING_KEY` (base64
+PEM) only in the protected `release` environment for `v*` tags. It checks the key
+pair before signing. The manager key separately verifies manager releases.
+Native interface version 1 streams verified release components without copying
+them through JS. New incompatible native interfaces require a phone store build.

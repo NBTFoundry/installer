@@ -1,5 +1,7 @@
 # Downloadable installer actions for the phone app
 
+Implementation and checks: [branch validation](downloadable-core-validation.md).
+
 ## Goal and agreed design
 
 Keep the compiled Rust core for SSH, network discovery, activation, streaming,

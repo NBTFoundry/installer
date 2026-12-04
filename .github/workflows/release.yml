@@ -2,7 +2,8 @@
 # Cargo.toml): Windows, macOS (universal) and Linux (tools/release_build.sh).
 # They carry no NBT Manager release: each downloads the newest at start and
 # checks it against release/manager-public.pem, so a manager release needs no
-# new installer. No secret. Run by hand, it builds without publishing.
+# new installer. The phone action core is signed in the protected release environment.
+# Run by hand to build unsigned artifacts without publishing.
 name: Release
 
 on:
@@ -83,9 +84,59 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  core:
+    needs: meta
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test and bundle phone actions
+        run: |
+          node --test js/*.test.mjs
+          node js/build.mjs dist/installer-core.js
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: core-source
+          path: dist/installer-core.js
+          if-no-files-found: error
+
+  sign-core:
+    if: github.ref_type == 'tag'
+    needs: [meta, core]
+    environment: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: core-source
+          path: dist
+      - name: Sign phone core
+        env:
+          INSTALLER_CORE_SIGNING_KEY: ${{ secrets.INSTALLER_CORE_SIGNING_KEY }}
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          umask 077
+          mkdir -p "$HOME/.local/share/nbt-manager/keys"
+          key="$HOME/.local/share/nbt-manager/keys/installer-core-private.pem"
+          trap 'rm -f "$key"' EXIT
+          test -n "$INSTALLER_CORE_SIGNING_KEY"
+          echo "$INSTALLER_CORE_SIGNING_KEY" | base64 --decode >"$key"
+          python3 tools/core_package.py dist/installer-core.js "dist/nbt-installer-core-$VERSION.nbtc" --version "$VERSION" --key "$key"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installer-core
+          path: dist/*.nbtc
+          if-no-files-found: error
+
   publish:
     if: github.ref_type == 'tag'
-    needs: [meta, build]
+    needs: [meta, build, sign-core]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -103,7 +154,7 @@ jobs:
           VERSION: ${{ needs.meta.outputs.version }}
         run: |
           name="nbt-manager-installer-$VERSION"
-          files=("$name-windows-x64.zip" "$name-macos.zip" "$name-linux-x64.tar.gz")
+          files=("$name-windows-x64.zip" "$name-macos.zip" "$name-linux-x64.tar.gz" "nbt-installer-core-$VERSION.nbtc")
           (cd dist && sha256sum "${files[@]}" >SHA256SUMS)
           cat >notes.md <<EOF
           NBT Manager Installer $VERSION. It downloads the newest [NBT Manager release](https://github.com/NBTFoundry/manager/releases) when it starts, betas included unless you untick **Beta releases**, so the computer needs an internet connection. Built from $GITHUB_SHA by [this workflow run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID).
@@ -113,6 +164,8 @@ jobs:
           | \`$name-windows-x64.zip\` | Windows 10 or 11 (64-bit): run \`nbt-manager-installer.exe\` |
           | \`$name-macos.zip\` | macOS 10.13 or later, Apple silicon and Intel: open \`NBT Manager Installer.app\` |
           | \`$name-linux-x64.tar.gz\` | Linux (64-bit, X11 or Wayland): run \`nbt-manager-installer\` |
+
+          The phone app downloads \`nbt-installer-core-$VERSION.nbtc\`, verified with the dedicated installer-core public key.
 
           The programs are not signed by a publisher: Windows asks to confirm (More info, Run anyway), macOS to allow it (System Settings, Privacy & Security, Open Anyway). Check a download against \`SHA256SUMS\`.
 

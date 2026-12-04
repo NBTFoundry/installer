@@ -47,6 +47,50 @@ static TEST_PACKAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/testapp.n
 static TEST_KEY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/testapp.pub"));
 static TEST_COMPAT: &str = include_str!(concat!(env!("OUT_DIR"), "/testapp.compat"));
 
+/// Native-owned snapshot: verified bytes remain stable while JS orchestrates commands.
+pub struct Snapshot {
+    pub bytes: std::sync::Arc<[u8]>,
+    pub launcher: std::sync::Arc<[u8]>,
+    pub key: std::sync::Arc<[u8]>,
+    pub sha256: String,
+    pub metadata: release::Release,
+}
+
+pub fn snapshot(path: Option<&Path>) -> Option<Snapshot> {
+    let mut bytes = Vec::new();
+    match path {
+        Some(path) => {
+            fs::File::open(path)
+                .ok()?
+                .take(MAX_RELEASE + 1)
+                .read_to_end(&mut bytes)
+                .ok()?;
+        }
+        None => bytes.extend_from_slice(RELEASE),
+    }
+    if bytes.len() as u64 > MAX_RELEASE {
+        return None;
+    }
+    let metadata = release::verify(&bytes, KEY, None).ok()?;
+    if let Some(embedded) = load().0 {
+        if metadata.sequence < embedded.sequence || metadata.compatibility != embedded.compatibility
+        {
+            return None;
+        }
+    }
+    let launcher = release::launcher(&bytes, &metadata)
+        .ok()?
+        .into_owned()
+        .into();
+    Some(Snapshot {
+        sha256: release::hash_hex(&bytes),
+        bytes: bytes.into(),
+        launcher,
+        key: KEY.into(),
+        metadata,
+    })
+}
+
 /// The embedded release when there is one and it verifies, and a line for the
 /// log saying which.
 pub fn load() -> (Option<Bundle>, String) {

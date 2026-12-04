@@ -83,7 +83,29 @@ pub fn local_addresses() -> Vec<(Ipv4Addr, Ipv4Addr)> {
 
 /// A TCP connection to the car. Callers bound the wait.
 pub async fn car_tcp(target: SocketAddr) -> io::Result<TcpStream> {
-    tcp(target, networks().car).await
+    let cfg = networks();
+    if phone(&cfg) && !allowed_car(target, &cfg) {
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+    }
+    tcp(target, cfg.car).await
+}
+
+fn allowed_car(target: SocketAddr, cfg: &Networks) -> bool {
+    let std::net::IpAddr::V4(ip) = target.ip() else {
+        return false;
+    };
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() {
+        return false;
+    }
+    cfg.car_addresses.as_ref().is_some_and(|locals| {
+        locals.iter().any(|(local, mask)| {
+            let mask = u32::from(*mask);
+            u32::from(ip) & mask == u32::from(*local) & mask
+                && ip != *local
+                && u32::from(ip) & !mask != !mask
+                && u32::from(ip) & !mask != 0
+        })
+    })
 }
 
 /// A UDP socket from `local` (unspecified: the system picks) on the car's
@@ -99,6 +121,9 @@ pub fn car_udp(local: Ipv4Addr) -> io::Result<UdpSocket> {
 /// same network. Callers bound the wait.
 pub async fn internet_tcp(host: &str, port: u16) -> io::Result<TcpStream> {
     let cfg = networks();
+    if phone(&cfg) && (host != "pretzel.bavarian-aa.uk" || port != 8443) {
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+    }
     match internet_tcp_on(host, port, cfg.internet).await {
         Ok(stream) => Ok(stream),
         // Over tethered Ethernet (`car` is None), Android's default network is
@@ -253,6 +278,29 @@ mod android {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phone_route_policy_rejects_other_networks_and_local_services() {
+        let cfg = Networks {
+            car_addresses: Some(vec![(
+                Ipv4Addr::new(192, 168, 16, 2),
+                Ipv4Addr::new(255, 255, 255, 0),
+            )]),
+            ..Networks::default()
+        };
+        let allowed = |ip: &str| allowed_car(format!("{ip}:22").parse().unwrap(), &cfg);
+        assert!(allowed("192.168.16.119"));
+        for host in [
+            "127.0.0.1",
+            "192.168.16.2",
+            "192.168.16.255",
+            "192.168.16.0",
+            "192.168.17.1",
+            "8.8.8.8",
+        ] {
+            assert!(!allowed(host), "{host}");
+        }
+    }
 
     #[test]
     fn shared_ethernet_is_a_phone_without_a_network() {
