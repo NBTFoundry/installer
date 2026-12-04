@@ -183,6 +183,8 @@ NBT Manager runs on NBT Evo head units only. On every Connect the installer
 reads the processor (`uname -p`) and the software build
 (`/opt/sys/etc/nbt_version.txt`, `core/src/unit.rs`): an x86 processor or an
 `NBT_…` build is an original NBT, and the installer says so and offers nothing.
+A unit without Wi-Fi Direct (`/opt/conn/bin/wifidir_app`; the early software
+family) gets a note: the phone app cannot connect to NBT Manager there.
 
 ## Coding for apps
 

@@ -694,6 +694,14 @@ async fn original_nbt(link: &Link, events: &mpsc::Sender<Event>) -> bool {
         return true;
     }
     let _ = events.send(Event::Detail(format!("Head unit: {}.", unit.describe())));
+    if !unit.wifi_direct {
+        let _ = events.send(Event::Note(
+            "This head unit has no Wi-Fi Direct, so the phone app cannot connect to NBT Manager \
+             in this car. NBT Manager works on the car screen; install and update it with this \
+             installer over the ENET adapter."
+                .into(),
+        ));
+    }
     false
 }
 
@@ -2575,7 +2583,7 @@ mod tests {
                     if self.response == 13 {
                         b"x86\nNBT_I13072A\r\n\nnbt-unit-end\n".to_vec()
                     } else {
-                        b"armle\nNBTevo_Y21432J\r\n\nnbt-unit-end\n".to_vec()
+                        b"armle\nNBTevo_Y21432J\r\n\nwifi-direct\nnbt-unit-end\n".to_vec()
                     },
                 )?;
                 session.exit_status_request(channel, 0)?;

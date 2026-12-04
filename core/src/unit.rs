@@ -3,14 +3,17 @@
 //! processor and its software build (`/opt/sys/etc/nbt_version.txt`, the
 //! manager's `docs/head-unit-builds.md`). NBT Manager runs on NBT Evo units
 //! only; an original NBT (x86, builds `NBT_…`) gets a clear stop instead of
-//! an install that cannot work.
+//! an install that cannot work. It also reads whether the unit has Wi-Fi
+//! Direct (`wifidir_app`), the link the phone app joins: units of the early
+//! software family have none.
 
 /// Read-only; the last line acknowledges the whole command.
-pub const COMMAND: &str = "uname -p; if test -r /opt/sys/etc/nbt_version.txt; then cat /opt/sys/etc/nbt_version.txt; echo; fi; echo nbt-unit-end";
+pub const COMMAND: &str = "uname -p; if test -r /opt/sys/etc/nbt_version.txt; then cat /opt/sys/etc/nbt_version.txt; echo; fi; if test -e /opt/conn/bin/wifidir_app; then echo wifi-direct; fi; echo nbt-unit-end";
 /// The most output [`COMMAND`] gives on a real unit, with room to spare.
 pub const MAX_OUTPUT: usize = 256;
 const BUILD_MAX: usize = 47;
 const END: &str = "nbt-unit-end";
+const WIFI_DIRECT: &str = "wifi-direct";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unit {
@@ -18,6 +21,8 @@ pub struct Unit {
     pub processor: String,
     /// The build (`NBTevo_Y21432J`), when the file was there and well formed.
     pub build: Option<String>,
+    /// Wi-Fi Direct's program is there.
+    pub wifi_direct: bool,
 }
 
 impl Unit {
@@ -61,8 +66,12 @@ pub fn parse(stdout: &[u8]) -> Option<Unit> {
     }
     let mut build = None;
     let mut next = lines.next()?;
-    if next != END {
+    if next != END && next != WIFI_DIRECT {
         build = build_ok(next).then(|| next.to_string());
+        next = lines.next()?;
+    }
+    let wifi_direct = next == WIFI_DIRECT;
+    if wifi_direct {
         next = lines.next()?;
     }
     if next != END || lines.next().is_some() {
@@ -71,6 +80,7 @@ pub fn parse(stdout: &[u8]) -> Option<Unit> {
     Some(Unit {
         processor: processor.to_string(),
         build,
+        wifi_direct,
     })
 }
 
@@ -82,6 +92,7 @@ mod tests {
         Unit {
             processor: processor.into(),
             build: build.map(str::to_string),
+            wifi_direct: false,
         }
     }
 
@@ -90,6 +101,14 @@ mod tests {
         let evo = parse(b"armle\nNBTevo_Y21432J\r\n\nnbt-unit-end\n").unwrap();
         assert_eq!(evo, unit("armle", Some("NBTevo_Y21432J")));
         assert!(!evo.original_nbt());
+        let wifi = parse(b"armle\nNBTevo_Y21432J\r\n\nwifi-direct\nnbt-unit-end\n").unwrap();
+        assert!(wifi.wifi_direct && wifi.build.as_deref() == Some("NBTevo_Y21432J"));
+        assert!(
+            parse(b"armle\nwifi-direct\nnbt-unit-end\n")
+                .unwrap()
+                .wifi_direct
+        );
+        assert!(!evo.wifi_direct);
         let bare = parse(b"armle\nnbt-unit-end\n").unwrap();
         assert_eq!(bare, unit("armle", None));
         assert!(!bare.original_nbt());
