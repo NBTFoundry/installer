@@ -9,7 +9,7 @@ description = "The installer core for the phone app, through UniFFI."
 
 [lib]
 name = "nbt_installer"
-crate-type = ["cdylib", "rlib"]
+crate-type = ["cdylib", "staticlib", "rlib"]
 
 [[bin]]
 # Generates the Kotlin (later Swift) binding from the built library:
