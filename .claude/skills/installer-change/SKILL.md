@@ -44,11 +44,12 @@ Rules:
   on go through `known_error` in `ssh.rs`.
 - **Phone:** the same core runs in the phone app. After a core change,
   changing the Rust installer core requires moving `INSTALLER_REF` in
-  `NBTFoundry/mobile-app`'s `eas/pins.env` and shipping a store build
-  (`yarn play:closed`) — not `yarn ota`, because `libnbt_installer.so` is
-  compiled native code. Locally, the app rebuilds it with `yarn installer-core`
-  (NBTFoundry/mobile-app, `scripts/build-installer-core.sh`); a changed UniFFI
-  interface changes its Kotlin binding and `modules/car-install`.
+  `NBTFoundry/mobile-app`'s `eas/pins.env` and tagging a `vX.Y.Z` store
+  release on `NBTFoundry/mobile-app` (`.github/workflows/release.yml`) — not
+  `yarn ota`, because `libnbt_installer.so` is compiled native code. Locally,
+  the app rebuilds it with `yarn installer-core` (NBTFoundry/mobile-app,
+  `scripts/build-installer-core.sh`); a changed UniFFI interface changes its
+  Kotlin binding and `modules/car-install`.
 
 Check:
 
