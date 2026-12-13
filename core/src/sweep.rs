@@ -129,9 +129,47 @@ pub fn around(gateways: &[Ipv4Addr], skip: Option<Ipv4Addr>) -> Vec<Ipv4Addr> {
     candidates(&discovery::local_addresses(), gateways, skip)
 }
 
+/// The channel MHD's Wi-Fi adapter keeps for its own app. That adapter is no
+/// bridge: it answers the HSFZ search itself at its own address and relays the
+/// gateway's diagnostic port, one connection at a time, and nothing else, so
+/// behind it the head unit has no address any device on its Wi-Fi can reach,
+/// whether SSH is on or not. A car module never listens on this port.
+pub const DIAGNOSTIC_RELAY_PORT: u16 = 5377;
+const RELAY_PROBE: Duration = Duration::from_millis(1500);
+
+/// The first gateway that is a diagnostic Wi-Fi adapter rather than the car's
+/// own gateway; `None` for the ENET cable and for adapters that bridge.
+pub async fn diagnostic_relay(gateways: &[Ipv4Addr]) -> Option<Ipv4Addr> {
+    relay_on(gateways, DIAGNOSTIC_RELAY_PORT).await
+}
+
+async fn relay_on(gateways: &[Ipv4Addr], port: u16) -> Option<Ipv4Addr> {
+    for &ip in gateways {
+        let probe = crate::net::car_tcp(SocketAddr::from((ip, port)));
+        if let Ok(Ok(_)) = tokio::time::timeout(RELAY_PROBE, probe).await {
+            return Some(ip);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_gateway_with_the_adapter_channel_is_a_diagnostic_relay() {
+        let adapter = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = adapter.local_addr().unwrap().port();
+        assert_eq!(
+            relay_on(&[Ipv4Addr::LOCALHOST], port).await,
+            Some(Ipv4Addr::LOCALHOST)
+        );
+        drop(adapter);
+        // The car's own gateway refuses the port: not a relay.
+        assert_eq!(relay_on(&[Ipv4Addr::LOCALHOST], port).await, None);
+        assert_eq!(relay_on(&[], port).await, None);
+    }
 
     const ADAPTER: (Ipv4Addr, Ipv4Addr) = (
         Ipv4Addr::new(192, 168, 16, 120),

@@ -344,8 +344,10 @@ link-local while this computer has none, the log and the Enable SSH window give
 the addresses to set. Diagnostic Wi-Fi adapters (MHD's, ESP32-based, `192.168.4.1`)
 are not bridges: they answer HSFZ discovery themselves and relay port 6801 to the
 gateway, so enabling SSH works through them but the head unit never appears on
-their network. The search then finds nothing; the log says so and the phone
-names the case (`installer.adapterNoSsh`).
+their network. The installer knows MHD's by its own channel (TCP 5377 at the
+gateway address, `sweep::diagnostic_relay`) and stops before offering to enable
+SSH; a relay it does not know ends after the search instead. Either way the log
+says so and the phone names the case (`installer.adapterNoSsh`).
 
 ## On a phone
 

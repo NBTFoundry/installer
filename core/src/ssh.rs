@@ -225,6 +225,11 @@ pub(super) async fn find_elsewhere(
     (found, gateways)
 }
 
+/// The end of a session behind a diagnostic Wi-Fi adapter; the phone app
+/// matches it to say what to use instead.
+pub const DIAGNOSTIC_ADAPTER: &str =
+    "This Wi-Fi adapter relays diagnostics only; the head unit cannot be reached through it.";
+
 /// How long the search keeps looking after SSH was enabled, and how often.
 const SEARCH_AFTER_ACTIVATION: Duration = Duration::from_secs(60);
 const SEARCH_INTERVAL: Duration = Duration::from_secs(2);
@@ -2089,6 +2094,23 @@ async fn run<const ACTIONS: bool>(
         // (Failures after the TCP connection opens, such as a wrong password or
         // a changed host key, mean SSH is on and never offer activation.)
         None => {
+            // Behind a diagnostic Wi-Fi adapter nothing reaches the head unit:
+            // say so now rather than enable SSH and search in vain.
+            if !direct {
+                let relay = tokio::select! {
+                    relay = sweep::diagnostic_relay(&discovered_gateways) => relay,
+                    _ = commands.recv() => return "Connection cancelled.",
+                };
+                if let Some(ip) = relay {
+                    let _ = events.send(Event::Note(format!(
+                        "The vehicle gateway at {ip} is the Wi-Fi adapter itself, a diagnostic \
+                         adapter (MHD's): it relays the gateway's diagnostic port only, never the \
+                         head unit, so SSH cannot work through it, enabled or not. Use the ENET \
+                         cable."
+                    )));
+                    return DIAGNOSTIC_ADAPTER;
+                }
+            }
             let hint = unreachable_address(&settings.host);
             if let Some(text) = &hint {
                 let _ = events.send(Event::Note(text.clone()));
