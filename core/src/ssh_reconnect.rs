@@ -58,8 +58,10 @@ pub(super) async fn after_activation(
     if found.is_empty() {
         if !direct && confirmed {
             let _ = events.send(Event::Note(format!(
-                "Nothing on the car's network accepted SSH within {} seconds. If you \
-                 know the head unit's address on the adapter's network, type it under \
+                "Nothing on the car's network accepted SSH within {} seconds. Diagnostic \
+                 Wi-Fi adapters such as MHD's relay only the gateway's diagnostic port, \
+                 never the head unit: use the ENET cable instead. With an adapter that \
+                 does share the car's network, type the head unit's address on it under \
                  Connection settings and press Connect.",
                 SEARCH_AFTER_ACTIVATION.as_secs()
             )));

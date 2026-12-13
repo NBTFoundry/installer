@@ -341,7 +341,11 @@ Without a `169.254` address (a phone, or a computer behind the adapter), the
 built-in address is not tried; after enabling SSH the search repeats every 2
 seconds for up to 60 seconds. When nothing is found and the configured address is
 link-local while this computer has none, the log and the Enable SSH window give
-the addresses to set.
+the addresses to set. Diagnostic Wi-Fi adapters (MHD's, ESP32-based, `192.168.4.1`)
+are not bridges: they answer HSFZ discovery themselves and relay port 6801 to the
+gateway, so enabling SSH works through them but the head unit never appears on
+their network. The search then finds nothing; the log says so and the phone
+names the case (`installer.adapterNoSsh`).
 
 ## On a phone
 
