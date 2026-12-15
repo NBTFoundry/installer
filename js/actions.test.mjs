@@ -101,7 +101,7 @@ test('connected reads the coding only, and asks to check it after an earlier Cod
     ? 'NBT_CODING_BACKUP\n' + coding('NICHT_AKTIV') : '===END\n');
   await f.actions.connected();
   assert.deepEqual(f.events.find(e => e.type === 'coding'),
-    { type: 'coding', known: true, coded: false, codable: false, restorable: false, changed: true });
+    { type: 'coding', known: true, coded: false, codable: false, restorable: false, changed: true, dismissible: true });
   const notes = f.events.filter(e => e.type === 'message').map(e => e.text);
   assert(notes.some(t => t.startsWith('Code for apps changed this head unit') && t.includes('BimmerCode')), notes.join('\n'));
   assert(notes.some(t => t.includes('not coded for apps') && t.includes('BimmerCode (expert mode) or E-Sys')), notes.join('\n'));
@@ -110,7 +110,58 @@ test('connected reads the coding only, and asks to check it after an earlier Cod
   const on = fixture(c => c.includes('sysetshellevo') ? 'NBT_CODING_BACKUP\n' + coding('NICHT_AKTIV') : '===END\n', true, true);
   await on.actions.connected();
   assert.deepEqual(on.events.find(e => e.type === 'coding'),
-    { type: 'coding', known: true, coded: false, codable: true, restorable: true, changed: true });
+    { type: 'coding', known: true, coded: false, codable: true, restorable: true, changed: true, dismissible: true });
+  // No backup: no note, nothing to dismiss.
+  const clean = fixture(c => c.includes('sysetshellevo') ? coding('AKTIV') : '===END\n');
+  await clean.actions.connected();
+  assert.deepEqual(clean.events.find(e => e.type === 'coding'),
+    { type: 'coding', known: true, coded: true, codable: false, restorable: false, changed: false, dismissible: false });
+});
+const DROP = 'rm -rf /var/opt/nbt-manager-coding; test ! -e /var/opt/nbt-manager-coding && echo OK';
+test('Coding checked removes only the installer\'s backup, with coding writes off, and reads the coding again', async () => {
+  let dropped = false;
+  const f = fixture(c => {
+    if (c === DROP) { dropped = true; return 'OK\n'; }
+    if (c.includes('sysetshellevo')) return (dropped ? '' : 'NBT_CODING_BACKUP\n') + coding('NICHT_AKTIV');
+    return 'WRONG\n';
+  });
+  await f.actions.tool('codingChecked', null);
+  assert.deepEqual(f.events.at(-1), { type: 'toolFinished', ok: true, text: 'Completed.' });
+  // The folder first, then one read of the coding: nothing else ran, nothing reached the coding shell
+  // but `dumpc`.
+  assert.equal(f.calls.length, 2);
+  assert.equal(f.calls[0].command, DROP);
+  assert.equal(f.calls[0].stdin, '');
+  assert.equal(f.calls[1].stdin, fields.map(n => `dumpc ${n}\n`).join('') + 'exit\n');
+  assert(!f.calls.some(c => /setc|store/.test(c.stdin)));
+  assert.deepEqual(f.events.filter(e => e.type === 'coding'),
+    [{ type: 'coding', known: true, coded: false, codable: false, restorable: false, changed: false, dismissible: false }]);
+  assert(!f.events.some(e => e.type === 'restartNeeded'));
+  // Code for apps and Restore coding stay refused.
+  for (const tool of ['codeForApps', 'restoreCoding']) {
+    await f.actions.tool(tool, null);
+    assert.equal(f.events.at(-1).ok, false, tool);
+  }
+  assert.equal(f.calls.length, 2);
+});
+test('Coding checked fails when the backup stays', async () => {
+  // The folder is not removed: the coding is not even read.
+  const kept = fixture(c => c === DROP ? '' : 'NBT_CODING_BACKUP\n' + coding('AKTIV'));
+  await kept.actions.tool('codingChecked', null);
+  assert.equal(kept.events.at(-1).ok, false);
+  assert.equal(kept.calls.length, 1);
+  // Removed, but read back as still there.
+  const back = fixture(c => c === DROP ? 'OK\n' : 'NBT_CODING_BACKUP\n' + coding('AKTIV'));
+  await back.actions.tool('codingChecked', null);
+  assert.equal(back.events.at(-1).ok, false);
+  assert.equal(back.events.find(e => e.type === 'coding').changed, true);
+});
+test('Coding checked still succeeds when the coding cannot be read again', async () => {
+  const f = fixture(c => c === DROP ? 'OK\n' : c.includes('sysetshellevo') ? new Error('transport') : 'WRONG\n');
+  await f.actions.tool('codingChecked', null);
+  assert.equal(f.events.at(-1).ok, true);
+  assert.deepEqual(f.events.find(e => e.type === 'coding'),
+    { type: 'coding', known: false, coded: false, codable: false, restorable: false, changed: false, dismissible: false });
 });
 test('coding data comes from JS, is backed up and read back', async () => {
   let wrote = false;

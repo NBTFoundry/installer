@@ -79,6 +79,8 @@ struct App {
     coding: coding::Status,
     /// Code for apps or Restore coding, waiting for the user's confirmation.
     confirm_coding: Option<bench::Action>,
+    /// Coding checked, waiting for the user's confirmation.
+    confirm_checked: bool,
     /// Third-party plugins and companion installs detected on the head unit.
     third_party: third_party::Status,
     /// Third-party item waiting for the user's confirmation before removal.
@@ -147,6 +149,7 @@ impl Default for App {
             confirm_removal: false,
             coding: coding::Status::default(),
             confirm_coding: None,
+            confirm_checked: false,
             third_party: third_party::Status::default(),
             confirm_third_party: None,
             confirm_preinstall_cleanup: false,
@@ -699,6 +702,7 @@ impl App {
                     self.restart_prompt = false;
                     self.coding = coding::Status::default();
                     self.confirm_coding = None;
+                    self.confirm_checked = false;
                     self.third_party = third_party::Status::default();
                     self.confirm_third_party = None;
                     self.confirm_preinstall_cleanup = false;
@@ -922,6 +926,14 @@ impl eframe::App for App {
                 });
                 if self.coding.changed {
                     ui.label(RichText::new(coding::CHECK).color(ui.visuals().warn_fg_color));
+                    // Not a coding write: allowed while writes are off.
+                    if ui
+                        .add_enabled(!self.updating, egui::Button::new("Coding checked…"))
+                        .on_hover_text("You checked the coding and it is fine: removes this note, here and on the phone. The coding does not change. Asks first.")
+                        .clicked()
+                    {
+                        self.confirm_checked = true;
+                    }
                 }
             }
             if self.connected
@@ -1164,6 +1176,35 @@ impl eframe::App for App {
         }
         if !coding::writes() {
             self.confirm_coding = None;
+        }
+        if !self.coding.changed {
+            self.confirm_checked = false;
+        }
+        if self.confirm_checked {
+            let mut choice = None;
+            egui::Window::new("Coding checked?")
+                .collapsible(false)
+                .resizable(false)
+                .show(ui.ctx(), |ui| {
+                    ui.set_max_width(420.0);
+                    ui.label(
+                        "The head unit's coding is fine? This only removes the installer's note.",
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("Coding checked").clicked() {
+                            choice = Some(true);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            choice = Some(false);
+                        }
+                    });
+                });
+            if let Some(confirmed) = choice {
+                self.confirm_checked = false;
+                if confirmed && self.connected && self.target && !self.updating {
+                    self.bench(bench::Action::CodingChecked);
+                }
+            }
         }
         if let Some(action) = self.confirm_coding.clone() {
             let restore = action == bench::Action::RestoreCoding;

@@ -12,6 +12,7 @@ const TOOL_COMMANDS = {
 };
 async function runTool(c, name, text) {
   if (name === 'codeForApps' || name === 'restoreCoding') return changeCoding(c, name === 'restoreCoding');
+  if (name === 'codingChecked') return codingChecked(c);
   if (name === 'collectAll') return collect(c);
   if (name === 'provisionTestApp') return provision(c);
   if (name === 'removeThirdParty') return removeThirdParty(c, text);

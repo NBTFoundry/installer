@@ -46,7 +46,11 @@ Rules:
   back from the backup, only after the user confirms; values come from the
   head unit's own `dumpc` output, validated, on standard input; the values
   are read again after every write. Errors the user can act on go through
-  `known_error` in `ssh.rs`.
+  `known_error` in `ssh.rs`. Coding checked (`bench::Action::CodingChecked`,
+  JS `codingChecked`) is not a write: it deletes the installer's backup folder
+  only (`drop_backup_command`), so the `CHECK` note stops; the JS core
+  advertises it with `dismissible` in its `coding` event, and the phone shows
+  the button only then (older cores lack the tool).
 - **Phone:** the same core runs in the phone app. After a core change,
   changing the Rust installer core requires moving `INSTALLER_REF` in
   `NBTFoundry/mobile-app`'s `eas/pins.env` and tagging a `vX.Y.Z` store

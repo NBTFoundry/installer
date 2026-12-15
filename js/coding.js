@@ -9,14 +9,18 @@ const CODING_CHECK = 'Code for apps changed this head unit\'s coding earlier: on
 const CODING_FIELDS = ['REMOTE_HMI', 'A4A', 'A4A_REMOTE_APPS'];
 const CODING_FOLDER = '/var/opt/nbt-manager-coding';
 const BACKUP = CODING_FOLDER + '/backup';
+// The installer's own folder only, never the coding: after Restore coding, or Coding checked.
+const DROP_BACKUP = `rm -rf ${CODING_FOLDER}; test ! -e ${CODING_FOLDER} && echo OK`;
 const CODING_SHELL = '/opt/sys/bin/sysetshellevo';
 const CODING_COMMAND = `if test -x ${CODING_SHELL}; then ${CODING_SHELL}; elif test -x /net/hu-omap${CODING_SHELL}; then on -f hu-omap ${CODING_SHELL}; else exit 5; fi`;
 function codingState(c, data) {
   const on = v => /^aktiv$/i.test(v.value);
   // `changed`: the installer coded this head unit before (its backup is there): check the coding.
+  // `dismissible`: this core's `codingChecked` tool removes that note (the phone shows its button
+  // only when a core says so; cores before it never send the field).
   const status = { known: true, coded: data.values.every(on),
     codable: CODING_WRITES && data.values.every(v => /^(nicht_)?aktiv$/i.test(v.value)) && !data.values.every(on),
-    restorable: CODING_WRITES && data.backup, changed: data.backup };
+    restorable: CODING_WRITES && data.backup, changed: data.backup, dismissible: data.backup };
   c.emit({ type: 'coding', ...status });
   return status;
 }
@@ -32,7 +36,20 @@ async function checkCoding(c) {
     if (state.changed) c.note(CODING_CHECK);
     if (!state.coded && !state.codable) c.note('This head unit is not coded for apps, so iDrive will not show App Manager. ' + CODING_GUIDANCE);
   }
-  catch { c.emit({ type: 'coding', known: false, coded: false, codable: false, restorable: false, changed: false }); }
+  catch { c.emit({ ...UNKNOWN_CODING }); }
+}
+const UNKNOWN_CODING = { type: 'coding', known: false, coded: false, codable: false, restorable: false, changed: false, dismissible: false };
+// Coding checked: the owner checked the coding after an earlier Code for apps (CODING_CHECK).
+// Deletes the installer's backup folder only, never the coding, so it runs with CODING_WRITES
+// off; then reads the coding again, and the note is gone on every device that connects next.
+async function codingChecked(c) {
+  c.phase(0, 2, 'Removing the installer\'s note');
+  await c.step(DROP_BACKUP, 'OK\n');
+  c.phase(1, 2, 'Reading the coding');
+  let data;
+  try { data = await readCoding(c); }
+  catch { c.emit({ ...UNKNOWN_CODING }); return; }
+  if (codingState(c, data).changed) throw failure();
 }
 async function readBackup(c, found) {
   const r = await c.execute(`test -f ${BACKUP} || exit 6; cat ${BACKUP}`, '', '', 32768);
@@ -65,7 +82,7 @@ async function changeCoding(c, restore) {
     if (succeeded(backup, 'SAVED\n') && saved.some((v, i) => v.value !== found.values[i].value)) throw failure();
   }
   if (restore && desired.every((v, i) => v.target === found.values[i].target && v.value === found.values[i].value)) {
-    await c.step(`rm -rf ${CODING_FOLDER}; test ! -e ${CODING_FOLDER} && echo OK`, 'OK\n');
+    await c.step(DROP_BACKUP, 'OK\n');
     codingState(c, { ...found, backup: false }); return;
   }
   c.phase(2, 4, 'Writing the coding');
@@ -78,7 +95,7 @@ async function changeCoding(c, restore) {
   if (!written || !completed(written) || /#ERROR/.test(written.stdout + written.stderr)
       || desired.some((v, i) => v.target !== after.values[i].target || (restore ? v.value !== after.values[i].value : !/^aktiv$/i.test(after.values[i].value)))) throw failure();
   if (restore) {
-    await c.step(`rm -rf ${CODING_FOLDER}; test ! -e ${CODING_FOLDER} && echo OK`, 'OK\n');
+    await c.step(DROP_BACKUP, 'OK\n');
     codingState(c, { ...after, backup: false });
   }
   c.emit({ type: 'restartNeeded' });

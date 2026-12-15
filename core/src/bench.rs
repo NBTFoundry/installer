@@ -86,6 +86,11 @@ pub enum Action {
     CodeForApps,
     /// Puts back the coding values saved before the first CodeForApps.
     RestoreCoding,
+    /// The owner checked the head unit's coding after an earlier Code for
+    /// apps (coding.rs `CHECK`): deletes the installer's own coding backup
+    /// (`coding::BACKUP_DIR`) so the note stops. Never touches the coding, so
+    /// it runs while coding writes are off.
+    CodingChecked,
     /// Removes a third-party plugin or companion install inspected by `third_party`.
     RemoveThirdParty(String),
     /// Removes multiple third-party plugins and companions in one operation.
@@ -131,6 +136,7 @@ pub fn command(action: &Action) -> Option<String> {
         | Action::CollectAll
         | Action::CodeForApps
         | Action::RestoreCoding
+        | Action::CodingChecked
         | Action::RemoveThirdParty(_)
         | Action::CleanThirdParty(_) => return None,
     })
@@ -264,6 +270,7 @@ pub fn done(action: &Action, bytes: usize) -> String {
         Action::CollectAll => format!("Collected {bytes} bytes: logs (the applications' too), audio connections, processes and the manager's files."),
         Action::CodeForApps => "Coded for apps: REMOTE_HMI, A4A and A4A_REMOTE_APPS are aktiv. Restart the head unit: iDrive applies coding when it starts, then App Manager appears.".into(),
         Action::RestoreCoding => "Coding restored to the values found before the installer changed it. Restart the head unit to apply it.".into(),
+        Action::CodingChecked => "Note removed: the installer deleted its record of Code for apps. The coding did not change.".into(),
         Action::RemoveThirdParty(id) => format!("Removed {id}."),
         Action::CleanThirdParty(_) => "Removed third-party files.".into(),
     }
@@ -294,6 +301,9 @@ mod tests {
                 .contains("release")
         );
         assert!(command(&Action::ProvisionTestApp).is_none());
+        // Coding checked runs coding.rs's own command (ssh.rs), never one of these.
+        assert!(command(&Action::CodingChecked).is_none());
+        assert!(done(&Action::CodingChecked, 0).contains("The coding did not change"));
         assert_eq!(
             command(&Action::RestartIdrive).unwrap(),
             "OnOffDSICommander appreset"

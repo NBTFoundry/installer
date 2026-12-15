@@ -90,7 +90,8 @@ pub const GUIDANCE: &str = "Code module HU_NBT with BimmerCode (expert mode) or 
      REMOTE_HMI, A4A and A4A_REMOTE_APPS to aktiv, then restart the head unit.";
 
 /// What an owner does when the installer's Code for apps ran on the head unit
-/// before ([`Status::changed`]).
+/// before ([`Status::changed`]). Shown on every Connect until the owner presses
+/// Coding checked, which deletes the backup ([`drop_backup_command`]).
 pub const CHECK: &str = "Code for apps changed this head unit's coding earlier: on a car that \
      left the coding faulty after a restart. Check module HU_NBT with BimmerCode or E-Sys; \
      BimmerCode's recovery repairs faulty coding.";
@@ -163,7 +164,9 @@ pub fn load_backup_command() -> String {
     format!("test -f {BACKUP} || exit 6; cat {BACKUP}")
 }
 
-/// Deletes the backup once restored.
+/// Deletes the backup once restored, or once the owner checked the coding
+/// after [`CHECK`] (Coding checked): the installer's own folder only, never
+/// the coding, so that runs while [`writes`] is off.
 pub fn drop_backup_command() -> String {
     format!("rm -rf {BACKUP_DIR}; test ! -e {BACKUP_DIR} && echo OK")
 }
@@ -368,6 +371,13 @@ mod tests {
         );
         // Removing NBT Manager never takes the backup with it.
         assert!(!BACKUP_DIR.starts_with(&format!("{}/", crate::bench::ROOT)));
+        // Restore coding and Coding checked delete the installer's own folder
+        // and nothing else; the coding shell is not involved.
+        assert_eq!(
+            drop_backup_command(),
+            "rm -rf /var/opt/nbt-manager-coding; test ! -e /var/opt/nbt-manager-coding && echo OK"
+        );
+        assert!(BACKUP.starts_with(&format!("{BACKUP_DIR}/")));
     }
 
     #[test]

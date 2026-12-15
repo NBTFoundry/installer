@@ -1126,6 +1126,41 @@ async fn run_coding(
     (true, bench::done(&action, 0))
 }
 
+/// Coding checked: the owner checked the coding after an earlier Code for
+/// apps ([`coding::CHECK`]). Deletes the installer's own backup folder only
+/// ([`coding::drop_backup_command`]), never the coding, so it runs while coding
+/// writes are off; then reads the coding again, and the note is gone for every
+/// installer that connects next.
+async fn run_coding_checked(link: &Link, events: &mpsc::Sender<Event>) -> (bool, String) {
+    let count = 2;
+    phase(events, 0, count, "Removing the installer's note", 0);
+    if !drop_backup(link, events).await {
+        return (
+            false,
+            "The installer's note could not be removed (see the details). The coding did not change."
+                .into(),
+        );
+    }
+    phase(events, 1, count, "Reading the coding", 0);
+    match read_coding(link, events).await {
+        Ok(found) => {
+            let _ = events.send(Event::Coding(found.status()));
+            if found.backup {
+                return (
+                    false,
+                    "The installer's note is still on the head unit. The coding did not change."
+                        .into(),
+                );
+            }
+        }
+        Err(error) => {
+            let _ = events.send(Event::Detail(format!("Coding not read: {error}")));
+            let _ = events.send(Event::Coding(coding::Status::default()));
+        }
+    }
+    (true, bench::done(&bench::Action::CodingChecked, 0))
+}
+
 /// Saves the values found before the first change; an existing backup is kept.
 async fn save_backup(
     link: &Link,
@@ -1203,7 +1238,8 @@ async fn load_backup(link: &Link, events: &mpsc::Sender<Event>) -> Result<coding
     }
 }
 
-/// Deletes the backup once restored; says whether it is gone.
+/// Deletes the backup once restored, or once the owner checked the coding
+/// (Coding checked); says whether it is gone.
 async fn drop_backup(link: &Link, events: &mpsc::Sender<Event>) -> bool {
     match execute(
         link,
@@ -1763,6 +1799,9 @@ async fn run_bench(
         bench::Action::CodeForApps | bench::Action::RestoreCoding
     ) {
         return run_coding(link, action, events).await;
+    }
+    if action == bench::Action::CodingChecked {
+        return run_coding_checked(link, events).await;
     }
     if let bench::Action::RemoveThirdParty(ref id) = action {
         return run_remove_third_party(link, std::slice::from_ref(id), events).await;
@@ -4140,6 +4179,7 @@ mod tests {
 values={values}
 : > "$values.marks"
 while read -r command rest; do
+  echo "$command" >> "$values.log"
   printf '\nsyset:>'
   case "$command" in
     dumpc) value=$(sed -n "s/^$rest=//p" "$values")
@@ -4272,8 +4312,77 @@ done
         assert!(!ok && message == coding::writes_off(true), "{message}");
         assert_eq!(sorted(), before);
         assert!(backup.exists(), "the backup stays for the owner's check");
-        std::fs::remove_dir_all(backup.parent().unwrap()).unwrap();
+        // The owner checked the coding: Coding checked, with writes still off,
+        // deletes the installer's backup folder and nothing else, the coding
+        // shell only reads, and the coding is read again without the note.
+        let keep = [
+            dir.join("root").join("keep"),
+            dir.join("Plugins").join("keep"),
+            dir.join("keep"),
+        ];
+        for file in &keep {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "keep").unwrap();
+        }
+        let shell_log = dir.join("values.log");
+        std::fs::write(&shell_log, "").unwrap();
+        let (ok, message, statuses, restart) =
+            run(&commands, &receive, bench::Action::CodingChecked);
+        assert!(ok && !restart, "{message}");
+        assert_eq!(message, bench::done(&bench::Action::CodingChecked, 0));
+        assert_eq!(
+            statuses.last(),
+            Some(&coding::Status {
+                known: true,
+                coded: false,
+                codable: false,
+                restorable: false,
+                changed: false
+            })
+        );
+        assert!(!backup.parent().unwrap().exists());
+        assert_eq!(sorted(), before, "the coding did not change");
+        for file in &keep {
+            assert_eq!(std::fs::read_to_string(file).unwrap(), "keep", "{file:?}");
+        }
+        let shell_commands = std::fs::read_to_string(&shell_log).unwrap();
+        assert!(
+            !shell_commands.is_empty()
+                && shell_commands
+                    .lines()
+                    .all(|line| line == "dumpc" || line == "exit"),
+            "{shell_commands}"
+        );
+        // Code for apps and Restore coding stay refused.
+        for action in [bench::Action::CodeForApps, bench::Action::RestoreCoding] {
+            let restore = action == bench::Action::RestoreCoding;
+            let (ok, message, _, _) = run(&commands, &receive, action);
+            assert!(!ok && message == coding::writes_off(restore), "{message}");
+        }
+        // Nothing left to remove: still done.
+        let (ok, message, _, _) = run(&commands, &receive, bench::Action::CodingChecked);
+        assert!(ok, "{message}");
+        assert_eq!(sorted(), before);
         commands.send(Command::Disconnect).unwrap();
+        // The next Connect, from this computer or a phone: no note.
+        let port = serve_target(0, None, Some(target.clone()), Algorithm::Ed25519);
+        let (send, receive) = mpsc::channel();
+        let commands = start(settings(port, "test-secret"), send);
+        let mut notes = Vec::new();
+        loop {
+            match receive.recv_timeout(Duration::from_secs(30)).unwrap() {
+                Event::Coding(status) => assert!(!status.changed),
+                Event::Note(note) if note.contains("not coded for apps") => break,
+                Event::Note(note) => notes.push(note),
+                Event::Finished(message) => panic!("{message}"),
+                _ => {}
+            }
+        }
+        assert!(!notes.iter().any(|note| note == coding::CHECK), "{notes:?}");
+        commands.send(Command::Disconnect).unwrap();
+        for file in &keep {
+            std::fs::remove_file(file).unwrap();
+        }
 
         // The write path, for when a car proves it.
         writes.set(true);
@@ -5073,6 +5182,14 @@ done
                 .unwrap()
                 .contains("REMOTE_HMI=AKTIV")
         );
+        // Coding checked (writes off) removes that backup there too.
+        let writes = coding::test_writes::hold(false);
+        assert!(root.with_extension("coding").join("backup").exists());
+        let (ok, message, _) =
+            bench_result(&commands, &receive, bench::Action::CodingChecked, None);
+        drop(writes);
+        assert!(ok, "{message}");
+        assert!(!root.with_extension("coding").exists());
         commands.send(Command::Disconnect).unwrap();
         assert!(matches!(next(&receive), Event::Finished(_)));
         let _ = std::fs::remove_dir_all(&dir);

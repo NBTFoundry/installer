@@ -48,6 +48,17 @@ fn run_javascript_ssh_core(
     argument: Option<&str>,
     coding_writes: bool,
 ) -> ((bool, bool), Option<serde_json::Value>) {
+    let (outcome, mut last) = run_javascript_ssh_events(port, operation, argument, coding_writes);
+    (outcome, last.remove("thirdParty"))
+}
+
+/// The outcome and the last event of each type the JS core sent.
+fn run_javascript_ssh_events(
+    port: u16,
+    operation: &str,
+    argument: Option<&str>,
+    coding_writes: bool,
+) -> ((bool, bool), std::collections::HashMap<String, serde_json::Value>) {
     use std::{io::{BufRead, BufReader, Write}, process::{Command as Process, Stdio}};
     use serde_json::{Value, json};
     let (send, receive) = mpsc::channel();
@@ -67,18 +78,19 @@ fn run_javascript_ssh_core(
     let mut stdin = child.stdin.take().unwrap();
     let stdout = BufReader::new(child.stdout.take().unwrap());
     let (mut finished, mut restart, mut closed) = (None, false, false);
-    let mut third_party = None;
+    let mut last = std::collections::HashMap::new();
     for line in stdout.lines() {
         let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
         let reply = match request["op"].as_str().unwrap() {
             "event" => {
                 let event = &request["event"];
-                match event["type"].as_str().unwrap() {
+                let kind = event["type"].as_str().unwrap();
+                match kind {
                     "restartNeeded" => restart = true,
-                    "thirdParty" => third_party = Some(event.clone()),
                     "installFinished" | "updateFinished" | "toolFinished" => finished = event["ok"].as_bool(),
                     _ => {}
                 }
+                last.insert(kind.to_owned(), event.clone());
                 continue;
             }
             "done" => break,
@@ -136,7 +148,7 @@ fn run_javascript_ssh_core(
     } else {
         (finished.expect("JS did not report an outcome"), restart)
     };
-    (outcome, third_party)
+    (outcome, last)
 }
 
 #[cfg(unix)]
@@ -169,6 +181,42 @@ done
     assert_eq!(run_javascript_ssh(port, "restoreCoding"), (false, false));
     assert_eq!(std::fs::read_to_string(&values).unwrap(), original);
     assert!(!dir.join("root.coding").exists());
+    // Coding checked, writes off: the JS core and the desktop both delete the
+    // installer's backup folder only, never the coding, and read it again.
+    std::fs::write(dir.join("keep"), "keep").unwrap();
+    for javascript in [true, false] {
+        std::fs::create_dir_all(dir.join("root.coding")).unwrap();
+        std::fs::write(dir.join("root.coding/backup"), "setc REMOTE_HMI=NICHT_AKTIV\n").unwrap();
+        let (ok, restart, changed) = if javascript {
+            let ((ok, restart), events) = run_javascript_ssh_events(port, "codingChecked", None, false);
+            let coding = &events["coding"];
+            assert_eq!(coding["known"], true);
+            assert_eq!(coding["dismissible"], false);
+            (ok, restart, coding["changed"].as_bool().unwrap())
+        } else {
+            let (send, receive) = mpsc::channel();
+            let commands = start(settings(port, "test-secret"), send);
+            while !matches!(next(&receive), Event::Target(true)) {}
+            commands.send(Command::Bench { action: crate::bench::Action::CodingChecked, test_app: None }).unwrap();
+            let (mut restart, mut changed) = (false, None);
+            let ok = loop {
+                match receive.recv_timeout(Duration::from_secs(30)).unwrap() {
+                    Event::RestartNeeded => restart = true,
+                    Event::Coding(status) => changed = Some(status.changed),
+                    Event::BenchFinished { ok, .. } => break ok,
+                    Event::Finished(message) => panic!("{message}"),
+                    _ => {}
+                }
+            };
+            commands.send(Command::Disconnect).unwrap();
+            (ok, restart, changed.unwrap())
+        };
+        assert_eq!((ok, restart, changed), (true, false, false), "javascript {javascript}");
+        assert!(!dir.join("root.coding").exists());
+        assert_eq!(std::fs::read_to_string(&values).unwrap(), original);
+        assert_eq!(std::fs::read_to_string(dir.join("keep")).unwrap(), "keep");
+        assert!(dir.join("Plugins").exists());
+    }
     // The JS core's switch alone does not write either: the native mechanics
     // refuse a script that stores.
     assert_eq!(run_javascript_ssh_core(port, "codeForApps", None, true).0, (false, false));

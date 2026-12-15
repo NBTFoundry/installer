@@ -211,7 +211,11 @@ BimmerCode (expert mode) or E-Sys, then restart the head unit.
 - **A head unit Code for apps ran on** (its backup
   `/var/opt/nbt-manager-coding/backup` is there) gets a note on Connect: check
   HU_NBT's coding with BimmerCode or E-Sys; BimmerCode's recovery repairs
-  faulty coding.
+  faulty coding. Once checked, **Coding checked** next to the note (asks
+  first) deletes the installer's `/var/opt/nbt-manager-coding` folder, never
+  the coding, and reads the coding again: the note is gone for the window and
+  the phone alike. It runs while writes are off. The phone shows it with a
+  core that sends `dismissible` in its `coding` event (`codingChecked` tool).
 
 The write path (backup of the values found, `setc` from `nicht_aktiv` to
 `aktiv`, `store`, read-back; restore from the backup) and its tests stay, for
