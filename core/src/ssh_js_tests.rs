@@ -38,6 +38,16 @@ fn run_javascript_ssh_with_arg(
     operation: &str,
     argument: Option<&str>,
 ) -> ((bool, bool), Option<serde_json::Value>) {
+    run_javascript_ssh_core(port, operation, argument, false)
+}
+
+/// `coding_writes`: the JS core with its coding write switch on (off as built).
+fn run_javascript_ssh_core(
+    port: u16,
+    operation: &str,
+    argument: Option<&str>,
+    coding_writes: bool,
+) -> ((bool, bool), Option<serde_json::Value>) {
     use std::{io::{BufRead, BufReader, Write}, process::{Command as Process, Stdio}};
     use serde_json::{Value, json};
     let (send, receive) = mpsc::channel();
@@ -46,6 +56,9 @@ fn run_javascript_ssh_with_arg(
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../js/ssh-conformance.mjs");
     let mut cmd = Process::new("node");
     cmd.arg(script).arg(operation);
+    if coding_writes {
+        cmd.env("NBT_TEST_CODING_WRITES", "1");
+    }
     if let Some(arg) = argument {
         cmd.arg(arg);
     }
@@ -81,7 +94,11 @@ fn run_javascript_ssh_with_arg(
                 let values = request["values"].as_array().unwrap().iter().map(|v| crate::coding_data::Value {
                     function: v["function"].as_str().unwrap().into(), target: v["target"].as_str().unwrap().into(), value:v["value"].as_str().unwrap().into()
                 }).collect::<Vec<_>>();
-                json!(String::from_utf8(crate::coding_data::serialize(&values, request["save"].as_bool().unwrap()).unwrap()).unwrap())
+                // As the phone's native host: a refused script is an error the JS sees.
+                match crate::coding_data::serialize(&values, request["save"].as_bool().unwrap()) {
+                    Ok(script) => json!(String::from_utf8(script).unwrap()),
+                    Err(error) => { writeln!(stdin, "{}", json!({"error":error})).unwrap(); continue; }
+                }
             }
             "execute" => {
                 let mut inputs: Vec<Arc<[u8]>> = vec![];
@@ -146,9 +163,23 @@ done
     std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
     let target = ShellTarget { root: dir.join("root"), plugins:dir.join("Plugins"), launcher:None, coding:Some(shell) };
     let port = serve_target(0, None, Some(target), Algorithm::Ed25519);
-    assert_eq!(run_javascript_ssh(port, "codeForApps"), (true, true));
+    // As built, coding writes are off in the JS core and natively: nothing runs.
+    let writes = crate::coding::test_writes::hold(false);
+    assert_eq!(run_javascript_ssh(port, "codeForApps"), (false, false));
+    assert_eq!(run_javascript_ssh(port, "restoreCoding"), (false, false));
+    assert_eq!(std::fs::read_to_string(&values).unwrap(), original);
+    assert!(!dir.join("root.coding").exists());
+    // The JS core's switch alone does not write either: the native mechanics
+    // refuse a script that stores.
+    assert_eq!(run_javascript_ssh_core(port, "codeForApps", None, true).0, (false, false));
+    assert!(std::fs::read_to_string(&values).unwrap().contains("NICHT_AKTIV"));
+    let _ = std::fs::remove_dir_all(dir.join("root.coding"));
+    // The write path, for when a car proves it.
+    writes.set(true);
+    assert_eq!(run_javascript_ssh_core(port, "codeForApps", None, true).0, (true, true));
     assert!(!std::fs::read_to_string(&values).unwrap().contains("NICHT_AKTIV"));
-    assert_eq!(run_javascript_ssh(port, "restoreCoding"), (true, true));
+    assert_eq!(run_javascript_ssh_core(port, "restoreCoding", None, true).0, (true, true));
+    drop(writes);
     let mut found = std::fs::read_to_string(&values).unwrap().lines().map(str::to_owned).collect::<Vec<_>>();
     let mut expected = original.lines().map(str::to_owned).collect::<Vec<_>>();
     found.sort(); expected.sort(); assert_eq!(found, expected);

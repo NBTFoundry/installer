@@ -21,7 +21,14 @@ const host = {
   codingScript: (values, save) => request({ op: 'codingScript', values, save }),
   thirdPartyEvents: true,
 };
-const program = new Function(source())();
+// NBT_TEST_CODING_WRITES=1: the coding write path, off as built (coding.js `CODING_WRITES`).
+let text = source();
+if (process.env.NBT_TEST_CODING_WRITES === '1') {
+  const on = text.replace('const CODING_WRITES = false;', 'const CODING_WRITES = true;');
+  if (on === text) throw new Error('coding.js no longer has its CODING_WRITES switch');
+  text = on;
+}
+const program = new Function(text)();
 const actions = program.create(host, event => notify({ op: 'event', event }));
 const operation = process.argv[2];
 const argument = process.argv[3] ?? null;

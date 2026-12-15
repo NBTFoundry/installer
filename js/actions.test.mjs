@@ -2,7 +2,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { source } from './build.mjs';
-function fixture(answer = () => 'OK\n', thirdPartyEvents = true) {
+// The core as built, or with its coding write switch on: the write path stays tested for when a
+// car proves it (coding.js `CODING_WRITES`).
+function core(codingWrites) {
+  const text = source();
+  if (!codingWrites) return text;
+  const on = text.replace('const CODING_WRITES = false;', 'const CODING_WRITES = true;');
+  assert.notEqual(on, text, 'coding.js no longer has its CODING_WRITES switch');
+  return on;
+}
+function fixture(answer = () => 'OK\n', thirdPartyEvents = true, codingWrites = false) {
   const events = [], calls = [];
   const host = {
     async execute(command, stdin, source, limit, seconds) {
@@ -28,7 +37,7 @@ function fixture(answer = () => 'OK\n', thirdPartyEvents = true) {
     thirdPartyEvents,
     disconnect() { calls.push({ disconnected: true }); },
   };
-  const program = new Function(source())();
+  const program = new Function(core(codingWrites))();
   assert.equal(program.host, 1);
   return { host, events, calls, actions: program.create(host, e => events.push(e)) };
 }
@@ -76,6 +85,33 @@ test('staged update stays successful if refresh is unavailable', async () => {
 });
 const fields = ['REMOTE_HMI', 'A4A', 'A4A_REMOTE_APPS'];
 const coding = value => fields.map(f => `setc ${f}=${value}\n`).join('');
+test('coding writes are off: Code for apps and Restore coding run nothing on the head unit', async () => {
+  for (const tool of ['codeForApps', 'restoreCoding']) {
+    const f = fixture((c, input) => input.startsWith('dumpc') ? coding('NICHT_AKTIV') : 'SAVED\n');
+    await f.actions.tool(tool, null);
+    assert.equal(f.calls.length, 0, tool);
+    assert.equal(f.events.at(-1).type, 'toolFinished');
+    assert.equal(f.events.at(-1).ok, false);
+    assert(f.events.some(e => e.type === 'message' && /is off: .*Nothing changed/.test(e.text)), tool);
+    assert(!f.events.some(e => e.type === 'restartNeeded'));
+  }
+});
+test('connected reads the coding only, and asks to check it after an earlier Code for apps', async () => {
+  const f = fixture(c => c.includes('sysetshellevo')
+    ? 'NBT_CODING_BACKUP\n' + coding('NICHT_AKTIV') : '===END\n');
+  await f.actions.connected();
+  assert.deepEqual(f.events.find(e => e.type === 'coding'),
+    { type: 'coding', known: true, coded: false, codable: false, restorable: false, changed: true });
+  const notes = f.events.filter(e => e.type === 'message').map(e => e.text);
+  assert(notes.some(t => t.startsWith('Code for apps changed this head unit') && t.includes('BimmerCode')), notes.join('\n'));
+  assert(notes.some(t => t.includes('not coded for apps') && t.includes('BimmerCode (expert mode) or E-Sys')), notes.join('\n'));
+  assert(!f.calls.some(c => c.stdin?.includes('setc') || c.stdin?.includes('store')));
+  // The same head unit with the write switch on offers both tools.
+  const on = fixture(c => c.includes('sysetshellevo') ? 'NBT_CODING_BACKUP\n' + coding('NICHT_AKTIV') : '===END\n', true, true);
+  await on.actions.connected();
+  assert.deepEqual(on.events.find(e => e.type === 'coding'),
+    { type: 'coding', known: true, coded: false, codable: true, restorable: true, changed: true });
+});
 test('coding data comes from JS, is backed up and read back', async () => {
   let wrote = false;
   const f = fixture((c, input) => {
@@ -84,7 +120,7 @@ test('coding data comes from JS, is backed up and read back', async () => {
     if (c.includes('test -f /var/opt/nbt-manager-coding/backup')) return coding('NICHT_AKTIV');
     if (c.includes('echo SAVED')) return 'SAVED\n';
     return 'OK\n';
-  });
+  }, true, true);
   await f.actions.tool('codeForApps', null);
   assert.equal(f.events.at(-1).ok, true);
   assert.equal(f.calls.filter(c => c.stdin?.startsWith('dumpc')).length, 2);
@@ -92,7 +128,7 @@ test('coding data comes from JS, is backed up and read back', async () => {
   assert(f.events.some(e => e.type === 'restartNeeded'));
 });
 test('unchanged read-back refuses success and retains backup', async () => {
-  const f = fixture((c, input) => input.startsWith('dumpc') ? coding('NICHT_AKTIV') : c.includes('echo SAVED') ? 'SAVED\n' : c.includes('test -f /var/opt/nbt-manager-coding/backup') ? coding('NICHT_AKTIV') : '');
+  const f = fixture((c, input) => input.startsWith('dumpc') ? coding('NICHT_AKTIV') : c.includes('echo SAVED') ? 'SAVED\n' : c.includes('test -f /var/opt/nbt-manager-coding/backup') ? coding('NICHT_AKTIV') : '', true, true);
   await f.actions.tool('codeForApps', null);
   assert.equal(f.events.at(-1).ok, false);
   assert(!f.calls.some(c => c.command?.startsWith('rm -rf /var/opt/nbt-manager-coding')));
@@ -104,13 +140,13 @@ test('restore checks read-back before removing the backup', async () => {
     if (c.includes('cat /var/opt/nbt-manager-coding/backup')) return coding('NICHT_AKTIV');
     if (input.includes('store\n')) { wrote = true; return ''; }
     return 'OK\n';
-  });
+  }, true, true);
   await f.actions.tool('restoreCoding', null);
   assert.equal(f.events.at(-1).ok, true);
   assert(f.calls.some(c => c.command?.startsWith('rm -rf /var/opt/nbt-manager-coding')));
 });
 test('unrecognized coding values are never written', async () => {
-  const f = fixture(() => coding('UNKNOWN'));
+  const f = fixture(() => coding('UNKNOWN'), true, true);
   await f.actions.tool('codeForApps', null);
   assert.equal(f.events.at(-1).ok, false);
   assert.equal(f.calls.length, 1);
@@ -133,7 +169,7 @@ test('collection continues past failed commands', async () => {
 
 test('corrupt retained coding backup prevents any write', async () => {
   const f = fixture((c, input) => input.startsWith('dumpc') ? coding('NICHT_AKTIV')
-    : c.includes('echo SAVED') ? 'KEPT\n' : 'setc REMOTE_HMI=NICHT_AKTIV\n');
+    : c.includes('echo SAVED') ? 'KEPT\n' : 'setc REMOTE_HMI=NICHT_AKTIV\n', true, true);
   await f.actions.tool('codeForApps', null);
   assert.equal(f.events.at(-1).ok, false);
   assert(!f.calls.some(c => c.stdin?.includes('store\n')), 'no coding write without a valid backup');
@@ -282,7 +318,7 @@ test('cleanThirdParty removes multiple items in one pass with race-free nbtagent
 });
 test('new coding backup must read back the values found before writing', async () => {
   const f = fixture((c, input) => input.startsWith('dumpc') ? coding('NICHT_AKTIV')
-    : c.includes('echo SAVED') ? 'SAVED\n' : coding('AKTIV'));
+    : c.includes('echo SAVED') ? 'SAVED\n' : coding('AKTIV'), true, true);
   await f.actions.tool('codeForApps', null);
   assert.equal(f.events.at(-1).ok, false);
   assert(!f.calls.some(c => c.stdin?.includes('store\n')));

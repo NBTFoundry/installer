@@ -36,12 +36,17 @@ Rules:
   older installers: say so to the user before adding one.
 - **Never reboot the head unit on its own**, never log passwords, never
   remove anything outside NBT Manager's own folders.
-- **Coding** (`core/src/coding.rs`): only `REMOTE_HMI`, `A4A`,
-  `A4A_REMOTE_APPS`, only `nicht_aktiv` to `aktiv` and back from the backup,
-  only after the user confirms; values come from the head unit's own `dumpc`
-  output, validated, on standard input; the values are read again after
-  every write. Errors the user can act
-  on go through `known_error` in `ssh.rs`.
+- **Coding** (`core/src/coding.rs`): read only. Writing is off
+  (`coding::WRITES`, `js/coding.js` `CODING_WRITES`, the phone's
+  `CODING_WRITES`): `setc` + `store` left a Supra's coding faulty after the
+  restart. Never turn it on without a car run that proves the write survives
+  a restart (manager `docs/bench-checklist.md` 12b) and the user's go; tests
+  of the write path hold `coding::test_writes::hold`. When on: only
+  `REMOTE_HMI`, `A4A`, `A4A_REMOTE_APPS`, only `nicht_aktiv` to `aktiv` and
+  back from the backup, only after the user confirms; values come from the
+  head unit's own `dumpc` output, validated, on standard input; the values
+  are read again after every write. Errors the user can act on go through
+  `known_error` in `ssh.rs`.
 - **Phone:** the same core runs in the phone app. After a core change,
   changing the Rust installer core requires moving `INSTALLER_REF` in
   `NBTFoundry/mobile-app`'s `eas/pins.env` and tagging a `vX.Y.Z` store

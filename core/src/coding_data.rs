@@ -72,7 +72,14 @@ pub fn parse(output: &[u8], fields: &[String]) -> Result<Vec<Value>, String> {
     Ok(found)
 }
 
+/// The coding shell's commands that set `values`; with `save`, `store` too,
+/// which writes the head unit's coding: refused while coding writes are off
+/// (`coding::writes`), whatever the actions ask. Without `save` it is only
+/// text (the installer's backup file).
 pub fn serialize(values: &[Value], save: bool) -> Result<Vec<u8>, &'static str> {
+    if save && !crate::coding::writes() {
+        return Err("coding writes are off");
+    }
     if values.is_empty()
         || values.len() > 32
         || values.iter().enumerate().any(|(i, v)| {
@@ -101,8 +108,16 @@ mod tests {
     use super::*;
     #[test]
     fn fields_are_supplied_by_the_action_and_values_are_bounded() {
+        let writes = crate::coding::test_writes::hold(false);
         let fields = vec!["NEW_FIELD".into()];
         let values = parse(b"syset:>setc HMI.NEW_FIELD=NICHT_AKTIV\n", &fields).unwrap();
+        // Coding writes are off: no script that stores, only the backup text.
+        assert_eq!(serialize(&values, true), Err("coding writes are off"));
+        assert_eq!(
+            serialize(&values, false).unwrap(),
+            b"setc HMI.NEW_FIELD=NICHT_AKTIV\n"
+        );
+        writes.set(true);
         assert_eq!(
             serialize(&values, true).unwrap(),
             b"setc HMI.NEW_FIELD=NICHT_AKTIV\nstore\ngetlast\nexit\n"

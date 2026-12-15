@@ -191,24 +191,32 @@ family) gets a note: the phone app cannot connect to NBT Manager there.
 iDrive loads the plugin only on a head unit coded for apps: HU_NBT
 `REMOTE_HMI`, `A4A` and `A4A_REMOTE_APPS` set to `aktiv`. A Toyota GR Supra,
 and a BMW or MINI without the Apps option, has them off; iDrive then refuses
-the plugin without a message and App Manager never appears.
+the plugin without a message and App Manager never appears. Code them with
+BimmerCode (expert mode) or E-Sys, then restart the head unit.
 
 - **On every Connect** the installer reads the three values with iDrive's own
   coding shell (`/opt/sys/bin/sysetshellevo`: `dumpc`, read-only; through
   `on -f hu-omap` where SSH lands on `hu-jacinto`) and says whether the head
-  unit is coded. Where they cannot be read, an installed launcher's
-  `--plugin-status` still tells a head unit that never loads the plugin.
-- **Code for apps…** (shown when a value is `nicht_aktiv`) asks first, saves
-  the values found to `/var/opt/nbt-manager-coding/backup` (first change only),
-  sets what is off to `aktiv` (`setc`, `store`), reads the values again and
-  offers the head unit restart that applies them. Other values (not
-  `aktiv`/`nicht_aktiv`) are never written: code those with BimmerCode or E-Sys.
-- **Restore coding…** (shown while a backup exists) puts the saved values back
-  and deletes the backup. Remove NBT Manager keeps it.
+  unit is coded, with the BimmerCode or E-Sys steps when it is not. Where they
+  cannot be read, an installed launcher's `--plugin-status` still tells a head
+  unit that never loads the plugin.
+- **Code for apps and Restore coding are off** (`core/src/coding.rs` `WRITES`,
+  `js/coding.js` `CODING_WRITES`, phone `CODING_WRITES`). On the first car that
+  ran Code for apps (GR Supra, NBTevo_T23235J) the values read back `aktiv`
+  but were off after the restart, and BimmerCode found the head unit's coding
+  faulty; its recovery repaired it. The likely cause: `setc` and `store`
+  change the values without the checksum or signature that a diagnostic
+  coding job writes with them. Both tools refuse before touching the head
+  unit, and the phone's native core refuses a coding script that stores.
+- **A head unit Code for apps ran on** (its backup
+  `/var/opt/nbt-manager-coding/backup` is there) gets a note on Connect: check
+  HU_NBT's coding with BimmerCode or E-Sys; BimmerCode's recovery repairs
+  faulty coding.
 
-A dealer's coding or software update puts the factory values back; Connect
-then offers Code for apps again. BimmerCode (expert mode) or E-Sys do the same
-by hand.
+The write path (backup of the values found, `setc` from `nicht_aktiv` to
+`aktiv`, `store`, read-back; restore from the backup) and its tests stay, for
+when a car run proves a write that survives a restart (manager
+`docs/bench-checklist.md` 12b).
 
 ## Test tools
 

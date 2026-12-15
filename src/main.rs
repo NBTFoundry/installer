@@ -886,14 +886,23 @@ impl eframe::App for App {
             if self.connected && self.target && self.coding.known {
                 ui.horizontal_wrapped(|ui| {
                     let idle = !self.updating;
+                    // Code for apps and Restore coding only while coding
+                    // writes are on (off: coding.rs `WRITES`); otherwise the
+                    // owner codes with BimmerCode or E-Sys.
+                    let writes = coding::writes();
                     ui.label(if self.coding.coded {
-                        "Head unit coding: coded for apps."
-                    } else if self.coding.codable {
+                        "Head unit coding: coded for apps.".to_owned()
+                    } else if writes && self.coding.codable {
                         "Head unit coding: not coded for apps, so App Manager cannot appear."
+                            .to_owned()
                     } else {
-                        "Head unit coding: not coded for apps; code it with BimmerCode or E-Sys."
+                        format!(
+                            "Head unit coding: not coded for apps, so App Manager cannot appear. {}",
+                            coding::GUIDANCE
+                        )
                     });
-                    if self.coding.codable
+                    if writes
+                        && self.coding.codable
                         && ui
                             .add_enabled(idle, egui::Button::new("Code for apps…"))
                             .on_hover_text("Switches on REMOTE_HMI, A4A and A4A_REMOTE_APPS (HU_NBT), as BimmerCode or E-Sys would. Asks first.")
@@ -901,7 +910,8 @@ impl eframe::App for App {
                     {
                         self.confirm_coding = Some(bench::Action::CodeForApps);
                     }
-                    if self.coding.restorable
+                    if writes
+                        && self.coding.restorable
                         && ui
                             .add_enabled(idle, egui::Button::new("Restore coding…"))
                             .on_hover_text("Puts back the coding values found before the installer changed them. Asks first.")
@@ -910,6 +920,9 @@ impl eframe::App for App {
                         self.confirm_coding = Some(bench::Action::RestoreCoding);
                     }
                 });
+                if self.coding.changed {
+                    ui.label(RichText::new(coding::CHECK).color(ui.visuals().warn_fg_color));
+                }
             }
             if self.connected
                 && self.target
@@ -1148,6 +1161,9 @@ impl eframe::App for App {
                     self.bench(bench::Action::RestartIdrive);
                 }
             }
+        }
+        if !coding::writes() {
+            self.confirm_coding = None;
         }
         if let Some(action) = self.confirm_coding.clone() {
             let restore = action == bench::Action::RestoreCoding;

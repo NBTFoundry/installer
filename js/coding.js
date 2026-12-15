@@ -1,4 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
+// Code for apps and Restore coding write the head unit's coding: OFF. On a car (GR Supra,
+// NBTevo_T23235J) the values read back aktiv, were off again after the restart, and BimmerCode
+// found the coding faulty. Reading stays. Turn on only with core/src/coding.rs `WRITES`, after a
+// car run proves a write that survives a restart (manager docs/bench-checklist.md 12b).
+const CODING_WRITES = false;
+const CODING_GUIDANCE = 'Code module HU_NBT with BimmerCode (expert mode) or E-Sys: REMOTE_HMI, A4A and A4A_REMOTE_APPS to aktiv, then restart the head unit.';
+const CODING_CHECK = 'Code for apps changed this head unit\'s coding earlier: on a car that left the coding faulty after a restart. Check module HU_NBT with BimmerCode or E-Sys; BimmerCode\'s recovery repairs faulty coding.';
 const CODING_FIELDS = ['REMOTE_HMI', 'A4A', 'A4A_REMOTE_APPS'];
 const CODING_FOLDER = '/var/opt/nbt-manager-coding';
 const BACKUP = CODING_FOLDER + '/backup';
@@ -6,9 +13,10 @@ const CODING_SHELL = '/opt/sys/bin/sysetshellevo';
 const CODING_COMMAND = `if test -x ${CODING_SHELL}; then ${CODING_SHELL}; elif test -x /net/hu-omap${CODING_SHELL}; then on -f hu-omap ${CODING_SHELL}; else exit 5; fi`;
 function codingState(c, data) {
   const on = v => /^aktiv$/i.test(v.value);
+  // `changed`: the installer coded this head unit before (its backup is there): check the coding.
   const status = { known: true, coded: data.values.every(on),
-    codable: data.values.every(v => /^(nicht_)?aktiv$/i.test(v.value)) && !data.values.every(on),
-    restorable: data.backup };
+    codable: CODING_WRITES && data.values.every(v => /^(nicht_)?aktiv$/i.test(v.value)) && !data.values.every(on),
+    restorable: CODING_WRITES && data.backup, changed: data.backup };
   c.emit({ type: 'coding', ...status });
   return status;
 }
@@ -19,8 +27,12 @@ async function readCoding(c) {
   return { values: c.host.parseCoding(r.stdout, CODING_FIELDS), backup: r.stdout.split(/\r?\n/).some(l => l.trim() === 'NBT_CODING_BACKUP') };
 }
 async function checkCoding(c) {
-  try { codingState(c, await readCoding(c)); }
-  catch { c.emit({ type: 'coding', known: false, coded: false, codable: false, restorable: false }); }
+  try {
+    const state = codingState(c, await readCoding(c));
+    if (state.changed) c.note(CODING_CHECK);
+    if (!state.coded && !state.codable) c.note('This head unit is not coded for apps, so iDrive will not show App Manager. ' + CODING_GUIDANCE);
+  }
+  catch { c.emit({ type: 'coding', known: false, coded: false, codable: false, restorable: false, changed: false }); }
 }
 async function readBackup(c, found) {
   const r = await c.execute(`test -f ${BACKUP} || exit 6; cat ${BACKUP}`, '', '', 32768);
@@ -30,6 +42,12 @@ async function readBackup(c, found) {
   return values;
 }
 async function changeCoding(c, restore) {
+  if (!CODING_WRITES) {
+    c.note(restore
+      ? 'Restore coding is off: it writes the coding the way Code for apps does, which left a car\'s coding faulty after a restart. Nothing changed. Check module HU_NBT with BimmerCode or E-Sys; BimmerCode\'s recovery repairs faulty coding.'
+      : 'Code for apps is off: on a car its values were off again after the restart and the head unit\'s coding was faulty. Nothing changed. ' + CODING_GUIDANCE);
+    throw failure();
+  }
   c.phase(0, 4, 'Reading the coding');
   const found = await readCoding(c);
   const state = codingState(c, found);

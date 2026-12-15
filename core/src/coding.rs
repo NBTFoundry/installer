@@ -15,6 +15,100 @@
 //! itself, validated here, on the shell's standard input. Before the first
 //! change the values found are saved on the head unit ([`BACKUP`]), so
 //! "Restore coding" puts them back.
+//!
+//! **Writing is off** ([`WRITES`]). On the first car that ran Code for apps
+//! (2025 GR Supra, NBTevo_T23235J, December 2026) the values read back `aktiv`
+//! after every attempt, but the head unit had them off again after its
+//! restart, and BimmerCode then found the head unit's coding faulty (its
+//! recovery repaired it). Likely cause: `setc` and `store` change the values
+//! without the checksum or signature a diagnostic coding job (E-Sys,
+//! BimmerCode) writes with them, so the head unit rejects the stored coding
+//! when it starts (manager docs/head-unit-interfaces.md, "Coding for apps").
+//! Until a car proves a write that survives a restart, the installer only
+//! reads the coding and tells owners to code with BimmerCode or E-Sys; the
+//! write path and its tests stay, behind [`writes`].
+
+/// Code for apps and Restore coding write the head unit's coding. Off: see
+/// the module's notes. Turn on only after a car run shows the values still
+/// `aktiv` after a restart and BimmerCode or E-Sys reading the coding as
+/// sound (manager docs/bench-checklist.md 12b), together with
+/// `CODING_WRITES` in `js/coding.js` (the phone's actions).
+pub const WRITES: bool = false;
+
+/// Whether coding may be written now: [`WRITES`], or a test running the
+/// write path against a stand-in coding shell ([`test_writes`]).
+pub fn writes() -> bool {
+    WRITES || test_writes::on()
+}
+
+/// Lets a test run the write path while [`WRITES`] is off. Every test that
+/// writes coding, or checks that nothing is written, holds [`test_writes::hold`]
+/// for its whole run, so they never see each other's setting.
+#[cfg(test)]
+pub(crate) mod test_writes {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, MutexGuard};
+
+    static ON: AtomicBool = AtomicBool::new(false);
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    pub fn on() -> bool {
+        ON.load(Ordering::SeqCst)
+    }
+
+    /// Writes allowed (`true`) or refused for as long as the guard lives.
+    pub struct Guard(#[allow(dead_code)] MutexGuard<'static, ()>);
+
+    pub fn hold(on: bool) -> Guard {
+        let guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        ON.store(on, Ordering::SeqCst);
+        Guard(guard)
+    }
+
+    impl Guard {
+        pub fn set(&self, on: bool) {
+            ON.store(on, Ordering::SeqCst);
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ON.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+#[cfg(not(test))]
+mod test_writes {
+    pub fn on() -> bool {
+        false
+    }
+}
+
+/// What an owner does while [`writes`] is off and the head unit is not coded.
+pub const GUIDANCE: &str = "Code module HU_NBT with BimmerCode (expert mode) or E-Sys: \
+     REMOTE_HMI, A4A and A4A_REMOTE_APPS to aktiv, then restart the head unit.";
+
+/// What an owner does when the installer's Code for apps ran on the head unit
+/// before ([`Status::changed`]).
+pub const CHECK: &str = "Code for apps changed this head unit's coding earlier: on a car that \
+     left the coding faulty after a restart. Check module HU_NBT with BimmerCode or E-Sys; \
+     BimmerCode's recovery repairs faulty coding.";
+
+/// Why Code for apps and Restore coding refuse while [`writes`] is off.
+pub fn writes_off(restore: bool) -> String {
+    if restore {
+        "Restore coding is off: it writes the coding the way Code for apps does, which left a \
+         car's coding faulty after a restart. Nothing changed. Check module HU_NBT with \
+         BimmerCode or E-Sys; BimmerCode's recovery repairs faulty coding."
+            .into()
+    } else {
+        format!(
+            "Code for apps is off: on a car its values were off again after the restart and the \
+             head unit's coding was faulty. Nothing changed. {GUIDANCE}"
+        )
+    }
+}
 
 /// iDrive's coding shell on the HMI processor (`hu-omap`).
 pub const SHELL: &str = "/opt/sys/bin/sysetshellevo";
@@ -103,13 +197,16 @@ impl Value {
 
 /// What the window and the phone show: whether the values could be read,
 /// whether they are on, whether "Code for apps" can switch them on and
-/// whether "Restore coding" has a backup to put back.
+/// whether "Restore coding" has a backup to put back (both only while
+/// [`writes`] is on), and whether the installer changed this head unit's
+/// coding before (its backup is there): its owner should check the coding.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Status {
     pub known: bool,
     pub coded: bool,
     pub codable: bool,
     pub restorable: bool,
+    pub changed: bool,
 }
 
 /// The three values as read.
@@ -126,11 +223,13 @@ impl Coding {
     }
 
     pub fn status(&self) -> Status {
+        let writes = writes();
         Status {
             known: true,
             coded: self.coded(),
-            codable: self.codable() && !self.coded(),
-            restorable: self.backup,
+            codable: writes && self.codable() && !self.coded(),
+            restorable: writes && self.backup,
+            changed: self.backup,
         }
     }
 
@@ -314,6 +413,56 @@ mod tests {
         let coded =
             parse(b"setc REMOTE_HMI=AKTIV\nsetc A4A=AKTIV\nsetc A4A_REMOTE_APPS=AKTIV\n").unwrap();
         assert!(coded.coded() && coded.write_script().is_none());
+    }
+
+    #[test]
+    fn writes_stay_off_until_a_car_proves_them() {
+        // The switch itself: a build never writes coding until it is turned on
+        // on purpose, after a car run (module notes).
+        const { assert!(!WRITES) };
+        let _writes = test_writes::hold(false);
+        assert!(!writes());
+        // Off: nothing is offered, but a head unit the installer changed
+        // before still says so, for its owner to check the coding.
+        let off = parse(SUPRA).unwrap();
+        assert!(off.codable() && off.write_script().is_some());
+        assert_eq!(
+            off.status(),
+            Status {
+                known: true,
+                coded: false,
+                codable: false,
+                restorable: false,
+                changed: false
+            }
+        );
+        let changed = parse(&[b"NBT_CODING_BACKUP\n".as_slice(), SUPRA].concat()).unwrap();
+        assert_eq!(
+            changed.status(),
+            Status {
+                known: true,
+                coded: false,
+                codable: false,
+                restorable: false,
+                changed: true
+            }
+        );
+        assert!(
+            writes_off(false).contains("Nothing changed") && writes_off(false).contains(GUIDANCE)
+        );
+        assert!(writes_off(true).contains("Nothing changed"));
+        // On (a test only): the same values offer both tools again.
+        _writes.set(true);
+        assert_eq!(
+            changed.status(),
+            Status {
+                known: true,
+                coded: false,
+                codable: true,
+                restorable: true,
+                changed: true
+            }
+        );
     }
 
     #[test]

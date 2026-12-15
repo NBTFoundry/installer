@@ -712,10 +712,12 @@ async fn original_nbt(link: &Link, events: &mpsc::Sender<Event>) -> bool {
 
 /// After a Connect, whether the head unit is coded for apps. The values are
 /// read with iDrive's coding shell (coding.rs, read-only); when they are off,
-/// App Manager cannot appear and the window offers Code for apps. Where they
-/// cannot be read (no coding shell, output not understood), the installed
-/// launcher's `--plugin-status` still tells a head unit that installs the
-/// plugin but never loads it. Best effort: errors only reach the details.
+/// App Manager cannot appear: the note says how to code it (or, while coding
+/// writes are on, the window offers Code for apps). A head unit the installer
+/// coded before gets a note to check its coding. Where the values cannot be
+/// read (no coding shell, output not understood), the installed launcher's
+/// `--plugin-status` still tells a head unit that installs the plugin but
+/// never loads it. Best effort: errors only reach the details.
 async fn coding_check(link: &Link, events: &mpsc::Sender<Event>) {
     let found = match read_coding(link, events).await {
         Ok(found) => found,
@@ -728,6 +730,9 @@ async fn coding_check(link: &Link, events: &mpsc::Sender<Event>) {
     };
     let status = found.status();
     let _ = events.send(Event::Coding(status));
+    if status.changed {
+        let _ = events.send(Event::Note(coding::CHECK.into()));
+    }
     if found.coded() {
         let _ = events.send(Event::Detail(format!(
             "Coded for apps: {}.",
@@ -744,10 +749,10 @@ async fn coding_check(link: &Link, events: &mpsc::Sender<Event>) {
         )));
     } else {
         let _ = events.send(Event::Note(format!(
-            "This head unit is not coded for apps ({}), and the installer does not change \
-             these values. Code it with BimmerCode or E-Sys: module HU_NBT, REMOTE_HMI, A4A \
-             and A4A_REMOTE_APPS to aktiv. Steps: https://nbtfoundry.github.io/install.html#coding",
-            found.describe()
+            "This head unit is not coded for apps ({}), so iDrive will not show App Manager. \
+             {} Steps: https://nbtfoundry.github.io/install.html#coding",
+            found.describe(),
+            coding::GUIDANCE
         )));
     }
 }
@@ -775,13 +780,12 @@ async fn plugin_status(link: &Link, events: &mpsc::Sender<Event>, warn: bool) {
     let token = token.strip_prefix("PLUGIN ").map(str::trim);
     match token {
         Some("not-coded") if warn => {
-            let _ = events.send(Event::Note(
+            let _ = events.send(Event::Note(format!(
                 "NBT Manager is installed, but iDrive is not loading it: this head unit is not \
-                 coded for apps, so App Manager will not appear. Code the head unit (module \
-                 HU_NBT: REMOTE_HMI, A4A and A4A_REMOTE_APPS to aktiv), then restart it. Steps: \
-                 https://nbtfoundry.github.io/install.html#coding"
-                    .into(),
-            ));
+                 coded for apps, so App Manager will not appear. {} Steps: \
+                 https://nbtfoundry.github.io/install.html#coding",
+                coding::GUIDANCE
+            )));
         }
         Some(status) => {
             let _ = events.send(Event::Detail(format!("Plugin status: {status}.")));
@@ -979,6 +983,11 @@ async fn run_coding(
     events: &mpsc::Sender<Event>,
 ) -> (bool, String) {
     let restore = action == bench::Action::RestoreCoding;
+    // Off until a car proves a write that survives a restart (coding.rs):
+    // nothing is read, saved or written.
+    if !coding::writes() {
+        return (false, coding::writes_off(restore));
+    }
     let count = 4;
     phase(events, 0, count, "Reading the coding", 0);
     let found = match read_coding(link, events).await {
@@ -1005,6 +1014,7 @@ async fn run_coding(
             let dropped = drop_backup(link, events).await;
             let _ = events.send(Event::Coding(coding::Status {
                 restorable: !dropped,
+                changed: !dropped,
                 ..found.status()
             }));
             return (
@@ -1108,6 +1118,7 @@ async fn run_coding(
     if restore && drop_backup(link, events).await {
         let _ = events.send(Event::Coding(coding::Status {
             restorable: false,
+            changed: false,
             ..after.status()
         }));
     }
@@ -4109,11 +4120,14 @@ mod tests {
 
     /// Code for apps and Restore coding against a stand-in for iDrive's coding
     /// shell that keeps its values in a file, as `dumpc`, `setc` and `store`
-    /// do on the head unit (coding.rs).
+    /// do on the head unit (coding.rs). With coding writes off (as built),
+    /// neither tool reads, saves or writes anything; the rest runs the write
+    /// path kept for when a car proves it.
     #[cfg(unix)]
     #[test]
     fn coding_is_read_switched_on_and_restored() {
         use std::os::unix::fs::PermissionsExt;
+        let writes = coding::test_writes::hold(false);
         let dir = std::env::temp_dir().join(format!("nbt-coding-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -4201,7 +4215,8 @@ done
             }
         };
 
-        // A Supra: all three off.
+        // Writes off: a Supra reads as not coded, nothing is offered, and
+        // neither tool touches the coding or the backup.
         set("REMOTE_HMI=NICHT_AKTIV\nA4A=NICHT_AKTIV\nA4A_REMOTE_APPS=NICHT_AKTIV\nA4A_XL=AKTIV\n");
         let (commands, receive, status) = connect();
         assert_eq!(
@@ -4209,8 +4224,69 @@ done
             coding::Status {
                 known: true,
                 coded: false,
+                codable: false,
+                restorable: false,
+                changed: false
+            }
+        );
+        let before = sorted();
+        for action in [bench::Action::CodeForApps, bench::Action::RestoreCoding] {
+            let restore = action == bench::Action::RestoreCoding;
+            let (ok, message, statuses, restart) = run(&commands, &receive, action);
+            assert!(!ok && !restart && statuses.is_empty(), "{message}");
+            assert_eq!(message, coding::writes_off(restore));
+            assert_eq!(sorted(), before, "no write while coding writes are off");
+            assert!(!backup.parent().unwrap().exists(), "no backup either");
+        }
+        commands.send(Command::Disconnect).unwrap();
+        // A head unit the installer coded before: still nothing to press, and a
+        // note to check the coding.
+        std::fs::create_dir_all(backup.parent().unwrap()).unwrap();
+        std::fs::write(&backup, "setc REMOTE_HMI=NICHT_AKTIV\n").unwrap();
+        let port = serve_target(0, None, Some(target.clone()), Algorithm::Ed25519);
+        let (send, receive) = mpsc::channel();
+        let commands = start(settings(port, "test-secret"), send);
+        let mut notes = Vec::new();
+        let status = loop {
+            match receive.recv_timeout(Duration::from_secs(30)).unwrap() {
+                Event::Coding(found) => break found,
+                Event::Note(note) => notes.push(note),
+                Event::Finished(message) => panic!("{message}"),
+                _ => {}
+            }
+        };
+        assert!(status.changed && !status.codable && !status.restorable);
+        loop {
+            match receive.recv_timeout(Duration::from_secs(30)).unwrap() {
+                Event::Note(note) if note.contains("not coded for apps") => {
+                    assert!(note.contains(coding::GUIDANCE), "{note}");
+                    break;
+                }
+                Event::Note(note) => notes.push(note),
+                Event::Finished(message) => panic!("{message}"),
+                _ => {}
+            }
+        }
+        assert!(notes.iter().any(|note| note == coding::CHECK), "{notes:?}");
+        let (ok, message, _, _) = run(&commands, &receive, bench::Action::RestoreCoding);
+        assert!(!ok && message == coding::writes_off(true), "{message}");
+        assert_eq!(sorted(), before);
+        assert!(backup.exists(), "the backup stays for the owner's check");
+        std::fs::remove_dir_all(backup.parent().unwrap()).unwrap();
+        commands.send(Command::Disconnect).unwrap();
+
+        // The write path, for when a car proves it.
+        writes.set(true);
+        // A Supra: all three off.
+        let (commands, receive, status) = connect();
+        assert_eq!(
+            status,
+            coding::Status {
+                known: true,
+                coded: false,
                 codable: true,
-                restorable: false
+                restorable: false,
+                changed: false
             }
         );
         std::fs::create_dir_all(backup.parent().unwrap()).unwrap();
@@ -4229,7 +4305,8 @@ done
                 known: true,
                 coded: true,
                 codable: false,
-                restorable: true
+                restorable: true,
+                changed: true
             })
         );
         assert_eq!(
@@ -4273,7 +4350,8 @@ done
                 known: true,
                 coded: false,
                 codable: true,
-                restorable: false
+                restorable: false,
+                changed: false
             })
         );
         let (ok, message, _, _) = run(&commands, &receive, bench::Action::RestoreCoding);
@@ -4985,7 +5063,10 @@ done
         assert!(ok, "{message}");
         let report = String::from_utf8_lossy(&report.unwrap()).into_owned();
         assert!(report.contains("===== debug log ====="), "{report}");
+        // The coding write path (off as built, coding.rs) reaches hu-omap too.
+        let writes = coding::test_writes::hold(true);
         let (ok, message, _) = bench_result(&commands, &receive, bench::Action::CodeForApps, None);
+        drop(writes);
         assert!(ok, "{message}");
         assert!(
             std::fs::read_to_string(&values)
