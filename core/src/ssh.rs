@@ -821,8 +821,20 @@ async fn third_party_check(link: &Link, events: &mpsc::Sender<Event>, announce: 
         .collect::<Vec<_>>()
         .join(", ");
     if status.items.iter().any(|item| item.id_conflict) {
+        let clashing = status
+            .items
+            .iter()
+            .filter(|item| item.id_conflict)
+            .map(|item| item.name.as_str())
+            .collect::<Vec<_>>();
+        let (uses, it) = if clashing.len() == 1 {
+            ("uses", "it")
+        } else {
+            ("use", "them")
+        };
+        let clashing = clashing.join(", ");
         let _ = events.send(Event::Note(format!(
-            "Found other iDrive plugin(s) with conflicting IDs ({names}). Remove conflicting entries before or after installing NBT Manager."
+            "{clashing} {uses} the same iDrive IDs as NBT Manager. iDrive cannot run both: App Manager's entry may not respond and {clashing} may stop working. Remove {it} above, or keep {it} and do not install NBT Manager."
         )));
     } else if status.items.iter().any(|item| item.runtime_conflict) {
         let _ = events.send(Event::Note(format!(

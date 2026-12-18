@@ -985,9 +985,10 @@ impl eframe::App for App {
                             ui.label(summary);
                             if item.id_conflict {
                                 ui.label(
-                                    RichText::new("Conflicts with NBT Manager IDs")
+                                    RichText::new("Uses NBT Manager's iDrive IDs: iDrive cannot run both")
                                         .color(ui.visuals().warn_fg_color),
-                                );
+                                )
+                                .on_hover_text("With two plugins on the same IDs, App Manager's entry may not respond and this plugin may stop working. Remove it, or keep it and do not install NBT Manager.");
                             } else if item.runtime_conflict {
                                 let note = if item.stop_agent {
                                     "NBTApps — may compete for Bluetooth"
