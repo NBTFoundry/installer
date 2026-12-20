@@ -137,7 +137,8 @@ pub(super) fn convert(
             text: String::new(),
         },
         // The phone's display test runs in the JS actions bundle, which sends its own events.
-        E::Display(_) => return None,
+        // The desktop's own tools: the phone's run in its signed actions.
+        E::Display(_) | E::Pairing(_) | E::PairingFinished { .. } | E::CarScreen(_) => return None,
         E::BenchFinished { ok, message } => InstallerEvent::ToolFinished { ok, message },
         E::LogFetched { system, data } => InstallerEvent::LogFetched { system, data },
         E::Collected(data) => InstallerEvent::Collected { data },

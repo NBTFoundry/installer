@@ -18,8 +18,10 @@ pub mod discovery;
 #[cfg(feature = "fetch")]
 pub mod fetch;
 pub mod net;
+pub mod pair;
 pub mod relay_codec;
 pub mod release;
+pub mod screen;
 pub mod ssh;
 pub mod sweep;
 pub mod third_party;

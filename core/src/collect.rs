@@ -114,9 +114,21 @@ pub fn sections(unit: &Profile) -> Vec<Section> {
             15,
         ),
         section("shared memory", "ls -l /dev/shmem".into(), 16 * 1024, 15),
+        // Whether the manager uses the car screen (screen.rs), read only.
+        section(
+            "car screen",
+            crate::screen::command(crate::screen::Request::Status),
+            1024,
+            15,
+        ),
     ];
-    // No capture shim on a unit without one.
-    all.retain(|section| unit.capture || section.name != "capture shim");
+    // No capture shim on a unit without one; the car screen switch is the
+    // original NBT's.
+    all.retain(|section| match section.name {
+        "capture shim" => unit.capture,
+        "car screen" => !unit.capture,
+        _ => true,
+    });
     all
 }
 
@@ -197,6 +209,12 @@ mod tests {
         }
         let original = sections(&ORIGINAL_NBT);
         assert!(!original.iter().any(|s| s.name == "capture shim"));
+        assert!(
+            original
+                .iter()
+                .any(|s| s.name == "car screen" && s.command.ends_with(" --display-status"))
+        );
+        assert!(!sections(&EVO).iter().any(|s| s.name == "car screen"));
         let hmi = original.iter().find(|s| s.name == "HMI plugins").unwrap();
         assert!(
             hmi.command

@@ -12,6 +12,62 @@ function displayUsable(stdout) {
   const windows = configs && / window=(\d+)(?: |$)/.exec(configs);
   return !!windows && Number(windows[1]) > 0 && lines.includes('RESULT OK');
 }
+// The car screen setting (original NBT), as core/src/screen.rs: each verb prints the state that
+// holds after it, one line; the change applies from the manager's next start.
+const SCREEN_VERBS = { screenStatus: '--display-status', screenOn: '--display-enable', screenOff: '--display-disable', screenRetry: '--display-retry' };
+const SCREEN_DONE = {
+  screenOn: 'Car screen turned on: NBT Manager uses it from its next start. Restarting the head unit applies it now.',
+  screenOff: 'Car screen turned off: NBT Manager runs without it from its next start. Restarting the head unit applies it now.',
+  screenRetry: 'NBT Manager tries the car screen again at its next start. Restarting the head unit applies it now.',
+};
+// `DISPLAY on|off|trying <v>|failed <v>: <reason>` as {state, version?, reason?}, or null.
+function screenState(stdout) {
+  const line = stdout.split('\n').map(l => l.replace(/\r$/, '')).find(l => l.startsWith('DISPLAY '));
+  if (!line) return null;
+  const rest = line.slice(8), space = rest.indexOf(' ');
+  const [word, more] = space < 0 ? [rest, ''] : [rest.slice(0, space), rest.slice(space + 1)];
+  const text = (value, max) => [...value].filter(ch => !/[\u0000-\u001f\u007f-\u009f]/.test(ch)).slice(0, max).join('').trim();
+  if (word === 'on' && !more) return { state: 'on' };
+  if (word === 'off' && !more) return { state: 'off' };
+  if (word === 'trying' && more) return { state: 'trying', version: text(more, 48) };
+  if (word !== 'failed') return null;
+  const colon = more.indexOf(': ');
+  return colon < 0 ? { state: 'failed', version: text(more, 48), reason: '' }
+    : { state: 'failed', version: text(more.slice(0, colon), 48), reason: text(more.slice(colon + 2), 160) };
+}
+function describeScreen(s) {
+  if (s.state === 'on') return 'Car screen: on. NBT Manager uses it.';
+  if (s.state === 'off') return 'Car screen: off (turned off here). NBT Manager runs without it.';
+  if (s.state === 'trying') return `Car screen: being opened by NBT Manager ${s.version}.`;
+  return `Car screen: failed with NBT Manager ${s.version}${s.reason ? ': ' : ''}${s.reason}. NBT Manager runs without it.`;
+}
+// Reads or switches the car screen setting and emits {type:'carScreen', state: 'on'|'off'|'trying'|
+// 'failed', version?, reason?, text}; a switch also emits restartNeeded (it applies when the manager
+// starts again). `connecting`: the read-only look after Connect, silent when it finds nothing.
+async function carScreen(c, command, name, connecting = false) {
+  if (!connecting) c.phase(0, 1, 'Car screen setting');
+  const r = await c.execute(command, '', '', 1024, 30);
+  const state = r.exit === 0 && !r.signal ? screenState(r.stdout) : null;
+  if (state) {
+    const text = describeScreen(state);
+    c.note(text);
+    if (SCREEN_DONE[name]) { c.note(SCREEN_DONE[name]); c.emit({ type: 'restartNeeded' }); }
+    c.emit({ type: 'carScreen', ...state, text });
+    return;
+  }
+  if (connecting) return;
+  c.note(r.exit === 4 ? 'NBT Manager is not installed on this head unit.'
+    : r.exit === 2 && !r.stdout ? 'The NBT Manager on this head unit has no car screen switch yet: Update it, then try again.'
+    : r.stdout.startsWith('DISPLAY error') ? 'The head unit could not save the car screen setting; the details have its error.'
+    : 'The car screen setting was not read; the details have the head unit\'s answer.');
+  throw failure();
+}
+// The car screen setting after Connect (original NBT): read only.
+async function checkScreen(c) {
+  const command = toolCommands(c.unit).screenStatus;
+  if (!command) return;
+  try { await carScreen(c, command, 'screenStatus', true); } catch { /* the details have it */ }
+}
 // The commands of the plain tools on `unit`, as core/src/bench.rs; a tool the unit lacks is absent.
 function toolCommands(unit) {
   const plugins = pluginsOf(unit);
@@ -38,6 +94,7 @@ function toolCommands(unit) {
     commands.displayTest = `test -x ${LAUNCHER} || exit 4; ${LAUNCHER} --display-probe`;
     commands.displayPicture = `${commands.displayTest} ${DISPLAY_PICTURE}`;
     commands.displaySeen = null;
+    for (const [name, verb] of Object.entries(SCREEN_VERBS)) commands[name] = `test -x ${LAUNCHER} || exit 4; ${LAUNCHER} ${verb}`;
   }
   return commands;
 }
@@ -57,12 +114,13 @@ async function runTool(c, name, text) {
   if (name === 'cleanThirdParty') return cleanThirdParty(c, text);
   const commands = toolCommands(unit);
   if (!Object.prototype.hasOwnProperty.call(commands, name)) {
-    if (['shimOn', 'shimOff', 'displayTest', 'displayPicture', 'displaySeen'].includes(name)) c.note(`This tool is not available on the ${unit.name}.`);
+    if (['shimOn', 'shimOff', 'displayTest', 'displayPicture', 'displaySeen', ...Object.keys(SCREEN_VERBS)].includes(name)) c.note(`This tool is not available on the ${unit.name}.`);
     throw failure();
   }
   const command = commands[name];
   if (name === 'displayTest' || name === 'displayPicture') return displayTest(c, command, name === 'displayPicture');
   if (name === 'displaySeen') return displaySeen(c, text);
+  if (Object.prototype.hasOwnProperty.call(SCREEN_VERBS, name)) return carScreen(c, command, name);
   if (name === 'writeConfig' && (typeof text !== 'string' || text.length > 1024
     || !text.startsWith('NBTCTL1\n') || !text.endsWith('\n') || /[^\x20-\x7e\n]/.test(text))) throw failure();
   const log = name === 'fetchLog' || name === 'fetchSystemLog';

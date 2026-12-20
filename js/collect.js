@@ -15,8 +15,9 @@ function collection(unit) {
     ['manager files', `ls -ld /var ${VAR_OPT}; ls -lR ${MANAGER} ${ROOT}/state ${ROOT}/apps`, 131072, 30],
     ['HMI plugins', `ls -ld ${unit.hmi} ${plugins}; if test -d ${plugins}; then ls -la ${plugins}/; fi; for d in NbtManager .NbtManager.setup .NbtManager.old; do if test -d ${plugins}/$d; then echo "--- $d"; ls -la ${plugins}/$d/; fi; done; if test -d ${other}; then echo "--- ${scope} Plugins"; ls -la ${other}/; fi; for p in ${OPT_AA} ${VAR_AA} ${VAR_NBTAPP}; do if test -e $p || test -L $p; then ls -ld $p; fi; done; exit 0`, 32768, 15],
     ['shared memory', 'ls -l /dev/shmem', 16384, 15],
+    ['car screen', `test -x ${LAUNCHER} || exit 4; ${LAUNCHER} --display-status`, 1024, 15],
   ];
-  return all.filter(([name]) => unit.capture || name !== 'capture shim');
+  return all.filter(([name]) => name === 'capture shim' ? unit.capture : name === 'car screen' ? !unit.capture : true);
 }
 async function collect(c) {
   const sections = collection(c.unit);

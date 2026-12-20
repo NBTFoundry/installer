@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 mod licenses;
+mod pairing;
 mod terminal;
 
 use nbt_installer_core::{
     DEFAULT_HOST, DEFAULT_PASSWORD, DEFAULT_PORT, DEFAULT_USER, activation, bench, bundle, coding,
-    fetch, ssh, third_party, unit,
+    fetch, pair, screen, ssh, third_party, unit,
 };
 
 use eframe::egui::{self, FontId, RichText};
@@ -100,6 +101,10 @@ struct App {
     /// The display test's next question (the test picture, then what was
     /// seen), asked once its run has finished.
     display_next: Option<bench::DisplayNext>,
+    /// The Pair a phone window (original NBT), open until closed.
+    pairing: Option<pairing::View>,
+    /// Whether NBT Manager uses the car screen (original NBT), as last read.
+    car_screen: Option<screen::State>,
     /// With the debug log on, every line is also written here.
     log_file: Option<std::fs::File>,
     started: std::time::Instant,
@@ -166,6 +171,8 @@ impl Default for App {
             pending_install_after_cleanup: false,
             restart_prompt: false,
             display_next: None,
+            pairing: None,
+            car_screen: None,
             log_file: None,
             started: std::time::Instant::now(),
         }
@@ -772,6 +779,25 @@ impl App {
                 }
                 ssh::Event::RestartNeeded => self.restart_prompt = true,
                 ssh::Event::Display(next) => self.display_next = Some(next),
+                // The Wi-Fi code in a step stays in the pairing window.
+                ssh::Event::Pairing(step) => {
+                    if let Some(view) = &mut self.pairing {
+                        view.step(step);
+                    }
+                }
+                ssh::Event::PairingFinished { ok, message } => {
+                    self.phase = None;
+                    self.updating = false;
+                    self.log(if ok {
+                        message.clone()
+                    } else {
+                        format!("Failed: {message}")
+                    });
+                    self.pairing
+                        .get_or_insert_with(pairing::View::default)
+                        .finished(ok, message);
+                }
+                ssh::Event::CarScreen(state) => self.car_screen = Some(state),
                 ssh::Event::Coding(status) => self.coding = status,
                 ssh::Event::ThirdParty(status) => self.third_party = status,
                 ssh::Event::BenchFinished { ok, message } => {
@@ -812,6 +838,8 @@ impl App {
                     self.activation_confirmation = None;
                     self.restart_prompt = false;
                     self.display_next = None;
+                    self.pairing = None;
+                    self.car_screen = None;
                     self.coding = coding::Status::default();
                     self.confirm_coding = None;
                     self.confirm_checked = false;
@@ -937,6 +965,18 @@ impl eframe::App for App {
                         .is_ok()
                 {
                     self.start_transfer();
+                }
+                if let Some(car) = self.car
+                    && pair::available(car)
+                    && ui
+                        .add_enabled(
+                            self.connected && self.target && self.pairing.is_none(),
+                            egui::Button::new("Pair a phone…"),
+                        )
+                        .on_hover_text("Pairs a phone with NBT Manager from here, over the head unit's Wi-Fi or an Android phone's USB cable, for when the car screen does not show NBT Manager.")
+                        .clicked()
+                {
+                    self.pairing = Some(pairing::View::default());
                 }
                 if self.receiver.is_some() && !self.connected {
                     ui.spinner();
@@ -1186,6 +1226,40 @@ impl eframe::App for App {
                             }
                         });
                     }
+                    if bench::command(&bench::Action::CarScreen(screen::Request::Status), car).is_some() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(self.car_screen.as_ref().map_or_else(
+                                || "Car screen: not read.".to_owned(),
+                                screen::State::describe,
+                            ));
+                            let (on, off, retry) = match &self.car_screen {
+                                Some(screen::State::On | screen::State::Trying(_)) => (false, true, false),
+                                Some(screen::State::Off) => (true, false, false),
+                                Some(screen::State::Failed { .. }) => (false, true, true),
+                                None => (false, false, false),
+                            };
+                            if self.car_screen.is_none()
+                                && ui.button("Read").on_hover_text("Reads whether NBT Manager uses the car screen. Reads only.").clicked()
+                            {
+                                self.bench(bench::Action::CarScreen(screen::Request::Status));
+                            }
+                            if retry
+                                && ui.button("Try again").on_hover_text("NBT Manager tries the car screen again at its next start.").clicked()
+                            {
+                                self.bench(bench::Action::CarScreen(screen::Request::Retry));
+                            }
+                            if on
+                                && ui.button("Turn on").on_hover_text("NBT Manager uses the car screen from its next start.").clicked()
+                            {
+                                self.bench(bench::Action::CarScreen(screen::Request::On));
+                            }
+                            if off
+                                && ui.button("Turn off").on_hover_text("NBT Manager runs without the car screen from its next start; the phone app, installs and applications keep working. Turn on undoes it.").clicked()
+                            {
+                                self.bench(bench::Action::CarScreen(screen::Request::Off));
+                            }
+                        });
+                    }
                     if car.capture {
                         ui.horizontal_wrapped(|ui| {
                             if ui
@@ -1300,7 +1374,7 @@ impl eframe::App for App {
                 ui.set_max_width(360.0);
                 ui.heading("Restart the head unit?");
                 ui.add_space(4.0);
-                ui.label("The whole head unit restarts, as when the car is switched off and on: the screen goes dark, SSH switches off and the installer disconnects. iDrive loads NBT Manager's new entry, and applies new coding, only after a restart. Switching the car off and on does the same.");
+                ui.label("The whole head unit restarts, as when the car is switched off and on: the screen goes dark, SSH switches off and the installer disconnects. iDrive loads NBT Manager's new entry, and applies new coding, only after a restart; NBT Manager takes a new car screen setting when it starts again. Switching the car off and on does the same.");
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui.button("Later").clicked() { restart = Some(false); }
@@ -1366,6 +1440,31 @@ impl eframe::App for App {
                 {
                     self.bench(action);
                 }
+            }
+        }
+        if let Some(view) = &mut self.pairing {
+            let idle = self.connected && self.target && !self.updating;
+            match view.show(ui.ctx(), idle) {
+                Some(pairing::Action::Start(method)) => {
+                    if let Some(commands) = &self.commands
+                        && commands.send(ssh::Command::Pair { method }).is_ok()
+                    {
+                        view.started();
+                        self.start_transfer();
+                    }
+                }
+                Some(pairing::Action::Answer { id, yes }) => {
+                    if let Some(commands) = &self.commands {
+                        let _ = commands.send(ssh::Command::PairAnswer { id, yes });
+                    }
+                }
+                Some(pairing::Action::Stop) => {
+                    if let Some(commands) = &self.commands {
+                        let _ = commands.send(ssh::Command::PairStop);
+                    }
+                }
+                Some(pairing::Action::Close) => self.pairing = None,
+                None => {}
             }
         }
         if !coding::writes() {
@@ -1885,6 +1984,48 @@ mod tests {
             .unwrap();
         app.poll();
         assert!(!app.restart_prompt && app.display_next.is_none());
+    }
+
+    #[test]
+    fn pairing_and_car_screen_reach_their_places_and_the_key_stays_out_of_the_log() {
+        let mut app = App::default();
+        // Details shown, as with the debug log on (without its file).
+        app.debug = true;
+        let (send, receive) = mpsc::channel();
+        app.receiver = Some(receive);
+        app.connected = true;
+        app.target = true;
+        app.car = Some(&unit::ORIGINAL_NBT);
+        send.send(ssh::Event::CarScreen(screen::State::Off))
+            .unwrap();
+        app.poll();
+        assert_eq!(app.car_screen, Some(screen::State::Off));
+        app.pairing = Some(pairing::View::default());
+        app.updating = true;
+        let pair::Line::Code(code) = pair::parse("QR WIFI:T:WPA;S:car;P:car-secret-key;;") else {
+            panic!("a code");
+        };
+        send.send(ssh::Event::Pairing(pair::Step::Code(code)))
+            .unwrap();
+        send.send(ssh::Event::Detail("Pairing: answer delivered.".into()))
+            .unwrap();
+        send.send(ssh::Event::PairingFinished {
+            ok: true,
+            message: "Paired with Pixel.".into(),
+        })
+        .unwrap();
+        app.poll();
+        assert!(!app.updating && app.pairing.is_some());
+        let log = app.log_text();
+        assert!(
+            log.contains("Paired with Pixel.") && !log.contains("secret"),
+            "{log}"
+        );
+        // Disconnecting closes the window and forgets the state.
+        send.send(ssh::Event::Finished("SSH connection closed."))
+            .unwrap();
+        app.poll();
+        assert!(app.pairing.is_none() && app.car_screen.is_none());
     }
 
     #[test]

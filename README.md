@@ -204,6 +204,34 @@ before any change. An NBT Evo without Wi-Fi Direct
 (`/opt/conn/bin/wifidir_app`; the early software family) gets a note: the phone
 app cannot connect to NBT Manager there.
 
+### Pair a phone
+
+On the original NBT, **Pair a phone…** (next to Update) pairs without the car
+screen (`core/src/pair.rs`, `core/src/ssh_pair.rs`, `src/pairing.rs`):
+
+- Wi-Fi (iDrive's Wi-Fi access point on) or USB cable (Android).
+- Runs the launcher's `--pair-phone wifi|usb --timeout 120` (manager
+  `docs/original-nbt.md`); its lines drive the window: the Wi-Fi code as a QR
+  code with the network name and key, seconds left, the USB phone, a phone's
+  request (name, six-digit code) with Yes and No.
+- The answer is a second command, `--pair-phone-answer <id> yes|no`; Stop
+  sends SIGTERM to the first (`RESULT STOPPED`).
+- The result says what to do: Wi-Fi off, USB only, busy, Update the manager.
+- The Wi-Fi code holds the car's Wi-Fi key: it stays in the window. No
+  output of `--pair-phone` is kept, logged, put in Collect everything or in an
+  error text.
+- The phone app's installer core has no pairing (its commands return only at
+  their end, and their output goes to the details).
+
+### Car screen
+
+Test tools, original NBT: whether NBT Manager uses the car screen, read after
+Connect (`--display-status`) and kept in Collect everything. **Turn off**
+(`--display-disable`, wins over everything), **Turn on** (`--display-enable`),
+**Try again** after a failure (`--display-retry`; off stays off). A change
+applies at the manager's next start: the installer offers to restart the head
+unit (`core/src/screen.rs`).
+
 ## Coding for apps
 
 iDrive loads the plugin only on a head unit coded for apps: HU_NBT
@@ -252,8 +280,8 @@ when a car run proves a write that survives a restart (manager
   standard error and exit status: `uname -a` and `mount`, the debug log,
   `sloginfo`, each application's log (`state/<app>/output.log.1` and
   `output.log`), `audioconn -l`, `pidin arg`, the process manager's overview, the
-  capture shim's state and files, and `ls -lR` of the manager's folders and
-  `/dev/shmem`. A section that fails or times out is noted and the others still
+  capture shim's state and files, `ls -lR` of the manager's folders and
+  `/dev/shmem`, and on the original NBT the car screen setting. A section that fails or times out is noted and the others still
   run (`core/src/collect.rs`). Read a report before sharing it: the system log can
   hold phone names and Bluetooth or Wi-Fi addresses, and `pidin arg` the head
   unit's MAC address.
@@ -274,6 +302,8 @@ when a car run proves a write that survives a restart (manager
   restarts): `--window --show --hold 3 --gradient 5`, red then a moving
   gradient, about 10 s. Then it asks what was seen (Yes, Only red, No).
   Collect everything adds the session's runs and the answer.
+- **Car screen** (original NBT): its state, with Turn off, Turn on or Try
+  again ([Car screen](#car-screen)).
 - **Shim on / Shim off** (NBT Evo): the capture shim.
 - **Controller settings:** edit and write `manager/controller.conf` (prefilled
   with the documented defaults, `core/assets/controller.conf.example`), or remove
@@ -460,7 +490,10 @@ JavaScript package built from `js/` and attached to full installer releases.
 See [the implementation plan](docs/downloadable-core-plan.md) for the interface
 and rollout requirements. `program.platforms` lists the units a core installs
 on; the host passes the target event's platform to `connected(platform)` (none:
-NBT Evo). `js/actions.test.mjs` checks the core's units against
+NBT Evo). On the original NBT, `connected` reads the car screen setting and the
+tools `screenStatus`, `screenOn`, `screenOff` and `screenRetry` change it; each
+emits `{type: 'carScreen', state: 'on'|'off'|'trying'|'failed', version?,
+reason?, text}`, a change also `restartNeeded`. `js/actions.test.mjs` checks the core's units against
 `core/src/unit.rs`.
 
 ```sh

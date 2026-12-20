@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
+#[path = "ssh_pair.rs"]
+mod pairing;
 #[path = "ssh_reconnect.rs"]
 mod reconnect;
 #[path = "ssh_transport.rs"]
@@ -6,7 +8,7 @@ mod transport;
 pub use transport::Output;
 use transport::{Counted, Link, execute, execute_streaming, printable};
 
-use crate::{activation, bench, coding, discovery, sweep, third_party, unit};
+use crate::{activation, bench, coding, discovery, pair, screen, sweep, third_party, unit};
 use rand::TryRng;
 use russh::{
     ChannelMsg, Preferred, client,
@@ -60,6 +62,18 @@ pub enum Event {
     /// The display test's next question for the user (offer the test
     /// picture, or ask what was seen); sent before its `BenchFinished`.
     Display(bench::DisplayNext),
+    /// Pairing a phone (original NBT, `Command::Pair`): what the pairing
+    /// window shows while it runs. The Wi-Fi code holds the car's Wi-Fi key:
+    /// shown there, never logged.
+    Pairing(pair::Step),
+    /// The pairing ended: whether the phone is paired, and what to do.
+    PairingFinished {
+        ok: bool,
+        message: String,
+    },
+    /// Whether NBT Manager uses the car screen (original NBT), read after
+    /// Connect and after each Car screen tool.
+    CarScreen(screen::State),
     Target(bool),
     Progress {
         sent: usize,
@@ -131,6 +145,19 @@ pub enum Command {
         action: bench::Action,
         test_app: Option<TestApp>,
     },
+    /// Pairs a phone (original NBT, pair.rs) until the launcher's `RESULT`,
+    /// then `PairingFinished`. Meanwhile the session takes the answer, the
+    /// stop and Disconnect, and refuses other operations.
+    Pair {
+        method: pair::Method,
+    },
+    /// Answers the request `id` of the pairing under way.
+    PairAnswer {
+        id: String,
+        yes: bool,
+    },
+    /// Ends the pairing under way (`RESULT STOPPED`).
+    PairStop,
 }
 
 /// A bounded command from a verified action program. Bulk inputs stay in Rust.
@@ -1938,6 +1965,9 @@ async fn run_bench(
         bench::Action::DisplaySeen(_) if !display.seen => {
             return (false, "Show the test picture first.".into());
         }
+        bench::Action::CarScreen(request) => {
+            return run_car_screen(link, unit, request, events).await;
+        }
         bench::Action::DisplaySeen(seen) => {
             display.seen = false;
             display
@@ -2105,6 +2135,53 @@ async fn run_display_test(
                 .into(),
         ),
         exit => (false, bench::failure(&action, exit, &output.stderr).into()),
+    }
+}
+
+/* Reads or switches the car screen setting (original NBT, screen.rs): the
+ * launcher prints the state that holds afterwards, sent as `CarScreen`. */
+async fn run_car_screen(
+    link: &Link,
+    unit: &'static unit::Profile,
+    request: screen::Request,
+    events: &mpsc::Sender<Event>,
+) -> (bool, String) {
+    let action = bench::Action::CarScreen(request);
+    let Some(command) = bench::command(&action, unit) else {
+        return (false, unavailable(unit));
+    };
+    phase(events, 0, 1, "Car screen setting", 0);
+    match read_car_screen(link, &command, events).await {
+        Ok(state) => {
+            let message = if request == screen::Request::Status {
+                state.describe()
+            } else {
+                let _ = events.send(Event::Note(state.describe()));
+                // It applies when the manager starts again: offer the restart.
+                let _ = events.send(Event::RestartNeeded);
+                bench::done(&action, 0)
+            };
+            let _ = events.send(Event::CarScreen(state));
+            (true, message)
+        }
+        Err(error) => (false, error),
+    }
+}
+
+/// Runs a car screen command: the state it reports.
+async fn read_car_screen(
+    link: &Link,
+    command: &str,
+    events: &mpsc::Sender<Event>,
+) -> Result<screen::State, String> {
+    let _ = events.send(Event::Detail(format!("Running: {command}")));
+    let output = execute(link, command, &[], 1024, 30, |_| {})
+        .await
+        .map_err(|error| format!("The car screen setting was not reached: {error}"))?;
+    let _ = events.send(Event::Detail(format!("Car screen: {}", output.describe())));
+    match screen::parse(&output.stdout) {
+        Some(state) if output.exit == Some(0) => Ok(state),
+        _ => Err(screen::failure(output.exit, &output.stdout)),
     }
 }
 
@@ -2663,6 +2740,20 @@ async fn run<const ACTIONS: bool>(
     {
         // Installed-but-not-loaded means the head unit is not coded for apps.
         coding_check(&link, unit, &events).await;
+        // Whether the manager uses the car screen (original NBT), read-only.
+        if let Some(command) =
+            bench::command(&bench::Action::CarScreen(screen::Request::Status), unit)
+        {
+            match read_car_screen(&link, &command, &events).await {
+                Ok(state) => {
+                    let _ = events.send(Event::Note(state.describe()));
+                    let _ = events.send(Event::CarScreen(state));
+                }
+                Err(error) => {
+                    let _ = events.send(Event::Detail(error));
+                }
+            }
+        }
         if unit == &unit::EVO {
             third_party_check(&link, &events, true).await;
         } else {
@@ -2752,6 +2843,27 @@ async fn run<const ACTIONS: bool>(
                         .await;
                         return "Disconnected while iDrive restarts, which also switches SSH off. Once iDrive is back, press Connect: the installer offers to enable SSH again.";
                     }
+                }
+                Some(Command::Pair { method }) if !ACTIONS => {
+                    let ended = match unit {
+                        Some(unit) if pair::available(unit) => {
+                            pairing::run(&link, method, &mut commands, &events).await
+                        }
+                        Some(unit) => pairing::Ended { ok: false, message: unavailable(unit), leave: false },
+                        None => pairing::Ended {
+                            ok: false,
+                            message: "The head unit was not recognised.".into(),
+                            leave: false,
+                        },
+                    };
+                    let _ = events.send(Event::PairingFinished { ok: ended.ok, message: ended.message });
+                    if ended.leave {
+                        break;
+                    }
+                }
+                // An answer or a stop that came after its pairing ended.
+                Some(Command::PairAnswer { .. } | Command::PairStop) => {
+                    let _ = events.send(Event::Detail("No pairing is under way.".into()));
                 }
                 _ => break,
             },
@@ -2901,6 +3013,10 @@ mod tests {
         legacy_gex: bool,
         /// The remount command ran.
         remounted: bool,
+        /// The car screen was turned off (original NBT, 13).
+        screen_off: bool,
+        /// The pairing under way takes its answer or stop here.
+        pairing: Option<async_mpsc::UnboundedSender<&'static str>>,
     }
 
     impl server::Server for TestServer {
@@ -3100,6 +3216,103 @@ mod tests {
                     || command == third_party::INSPECT_COMMAND.as_bytes())
             {
                 session.channel_failure(channel)?;
+                return Ok(());
+            }
+            // The launcher's car screen switch (original NBT, 13).
+            if self.response == 13
+                && command.windows(10).any(|part| part == b"--display-")
+                && !command.windows(15).any(|part| part == b"--display-probe")
+            {
+                use crate::screen::{Request, command as screen};
+                let request = [Request::Status, Request::On, Request::Off, Request::Retry]
+                    .into_iter()
+                    .find(|request| screen(*request).as_bytes() == command)
+                    .expect("a car screen command");
+                match request {
+                    Request::On => self.screen_off = false,
+                    Request::Off => self.screen_off = true,
+                    Request::Status | Request::Retry => {}
+                }
+                session.channel_success(channel)?;
+                session.data(
+                    channel,
+                    if self.screen_off {
+                        b"DISPLAY off\n".to_vec()
+                    } else {
+                        b"DISPLAY on\n".to_vec()
+                    },
+                )?;
+                session.exit_status_request(channel, 0)?;
+                session.eof(channel)?;
+                session.close(channel)?;
+                return Ok(());
+            }
+            // The launcher's pairing (original NBT, 13): Wi-Fi shows its code
+            // and a phone's request, then ends as the answer or the stop
+            // (`stop`) says; USB finds its cable busy.
+            if self.response == 13 && command.windows(13).any(|part| part == b"--pair-phone ") {
+                let wifi =
+                    command == pair::start_command(pair::Method::Wifi, pair::SECONDS).as_bytes();
+                assert!(
+                    wifi || command
+                        == pair::start_command(pair::Method::Usb, pair::SECONDS).as_bytes()
+                );
+                session.channel_success(channel)?;
+                if !wifi {
+                    session.data(channel, b"PAIR_PID 4711\nPAIR_PHONE 1 method=usb timeout=120\nRESULT BUSY usb-busy\n".to_vec())?;
+                    session.exit_status_request(channel, 3)?;
+                    session.eof(channel)?;
+                    session.close(channel)?;
+                    return Ok(());
+                }
+                session.data(
+                    channel,
+                    b"PAIR_PID 4711\nPAIR_PHONE 1 method=wifi timeout=120\nLISTENING 192.168.2.1:7333\nQR WIFI:T:WPA;S:NBT car;P:car-secret-key;;\nWAITING 120\nPROPOSAL 9f00 123456 Pixel 8\n".to_vec(),
+                )?;
+                let (send, mut receive) = async_mpsc::unbounded_channel();
+                self.pairing = Some(send);
+                let handle = session.handle();
+                tokio::spawn(async move {
+                    let (line, exit): (&[u8], u32) = match receive.recv().await {
+                        Some("9f00 yes") => (b"RESULT PAIRED Pixel 8\n", 0),
+                        Some("9f00 no") => (b"RESULT REFUSED declined\n", 1),
+                        _ => (b"RESULT STOPPED\n", 1),
+                    };
+                    let _ = handle.data(channel, line.to_vec()).await;
+                    let _ = handle.exit_status_request(channel, exit).await;
+                    let _ = handle.eof(channel).await;
+                    let _ = handle.close(channel).await;
+                });
+                return Ok(());
+            }
+            if self.response == 13
+                && (command
+                    .windows(20)
+                    .any(|part| part == b"--pair-phone-answer ")
+                    || command == pair::stop_command(4711).as_bytes())
+            {
+                let said = [("9f00", true, "9f00 yes"), ("9f00", false, "9f00 no")]
+                    .into_iter()
+                    .find(|(id, yes, _)| {
+                        pair::answer_command(id, *yes).unwrap().as_bytes() == command
+                    })
+                    .map_or("stop", |(_, _, said)| said);
+                let delivered = self
+                    .pairing
+                    .take()
+                    .is_some_and(|pairing| pairing.send(said).is_ok());
+                session.channel_success(channel)?;
+                session.data(
+                    channel,
+                    match (delivered, said) {
+                        (true, "stop") => b"OK\n".to_vec(),
+                        (true, _) => pair::ANSWERED.to_vec(),
+                        (false, _) => b"RESULT FAILED No such file or directory\n".to_vec(),
+                    },
+                )?;
+                session.exit_status_request(channel, if delivered { 0 } else { 1 })?;
+                session.eof(channel)?;
+                session.close(channel)?;
                 return Ok(());
             }
             // Collect everything's read-only sections (original NBT, 13): no output.
@@ -3572,6 +3785,8 @@ mod tests {
                         shell,
                         legacy_gex: false,
                         remounted: false,
+                        screen_off: false,
+                        pairing: None,
                     }
                     .run_on_socket(Arc::new(config), &listener),
                 )
@@ -4458,6 +4673,19 @@ mod tests {
             }
         };
         wait_hint(&receive, &mut notes);
+        // Then whether the manager uses the car screen.
+        loop {
+            match receive.recv_timeout(Duration::from_secs(15)).unwrap() {
+                Event::CarScreen(state) => break assert_eq!(state, screen::State::On),
+                Event::Note(text) => notes.push(text),
+                Event::Finished(message) => panic!("{message}"),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            notes.last().unwrap(),
+            "Car screen: on. NBT Manager uses it."
+        );
         let install = |unit| Command::Install {
             unit,
             launcher: b"test-launcher",
@@ -4574,6 +4802,134 @@ mod tests {
                 ),
             "{section}"
         );
+        assert!(
+            report.contains("--display-status\nDISPLAY on\n"),
+            "{report}"
+        );
+        // The car screen switch: each answer is the state that holds after it.
+        let screen_tool = |request| {
+            commands
+                .send(Command::Bench {
+                    action: bench::Action::CarScreen(request),
+                    test_app: None,
+                })
+                .unwrap();
+            let mut state = None;
+            loop {
+                match receive.recv_timeout(Duration::from_secs(15)).unwrap() {
+                    Event::CarScreen(read) => state = Some(read),
+                    Event::BenchFinished { ok, message } => break (ok, message, state),
+                    Event::Finished(message) => panic!("{message}"),
+                    _ => {}
+                }
+            }
+        };
+        let (ok, message, state) = screen_tool(screen::Request::Off);
+        assert!(
+            ok && message.starts_with("Car screen turned off"),
+            "{message}"
+        );
+        assert_eq!(state, Some(screen::State::Off));
+        // Trying again after a failure leaves off as it is.
+        for request in [screen::Request::Retry, screen::Request::Status] {
+            assert_eq!(screen_tool(request).2, Some(screen::State::Off));
+        }
+        let (ok, message, state) = screen_tool(screen::Request::On);
+        assert!(
+            ok && message.starts_with("Car screen turned on"),
+            "{message}"
+        );
+        assert_eq!(state, Some(screen::State::On));
+        // Pairing a phone: the steps for the window, the answer as a second
+        // command, and the Wi-Fi key never in a note or a detail.
+        let pairing = |method, answer: Option<bool>| {
+            commands.send(Command::Pair { method }).unwrap();
+            let (mut texts, mut steps) = (Vec::new(), Vec::new());
+            loop {
+                match receive.recv_timeout(Duration::from_secs(15)).unwrap() {
+                    Event::Note(text) | Event::Detail(text) => texts.push(text),
+                    Event::Pairing(step) => {
+                        if let pair::Step::Proposal { id, .. } = &step {
+                            commands
+                                .send(match answer {
+                                    Some(yes) => Command::PairAnswer {
+                                        id: id.clone(),
+                                        yes,
+                                    },
+                                    None => Command::PairStop,
+                                })
+                                .unwrap();
+                        }
+                        steps.push(step);
+                    }
+                    Event::PairingFinished { ok, message } => break (ok, message, steps, texts),
+                    Event::Finished(message) => panic!("{message}"),
+                    _ => {}
+                }
+            }
+        };
+        let (ok, message, steps, texts) = pairing(pair::Method::Wifi, Some(true));
+        assert!(ok, "{message}");
+        assert_eq!(
+            message,
+            "Paired with Pixel 8. The NBT Manager phone app connects from now on."
+        );
+        let [
+            pair::Step::Started(120),
+            pair::Step::Code(code),
+            pair::Step::Waiting(120),
+            pair::Step::Proposal {
+                id,
+                code: Some(digits),
+                name,
+            },
+        ] = &steps[..]
+        else {
+            panic!("{steps:?}");
+        };
+        assert_eq!(
+            (id.as_str(), digits.as_str(), name.as_str()),
+            ("9f00", "123456", "Pixel 8")
+        );
+        let (network, key) = pair::wifi_details(code.as_str()).unwrap();
+        assert_eq!(
+            (network.as_str(), key.as_str()),
+            ("NBT car", "car-secret-key")
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "Pairing: answer delivered.")
+                && !texts
+                    .iter()
+                    .any(|text| text.contains("secret") || text.contains("WIFI:")),
+            "{texts:?}"
+        );
+        // Stopped while a phone asks: the window closes on the head unit.
+        let (ok, message, _, texts) = pairing(pair::Method::Wifi, None);
+        assert!(!ok && message == "Pairing stopped.", "{message}");
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "Running: kill 4711; echo OK"),
+            "{texts:?}"
+        );
+        let (ok, message, _, _) = pairing(pair::Method::Usb, None);
+        assert!(!ok && message.contains("unplug"), "{message}");
+        // An answer after its pairing ended keeps the session.
+        commands
+            .send(Command::PairAnswer {
+                id: "9f00".into(),
+                yes: true,
+            })
+            .unwrap();
+        loop {
+            match receive.recv_timeout(Duration::from_secs(15)).unwrap() {
+                Event::Detail(text) if text == "No pairing is under way." => break,
+                Event::Finished(message) => panic!("{message}"),
+                _ => {}
+            }
+        }
         // No capture shim on the original NBT, nor the NBT Evo test application.
         for action in [bench::Action::Shim(true), bench::Action::ProvisionTestApp] {
             commands
@@ -5213,6 +5569,8 @@ done
                         shell: None,
                         legacy_gex: true,
                         remounted: false,
+                        screen_off: false,
+                        pairing: None,
                     }
                     .run_on_socket(Arc::new(config), &listener),
                 )

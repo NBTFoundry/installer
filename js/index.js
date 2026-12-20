@@ -12,6 +12,7 @@ return {
         c.display = null; c.displayPicture = false; c.displaySeen = false;
         if (!c.unit) { c.note('This installer does not know this head unit: update the app.'); return; }
         await checkCoding(c);
+        await checkScreen(c);
         if (c.unit === EVO && host.thirdPartyEvents) await checkThirdParty(c);
       },
       async install(file) {

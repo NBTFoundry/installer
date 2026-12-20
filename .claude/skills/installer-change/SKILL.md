@@ -41,6 +41,10 @@ Rules:
   older installers: say so to the user before adding one.
 - **Never reboot the head unit on its own**, never log passwords, never
   remove anything outside NBT Manager's own folders.
+- **Pairing** (`core/src/ssh_pair.rs`): `--pair-phone`'s `QR` line holds the
+  car's Wi-Fi key. Keep none of its output (`max_stdout` 0), send the code
+  only as `pair::Step::Code` to the window, never in a note, detail, report
+  or error (`WifiCode` prints `..`); a test checks the log.
 - **Coding** (`core/src/coding.rs`): read only. Writing is off
   (`coding::WRITES`, `js/coding.js` `CODING_WRITES`, the phone's
   `CODING_WRITES`): `setc` + `store` left a Supra's coding faulty after the

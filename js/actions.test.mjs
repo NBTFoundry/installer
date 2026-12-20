@@ -426,7 +426,10 @@ test('the original NBT: no coding read, the hint unless the plugin loads, no thi
   assert.deepEqual(f.events.find(e => e.type === 'coding'),
     { type: 'coding', known: false, coded: false, codable: false, restorable: false, changed: false, dismissible: false });
   assert(f.events.some(e => e.type === 'message' && e.text.startsWith('On the original NBT, iDrive shows App Manager only when')));
-  assert.deepEqual(f.calls.map(c => c.command), ['/var/opt/nbt-manager/manager/nbt-manager-launcher --plugin-status']);
+  // The coding hint's plugin status, then the car screen setting (no answer here: nothing said).
+  assert.deepEqual(f.calls.map(c => c.command), ['/var/opt/nbt-manager/manager/nbt-manager-launcher --plugin-status',
+    'test -x /var/opt/nbt-manager/manager/nbt-manager-launcher || exit 4; /var/opt/nbt-manager/manager/nbt-manager-launcher --display-status']);
+  assert(!f.events.some(e => e.type === 'carScreen'));
   assert(!f.events.some(e => e.type === 'thirdParty'));
   const loaded = fixture(original(() => ''));
   await loaded.actions.connected(X86);
@@ -437,6 +440,62 @@ test('the original NBT: no coding read, the hint unless the plugin loads, no thi
   await unknown.actions.install(null);
   assert.equal(unknown.calls.length, 0);
   assert.deepEqual(unknown.events.at(-1), { type: 'installFinished', ok: false });
+});
+test('the original NBT\'s car screen: read after Connect, switched, each state emitted, a restart offered', async () => {
+  const launcher = '/var/opt/nbt-manager/manager/nbt-manager-launcher';
+  const verb = v => `test -x ${launcher} || exit 4; ${launcher} ${v}`;
+  let off = false;
+  const f = fixture(original(c => {
+    if (c === verb('--display-disable')) off = true;
+    if (c === verb('--display-enable')) off = false;
+    return c.includes('--display-') ? (off ? 'DISPLAY off\n' : 'DISPLAY on\n') : 'OK\n';
+  }));
+  await f.actions.connected(X86);
+  assert.deepEqual(f.events.filter(e => e.type === 'carScreen'), [{ type: 'carScreen', state: 'on', text: 'Car screen: on. NBT Manager uses it.' }]);
+  const OFF = { type: 'carScreen', state: 'off', text: 'Car screen: off (turned off here). NBT Manager runs without it.' };
+  // Trying again after a failure leaves off as it is.
+  for (const [tool, command, state] of [['screenOff', '--display-disable', OFF], ['screenRetry', '--display-retry', OFF],
+    ['screenOn', '--display-enable', { type: 'carScreen', state: 'on', text: 'Car screen: on. NBT Manager uses it.' }]]) {
+    await f.actions.tool(tool, null);
+    assert.equal(f.calls.at(-1).command, verb(command));
+    assert.equal(f.events.at(-1).ok, true, tool);
+    assert.deepEqual(f.events.at(-2), state, tool);
+    assert.equal(f.events.at(-3).type, 'restartNeeded', tool);
+  }
+  // A read offers no restart.
+  const restarts = f.events.filter(e => e.type === 'restartNeeded').length;
+  await f.actions.tool('screenStatus', null);
+  assert.equal(f.events.filter(e => e.type === 'restartNeeded').length, restarts);
+  assert.deepEqual(f.events.at(-3), { type: 'message', text: 'Car screen: on. NBT Manager uses it.' });
+  for (const [output, expected] of [
+    ['DISPLAY failed 0.50.0: open: eglInitialize\u001b timed out\n', { state: 'failed', version: '0.50.0', reason: 'open: eglInitialize timed out',
+      text: 'Car screen: failed with NBT Manager 0.50.0: open: eglInitialize timed out. NBT Manager runs without it.' }],
+    ['DISPLAY trying 0.50.0\r\n', { state: 'trying', version: '0.50.0', text: 'Car screen: being opened by NBT Manager 0.50.0.' }],
+    [{ exit: 1, stdout: 'DISPLAY error 30\n' }, 'could not save'],
+    [{ exit: 2 }, 'no car screen switch yet'],
+    [{ exit: 4 }, 'not installed'],
+    ['DISPLAY on extra\n', 'was not read'],
+  ]) {
+    const g = fixture(original(c => c.includes('--display-') ? output : 'OK\n'));
+    await g.actions.connected(X86);
+    await g.actions.tool('screenStatus', null);
+    if (typeof expected === 'string') {
+      assert.equal(g.events.at(-1).ok, false, expected);
+      assert(g.events.filter(e => e.type === 'message').at(-1).text.includes(expected), expected);
+      assert(!g.events.some(e => e.type === 'carScreen'), expected);
+    } else {
+      assert.equal(g.events.at(-1).ok, true);
+      assert.deepEqual(g.events.at(-2), { type: 'carScreen', ...expected });
+    }
+  }
+  // NBT Evo has none: refused, nothing sent.
+  const evo = fixture();
+  await evo.actions.connected('qnx6.5-armv7le');
+  const before = evo.calls.length;
+  await evo.actions.tool('screenOff', null);
+  assert.equal(evo.events.at(-1).ok, false);
+  assert.equal(evo.calls.length, before);
+  assert(!evo.calls.some(c => c.command && c.command.includes('--display-')));
 });
 test('the original NBT installs and updates into its writable plugin folder, without a remount', async () => {
   for (const update of [false, true]) {

@@ -109,6 +109,9 @@ pub enum Action {
     /// What the user saw of the test picture, kept with the display test for
     /// Collect everything. Nothing runs on the head unit.
     DisplaySeen(Seen),
+    /// Original NBT: reads or switches whether NBT Manager uses the car
+    /// screen (screen.rs); the launcher prints the state that holds after.
+    CarScreen(crate::screen::Request),
     /// One read-only report of what a car run needs (collect.rs): the logs
     /// (the applications' too), the audio connections, the processes and the
     /// manager's files.
@@ -233,6 +236,8 @@ pub fn command(action: &Action, unit: &Profile) -> Option<String> {
         Action::DisplayPicture => {
             format!("test -x {LAUNCHER} || exit 4; {LAUNCHER} --display-probe {DISPLAY_PICTURE}")
         }
+        Action::CarScreen(_) if unit.capture => return None,
+        Action::CarScreen(request) => crate::screen::command(*request),
         Action::ProvisionTestApp
         | Action::DisplaySeen(_)
         | Action::CollectAll
@@ -256,7 +261,8 @@ pub fn expected(action: &Action) -> &'static [u8] {
         | Action::TryShim
         | Action::Shim(_)
         | Action::DisplayTest
-        | Action::DisplayPicture => b"",
+        | Action::DisplayPicture
+        | Action::CarScreen(_) => b"",
         _ => b"OK\n",
     }
 }
@@ -386,6 +392,10 @@ pub fn done(action: &Action, bytes: usize) -> String {
         Action::DisplayTest => "Display test passed. Its lines are above and in Collect everything.".into(),
         Action::DisplayPicture => "The test picture ran and the screen went back to iDrive. Its lines are above and in Collect everything.".into(),
         Action::DisplaySeen(seen) => format!("Noted for Collect everything: you saw {}.", seen.describe()),
+        Action::CarScreen(crate::screen::Request::Status) => "Car screen setting read.".into(),
+        Action::CarScreen(crate::screen::Request::On) => "Car screen turned on: NBT Manager uses it from its next start. Restarting the head unit applies it now.".into(),
+        Action::CarScreen(crate::screen::Request::Off) => "Car screen turned off: NBT Manager runs without it from its next start. Restarting the head unit applies it now.".into(),
+        Action::CarScreen(crate::screen::Request::Retry) => "NBT Manager tries the car screen again at its next start. Restarting the head unit applies it now.".into(),
         Action::CollectAll => format!("Collected {bytes} bytes: logs (the applications' too), audio connections, processes and the manager's files."),
         Action::CodeForApps => "Coded for apps: REMOTE_HMI, A4A and A4A_REMOTE_APPS are aktiv. Restart the head unit: iDrive applies coding when it starts, then App Manager appears.".into(),
         Action::RestoreCoding => "Coding restored to the values found before the installer changed it. Restart the head unit to apply it.".into(),
@@ -499,6 +509,13 @@ mod tests {
         );
         assert!(command(&Action::DisplayPicture, &EVO).is_none());
         assert!(command(&Action::DisplaySeen(Seen::Both), &ORIGINAL_NBT).is_none());
+        let status = Action::CarScreen(crate::screen::Request::Status);
+        assert!(command(&status, &EVO).is_none());
+        assert!(
+            command(&status, &ORIGINAL_NBT)
+                .unwrap()
+                .ends_with(" --display-status")
+        );
         let usable = b"KD init 0\nCONFIGS 4 window=2 lock=2\r\nRESULT OK\n";
         assert!(display_window_usable(usable));
         for bad in [
