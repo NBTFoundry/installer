@@ -55,5 +55,6 @@ function context(host, emit) {
   }
   // `unit`: the head unit connected to, from connected(); `display`: the session's last display
   // test, for Collect everything.
-  return { host, emit, phase, note, execute, step, unit: EVO, display: null };
+  // `displayPicture`, `displaySeen`: the display test's next steps are allowed.
+  return { host, emit, phase, note, execute, step, unit: EVO, display: null, displayPicture: false, displaySeen: false };
 }

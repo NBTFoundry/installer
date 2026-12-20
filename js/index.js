@@ -9,7 +9,7 @@ return {
       // `platform`: the target event's (hosts from the original NBT's on); none means NBT Evo.
       async connected(platform) {
         c.unit = unitOf(platform);
-        c.display = null;
+        c.display = null; c.displayPicture = false; c.displaySeen = false;
         if (!c.unit) { c.note('This installer does not know this head unit: update the app.'); return; }
         await checkCoding(c);
         if (c.unit === EVO && host.thirdPartyEvents) await checkThirdParty(c);

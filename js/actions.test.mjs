@@ -468,19 +468,53 @@ test('a release for the other unit is refused before anything is sent', async ()
     assert(f.events.some(e => e.type === 'message' && /nothing was sent/.test(e.text)), car);
   }
 });
-test('the original NBT\'s tools: display test kept for Collect everything, no shim, no test application', async () => {
-  const probe = 'DISPLAY_PROBE 1 window=0 show=0 id=4752 gradient=0 timeout=10\r\nKD init 0\nRESULT OK\n';
-  const f = fixture(original(c => c.includes('--display-probe') ? probe : c.includes('echo REMOVED') ? 'REMOVED\n' : 'OK\n'));
+test('the original NBT\'s tools: display test, its test picture and what was seen, kept for Collect everything', async () => {
+  const probe = 'DISPLAY_PROBE 1 window=0 show=0 id=4752 gradient=0 timeout=10\r\nKD init 0\nCONFIGS 4 window=2 lock=2\nRESULT OK\n';
+  const shown = 'DISPLAY_PROBE 1 window=1 show=1 id=4752 gradient=5 timeout=10\nWINDOW 4752 config=3 size=1280x480 surface=1280x480\nRESULT OK\n';
+  const launcher = '/var/opt/nbt-manager/manager/nbt-manager-launcher';
+  const readOnly = `test -x ${launcher} || exit 4; ${launcher} --display-probe`;
+  const picture = readOnly + ' --window --show --hold 3 --gradient 5';
+  const f = fixture(original(c => c === picture ? shown : c === readOnly ? probe : c.includes('echo REMOVED') ? 'REMOVED\n' : 'OK\n'));
   await f.actions.connected(X86);
+  // Picture and answer only after a usable read-only run, then a picture.
+  for (const [tool, text] of [['displayPicture', null], ['displaySeen', 'yes']]) {
+    const before = f.calls.length;
+    await f.actions.tool(tool, text);
+    assert.equal(f.events.at(-1).ok, false, tool);
+    assert.equal(f.calls.length, before, tool);
+  }
   await f.actions.tool('displayTest', null);
   assert.equal(f.events.at(-1).ok, true);
+  assert.deepEqual(f.events.at(-2), { type: 'display', next: 'picture' });
   const notes = f.events.filter(e => e.type === 'message').map(e => e.text);
-  assert.deepEqual(notes.filter(t => t.startsWith('Display test:')), ['Display test: DISPLAY_PROBE 1 window=0 show=0 id=4752 gradient=0 timeout=10', 'Display test: KD init 0', 'Display test: RESULT OK']);
-  assert.equal(f.calls.at(-1).command, 'test -x /var/opt/nbt-manager/manager/nbt-manager-launcher || exit 4; /var/opt/nbt-manager/manager/nbt-manager-launcher --display-probe');
+  assert.deepEqual(notes.filter(t => t.startsWith('Display test:')),
+    ['Display test: DISPLAY_PROBE 1 window=0 show=0 id=4752 gradient=0 timeout=10', 'Display test: KD init 0', 'Display test: CONFIGS 4 window=2 lock=2', 'Display test: RESULT OK']);
+  assert.equal(f.calls.at(-1).command, readOnly);
+  await f.actions.tool('displayPicture', null);
+  assert.equal(f.calls.at(-1).command, picture);
+  assert.equal(f.events.at(-1).ok, true);
+  assert.deepEqual(f.events.at(-2), { type: 'display', next: 'seen' });
+  for (const bad of [null, 'maybe', 'constructor']) {
+    await f.actions.tool('displaySeen', bad);
+    assert.equal(f.events.at(-1).ok, false, String(bad));
+  }
+  await f.actions.tool('displaySeen', 'red');
+  assert.equal(f.events.at(-1).ok, true);
+  assert.equal(f.events.filter(e => e.type === 'message').at(-1).text, 'Noted for Collect everything: you saw only the red screen.');
+  // Asked once per picture.
+  await f.actions.tool('displaySeen', 'yes');
+  assert.equal(f.events.at(-1).ok, false);
   let saved;
   f.host.saveLog = async (kind, text) => { saved = text; return { type: 'log', kind, uri: 'file://log', size: text.length }; };
   await f.actions.tool('collectAll', null);
-  assert(saved.endsWith('\n===== display test (last run this session) =====\n' + probe + '----- exit 0 -----\n'), saved.slice(-300));
+  assert(saved.endsWith('\n===== display test (last run this session) =====\n$ ' + readOnly + '\n' + probe + '----- exit status 0 -----\n$ '
+    + picture + '\n' + shown + '----- exit status 0 -----\nSeen on the car screen: only the red screen.\n'), saved.slice(-600));
+  // No usable window configuration: no picture offered.
+  const none = fixture(original(c => c === readOnly ? 'CONFIGS 4 window=0 lock=0\nRESULT OK\n' : 'OK\n'));
+  await none.actions.connected(X86);
+  await none.actions.tool('displayTest', null);
+  assert.equal(none.events.at(-1).ok, true);
+  assert(!none.events.some(e => e.type === 'display'));
   for (const tool of ['shimOn', 'shimOff', 'provisionTestApp', 'removeThirdParty', 'cleanThirdParty']) {
     const before = f.calls.length;
     await f.actions.tool(tool, 'x');
@@ -498,7 +532,10 @@ test('the original NBT\'s tools: display test kept for Collect everything, no sh
   }
   // NBT Evo has no display test; its Collect everything no display section.
   const evo = fixture(() => 'OK\n');
-  await evo.actions.tool('displayTest', null);
-  assert.equal(evo.events.at(-1).ok, false);
+  for (const [tool, text] of [['displayTest', null], ['displayPicture', null], ['displaySeen', 'yes']]) {
+    await evo.actions.tool(tool, text);
+    assert.equal(evo.events.at(-1).ok, false, tool);
+    assert.equal(evo.events.filter(e => e.type === 'message').at(-1).text, 'This tool is not available on the NBT Evo.');
+  }
   assert.equal(evo.calls.length, 0);
 });

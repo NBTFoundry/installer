@@ -136,6 +136,8 @@ pub(super) fn convert(
         E::ThirdParty(_) => InstallerEvent::Detail {
             text: String::new(),
         },
+        // The phone's display test runs in the JS actions bundle, which sends its own events.
+        E::Display(_) => return None,
         E::BenchFinished { ok, message } => InstallerEvent::ToolFinished { ok, message },
         E::LogFetched { system, data } => InstallerEvent::LogFetched { system, data },
         E::Collected(data) => InstallerEvent::Collected { data },

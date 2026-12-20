@@ -102,6 +102,13 @@ pub enum Action {
     /// (`--display-probe`), its lines shown as they come and kept for
     /// Collect everything.
     DisplayTest,
+    /// Original NBT, after a display test that found a usable window
+    /// configuration and the user's go: a red window shown on the car screen,
+    /// then a moving gradient, about 10 s (`--window --show`).
+    DisplayPicture,
+    /// What the user saw of the test picture, kept with the display test for
+    /// Collect everything. Nothing runs on the head unit.
+    DisplaySeen(Seen),
     /// One read-only report of what a car run needs (collect.rs): the logs
     /// (the applications' too), the audio connections, the processes and the
     /// manager's files.
@@ -120,6 +127,55 @@ pub enum Action {
     RemoveThirdParty(String),
     /// Removes multiple third-party plugins and companions in one operation.
     CleanThirdParty(Vec<String>),
+}
+
+/// What the user saw of the display test's picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Seen {
+    /// The red screen, then the moving gradient.
+    Both,
+    OnlyRed,
+    Nothing,
+}
+
+impl Seen {
+    /// For the log and Collect everything.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Seen::Both => "a red screen, then a moving gradient",
+            Seen::OnlyRed => "only the red screen",
+            Seen::Nothing => "neither the red screen nor the gradient",
+        }
+    }
+}
+
+/// What the display test asks next (ssh.rs `Event::Display`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisplayNext {
+    /// The read-only run found a usable window configuration: offer the test
+    /// picture, after a confirmation.
+    Picture,
+    /// The test picture ran: ask what was seen.
+    Seen,
+}
+
+/// The display probe's options for the test picture: red for 3 s, then 5 s of
+/// a moving gradient (manager docs/original-nbt.md "Display probe").
+const DISPLAY_PICTURE: &str = "--window --show --hold 3 --gradient 5";
+
+/// Whether a read-only display probe ended well and found an EGL configuration
+/// that can make a window (`CONFIGS <n> window=<n> lock=<n>`, `RESULT OK`).
+pub fn display_window_usable(stdout: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(stdout);
+    let lines = || text.lines().map(|line| line.trim_end_matches('\r'));
+    let windows = lines().find_map(|line| {
+        line.strip_prefix("CONFIGS ")?
+            .split(' ')
+            .find_map(|field| field.strip_prefix("window="))?
+            .parse::<u32>()
+            .ok()
+    });
+    windows.is_some_and(|count| count > 0) && lines().any(|line| line == "RESULT OK")
 }
 
 /// The remote command for an action on `unit`, as typed in an SSH session
@@ -172,9 +228,13 @@ pub fn command(action: &Action, unit: &Profile) -> Option<String> {
         // probe"): exit 0 done, 1 a step failed, 2 libraries absent, 3 a call
         // never returned. No launcher: exit 4. A launcher without the verb
         // exits 2 and prints nothing.
-        Action::DisplayTest if unit.capture => return None,
+        Action::DisplayTest | Action::DisplayPicture if unit.capture => return None,
         Action::DisplayTest => format!("test -x {LAUNCHER} || exit 4; {LAUNCHER} --display-probe"),
+        Action::DisplayPicture => {
+            format!("test -x {LAUNCHER} || exit 4; {LAUNCHER} --display-probe {DISPLAY_PICTURE}")
+        }
         Action::ProvisionTestApp
+        | Action::DisplaySeen(_)
         | Action::CollectAll
         | Action::CodeForApps
         | Action::RestoreCoding
@@ -195,7 +255,8 @@ pub fn expected(action: &Action) -> &'static [u8] {
         | Action::RestartHmiOnly
         | Action::TryShim
         | Action::Shim(_)
-        | Action::DisplayTest => b"",
+        | Action::DisplayTest
+        | Action::DisplayPicture => b"",
         _ => b"OK\n",
     }
 }
@@ -264,8 +325,10 @@ pub fn failure(action: &Action, exit: Option<u32>, errors: &[u8]) -> &'static st
         .find(|line| !line.is_empty())
         .unwrap_or(&[]);
     match (action, exit) {
-        (Action::DisplayTest, Some(4)) => "NBT Manager is not installed on this head unit.",
-        (Action::DisplayTest, Some(3)) => {
+        (Action::DisplayTest | Action::DisplayPicture, Some(4)) => {
+            "NBT Manager is not installed on this head unit."
+        }
+        (Action::DisplayTest | Action::DisplayPicture, Some(3)) => {
             "The display test stopped: a call to the head unit's display libraries never returned. Restart the head unit before running it again. Its lines are above and in Collect everything."
         }
         (_, Some(3)) => "NBT Manager is not installed on this head unit.",
@@ -293,10 +356,10 @@ pub fn failure(action: &Action, exit: Option<u32>, errors: &[u8]) -> &'static st
         }
         (Action::TryShim, _) => "The shim trial did not pass; its steps are in the details.",
         (Action::Shim(_), _) => "The head unit refused; the reason is in the details.",
-        (Action::DisplayTest, Some(2)) => {
+        (Action::DisplayTest | Action::DisplayPicture, Some(2)) => {
             "The display test stopped: graphics libraries it needs are missing on the head unit. Its lines are above and in Collect everything."
         }
-        (Action::DisplayTest, _) => {
+        (Action::DisplayTest | Action::DisplayPicture, _) => {
             "The display test did not pass. Its lines are above and in Collect everything."
         }
         (Action::RemoveThirdParty(_), _) => "Removal failed; see the details.",
@@ -321,6 +384,8 @@ pub fn done(action: &Action, bytes: usize) -> String {
         Action::Shim(true) => "Shim on: iDrive loads it at its next start and keeps it after 60 s of running.".into(),
         Action::Shim(false) => "Shim off: iDrive starts without it from its next start.".into(),
         Action::DisplayTest => "Display test passed. Its lines are above and in Collect everything.".into(),
+        Action::DisplayPicture => "The test picture ran and the screen went back to iDrive. Its lines are above and in Collect everything.".into(),
+        Action::DisplaySeen(seen) => format!("Noted for Collect everything: you saw {}.", seen.describe()),
         Action::CollectAll => format!("Collected {bytes} bytes: logs (the applications' too), audio connections, processes and the manager's files."),
         Action::CodeForApps => "Coded for apps: REMOTE_HMI, A4A and A4A_REMOTE_APPS are aktiv. Restart the head unit: iDrive applies coding when it starts, then App Manager appears.".into(),
         Action::RestoreCoding => "Coding restored to the values found before the installer changed it. Restart the head unit to apply it.".into(),
@@ -427,6 +492,27 @@ mod tests {
             "NBT Manager is not installed on this head unit."
         );
         assert!(failure(&Action::DisplayTest, Some(3), b"").contains("never returned"));
+        // The test picture: red, then the gradient, shown on the screen.
+        assert_eq!(
+            command(&Action::DisplayPicture, &ORIGINAL_NBT).unwrap(),
+            format!("{display} --window --show --hold 3 --gradient 5")
+        );
+        assert!(command(&Action::DisplayPicture, &EVO).is_none());
+        assert!(command(&Action::DisplaySeen(Seen::Both), &ORIGINAL_NBT).is_none());
+        let usable = b"KD init 0\nCONFIGS 4 window=2 lock=2\r\nRESULT OK\n";
+        assert!(display_window_usable(usable));
+        for bad in [
+            &b"CONFIGS 4 window=0 lock=0\nRESULT OK\n"[..],
+            b"CONFIGS 4 window=2 lock=2\nRESULT FAILED config: none\n",
+            b"RESULT OK\n",
+            b"CONFIGS 4 window=x lock=2\nRESULT OK\n",
+        ] {
+            assert!(
+                !display_window_usable(bad),
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
+        }
         // Commands that do not depend on the unit are the same on both.
         for action in [Action::LogOn, Action::FetchLog, Action::RestartIdrive] {
             assert_eq!(command(&action, &EVO), command(&action, &ORIGINAL_NBT));

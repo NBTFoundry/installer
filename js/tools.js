@@ -1,5 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0
 const DISPLAY_LIMIT = 256 * 1024;
+// The display probe's test picture: red for 3 s, then 5 s of a moving gradient (manager
+// docs/original-nbt.md "Display probe").
+const DISPLAY_PICTURE = '--window --show --hold 3 --gradient 5';
+// displaySeen's answers, as core/src/bench.rs `Seen`.
+const SEEN = { yes: 'a red screen, then a moving gradient', red: 'only the red screen', no: 'neither the red screen nor the gradient' };
+// Whether a read-only probe ended well and found an EGL configuration that can make a window.
+function displayUsable(stdout) {
+  const lines = stdout.split('\n').map(l => l.replace(/\r$/, ''));
+  const configs = lines.find(l => l.startsWith('CONFIGS '));
+  const windows = configs && / window=(\d+)(?: |$)/.exec(configs);
+  return !!windows && Number(windows[1]) > 0 && lines.includes('RESULT OK');
+}
 // The commands of the plain tools on `unit`, as core/src/bench.rs; a tool the unit lacks is absent.
 function toolCommands(unit) {
   const plugins = pluginsOf(unit);
@@ -22,7 +34,11 @@ function toolCommands(unit) {
   // The installed launcher's display probe, read-only (manager docs/original-nbt.md): exit 0 done,
   // 1 a step failed, 2 libraries absent, 3 a call never returned. No launcher: exit 4. One
   // without the verb exits 2, silent.
-  else commands.displayTest = `test -x ${LAUNCHER} || exit 4; ${LAUNCHER} --display-probe`;
+  else {
+    commands.displayTest = `test -x ${LAUNCHER} || exit 4; ${LAUNCHER} --display-probe`;
+    commands.displayPicture = `${commands.displayTest} ${DISPLAY_PICTURE}`;
+    commands.displaySeen = null;
+  }
   return commands;
 }
 async function runTool(c, name, text) {
@@ -41,11 +57,12 @@ async function runTool(c, name, text) {
   if (name === 'cleanThirdParty') return cleanThirdParty(c, text);
   const commands = toolCommands(unit);
   if (!Object.prototype.hasOwnProperty.call(commands, name)) {
-    if (name === 'shimOn' || name === 'shimOff' || name === 'displayTest') c.note(`This tool is not available on the ${unit.name}.`);
+    if (['shimOn', 'shimOff', 'displayTest', 'displayPicture', 'displaySeen'].includes(name)) c.note(`This tool is not available on the ${unit.name}.`);
     throw failure();
   }
   const command = commands[name];
-  if (name === 'displayTest') return displayTest(c, command);
+  if (name === 'displayTest' || name === 'displayPicture') return displayTest(c, command, name === 'displayPicture');
+  if (name === 'displaySeen') return displaySeen(c, text);
   if (name === 'writeConfig' && (typeof text !== 'string' || text.length > 1024
     || !text.startsWith('NBTCTL1\n') || !text.endsWith('\n') || /[^\x20-\x7e\n]/.test(text))) throw failure();
   const log = name === 'fetchLog' || name === 'fetchSystemLog';
@@ -78,27 +95,55 @@ async function runTool(c, name, text) {
   }
 }
 // The display test (original NBT): its lines go to the log, and its whole output to the session's
-// Collect everything.
-async function displayTest(c, command) {
-  c.phase(0, 1, 'Running the display test on the head unit');
+// Collect everything. The read-only run starts the record afresh and, when it finds a usable window
+// configuration, emits {type:'display', next:'picture'}: the host may offer the test picture
+// (displayPicture), after the user's go. The picture adds its run and, once it made a window, emits
+// {type:'display', next:'seen'}: the host asks what was seen (displaySeen yes, red or no).
+async function displayTest(c, command, picture) {
+  if (picture && !c.displayPicture) {
+    c.note('Run the display test first: the test picture needs a usable window configuration.');
+    throw failure();
+  }
+  if (!picture) { c.display = ''; c.displayPicture = false; }
+  c.displaySeen = false;
+  c.display = (c.display ?? '') + `$ ${command}\n`;
+  c.phase(0, 1, picture ? 'Showing the test picture on the car screen' : 'Running the display test on the head unit');
   let r;
   try { r = await c.execute(command, '', '', DISPLAY_LIMIT, 300); }
   catch (error) {
-    c.display = `----- not completed: ${error instanceof Error ? error.message : 'error'} -----\n`;
+    c.display += `----- not completed: ${error instanceof Error ? error.message : 'error'} -----\n`;
     throw error;
   }
   for (const line of r.stdout.split('\n')) if (line.trim()) c.note('Display test: ' + line.replace(/\r$/, ''));
-  let kept = r.stdout && !r.stdout.endsWith('\n') ? r.stdout + '\n' : r.stdout;
-  if (r.stderr) kept += '----- standard error -----\n' + r.stderr + (r.stderr.endsWith('\n') ? '' : '\n');
-  kept += `----- ${r.signal ? 'signal ' + r.signal : 'exit ' + r.exit}${r.truncated ? ', cut at the size limit' : ''} -----\n`;
-  c.display = kept;
-  if (completed(r)) { c.note('Display test passed. Its lines are above and in Collect everything.'); return; }
+  c.display += r.stdout + (r.stdout.endsWith('\n') ? '' : '\n');
+  if (r.stderr) c.display += '----- standard error -----\n' + r.stderr + (r.stderr.endsWith('\n') ? '' : '\n');
+  c.display += `----- ${r.exit === null ? 'no exit status' : 'exit status ' + r.exit}${r.signal ? ', signal ' + r.signal : ''}${r.truncated ? ', cut at the size limit' : ''} -----\n`;
+  // The next question, sent last, just before the tool's result.
+  let next = null;
+  if (picture) {
+    if (r.stdout.split('\n').some(l => l.startsWith('WINDOW '))) { c.displaySeen = true; next = 'seen'; }
+  } else if (completed(r) && displayUsable(r.stdout)) { c.displayPicture = true; next = 'picture'; }
+  if (completed(r)) {
+    c.note(picture ? 'The test picture ran and the screen went back to iDrive. Its lines are above and in Collect everything.'
+      : 'Display test passed. Its lines are above and in Collect everything.');
+    if (next) c.emit({ type: 'display', next });
+    return;
+  }
   c.note(r.exit === 2 && !r.stdout ? 'The NBT Manager on this head unit has no display test yet: Update it, then try again.'
     : r.exit === 4 ? 'NBT Manager is not installed on this head unit.'
     : r.exit === 3 ? 'The display test stopped: a call to the head unit\'s display libraries never returned. Restart the head unit before running it again. Its lines are above and in Collect everything.'
     : r.exit === 2 ? 'The display test stopped: graphics libraries it needs are missing on the head unit. Its lines are above and in Collect everything.'
     : 'The display test did not pass. Its lines are above and in Collect everything.');
+  if (next) c.emit({ type: 'display', next });
   throw failure();
+}
+// What the user saw of the test picture, kept for Collect everything; nothing runs on the head unit.
+function displaySeen(c, answer) {
+  if (!c.displaySeen) { c.note('Show the test picture first.'); throw failure(); }
+  if (typeof answer !== 'string' || !Object.prototype.hasOwnProperty.call(SEEN, answer)) throw failure();
+  c.displaySeen = false;
+  c.display += `Seen on the car screen: ${SEEN[answer]}.\n`;
+  c.note(`Noted for Collect everything: you saw ${SEEN[answer]}.`);
 }
 async function provision(c) {
   const app = c.host.testApp();

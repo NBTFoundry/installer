@@ -97,6 +97,9 @@ struct App {
     /// The head unit has to restart to load the new plugin or apply new
     /// coding: offer it once the operation that asked has finished.
     restart_prompt: bool,
+    /// The display test's next question (the test picture, then what was
+    /// seen), asked once its run has finished.
+    display_next: Option<bench::DisplayNext>,
     /// With the debug log on, every line is also written here.
     log_file: Option<std::fs::File>,
     started: std::time::Instant,
@@ -162,6 +165,7 @@ impl Default for App {
             confirm_preinstall_cleanup: false,
             pending_install_after_cleanup: false,
             restart_prompt: false,
+            display_next: None,
             log_file: None,
             started: std::time::Instant::now(),
         }
@@ -767,6 +771,7 @@ impl App {
                     });
                 }
                 ssh::Event::RestartNeeded => self.restart_prompt = true,
+                ssh::Event::Display(next) => self.display_next = Some(next),
                 ssh::Event::Coding(status) => self.coding = status,
                 ssh::Event::ThirdParty(status) => self.third_party = status,
                 ssh::Event::BenchFinished { ok, message } => {
@@ -806,6 +811,7 @@ impl App {
                     self.commands = None;
                     self.activation_confirmation = None;
                     self.restart_prompt = false;
+                    self.display_next = None;
                     self.coding = coding::Status::default();
                     self.confirm_coding = None;
                     self.confirm_checked = false;
@@ -1173,7 +1179,7 @@ impl eframe::App for App {
                         ui.horizontal_wrapped(|ui| {
                             if ui
                                 .button("Display test")
-                                .on_hover_text("Reads what the head unit's display libraries offer, with NBT Manager's display probe; nothing changes on the screen. Its lines appear in the log, and Collect everything keeps them.")
+                                .on_hover_text("Reads what the head unit's display libraries offer, with NBT Manager's display probe; nothing changes on the screen. When it passes, it offers to show a test picture (asks first). Its lines appear in the log, and Collect everything keeps them.")
                                 .clicked()
                             {
                                 self.bench(bench::Action::DisplayTest);
@@ -1308,6 +1314,57 @@ impl eframe::App for App {
                 self.restart_prompt = false;
                 if restart && self.connected && self.target {
                     self.bench(bench::Action::RestartIdrive);
+                }
+            }
+        }
+        // The display test's questions, once its run has finished.
+        if let Some(next) = self.display_next
+            && !self.updating
+        {
+            let mut choice = None;
+            let picture = next == bench::DisplayNext::Picture;
+            egui::Window::new(if picture {
+                "Show a test picture on the car screen?"
+            } else {
+                "What did the car screen show?"
+            })
+            .collapsible(false)
+            .resizable(false)
+            .show(ui.ctx(), |ui| {
+                ui.set_max_width(420.0);
+                if picture {
+                    ui.label("The display test found what it needs. NBT Manager can now show a red screen, then a moving gradient, for about 10 seconds, then give the screen back to iDrive.");
+                    ui.label(RichText::new("If the head unit's display service fails, the screen may stay black until the head unit restarts.").color(ui.visuals().warn_fg_color));
+                    ui.horizontal(|ui| {
+                        if ui.button("Show the test picture").clicked() {
+                            choice = Some(Some(bench::Action::DisplayPicture));
+                        }
+                        if ui.button("Not now").clicked() {
+                            choice = Some(None);
+                        }
+                    });
+                } else {
+                    ui.label("Did you see a red screen, then a moving gradient?");
+                    ui.horizontal(|ui| {
+                        for (label, seen) in [
+                            ("Yes", bench::Seen::Both),
+                            ("Only red", bench::Seen::OnlyRed),
+                            ("No", bench::Seen::Nothing),
+                        ] {
+                            if ui.button(label).clicked() {
+                                choice = Some(Some(bench::Action::DisplaySeen(seen)));
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(action) = choice {
+                self.display_next = None;
+                if let Some(action) = action
+                    && self.connected
+                    && self.target
+                {
+                    self.bench(action);
                 }
             }
         }
@@ -1818,11 +1875,16 @@ mod tests {
         assert!(app.connected && app.target && !app.updating);
         assert!(app.restart_prompt);
         assert!(app.log_text().contains("loads the plugin after a restart"));
-        // Disconnecting withdraws the offer.
+        // The display test's question waits for the window; disconnecting
+        // withdraws it and the restart offer.
+        send.send(ssh::Event::Display(bench::DisplayNext::Picture))
+            .unwrap();
+        app.poll();
+        assert_eq!(app.display_next, Some(bench::DisplayNext::Picture));
         send.send(ssh::Event::Finished("SSH connection closed."))
             .unwrap();
         app.poll();
-        assert!(!app.restart_prompt);
+        assert!(!app.restart_prompt && app.display_next.is_none());
     }
 
     #[test]

@@ -57,6 +57,9 @@ pub enum Event {
     /// The head unit that answered (unit.rs), read after Connect; sent
     /// before `Target` when it was read.
     Unit(&'static unit::Profile),
+    /// The display test's next question for the user (offer the test
+    /// picture, or ask what was seen); sent before its `BenchFinished`.
+    Display(bench::DisplayNext),
     Target(bool),
     Progress {
         sent: usize,
@@ -1892,22 +1895,60 @@ fn not_sent(error: &str) -> bool {
     .any(|prefix| error.starts_with(prefix))
 }
 
+/// The session's display test (original NBT), for Collect everything.
+#[derive(Default)]
+struct DisplayRecord {
+    /// Each run's command and output, and what the user saw.
+    report: Option<Vec<u8>>,
+    /// The last read-only run found a usable window configuration: the test
+    /// picture may run.
+    picture: bool,
+    /// The test picture made a window: what was seen may be noted.
+    seen: bool,
+}
+
 /* Removal writes to the plugin folder: remount it writable first and
  * read-only last, whatever happened in between, where the unit remounts it.
- * `display`: the session's last display test, kept for Collect everything. */
+ * `display`: the session's display test, kept for Collect everything. */
 async fn run_bench(
     link: &Link,
     unit: &'static unit::Profile,
     action: bench::Action,
     test_app: Option<TestApp>,
-    display: &mut Option<Vec<u8>>,
+    display: &mut DisplayRecord,
     events: &mpsc::Sender<Event>,
 ) -> (bool, String) {
-    if action == bench::Action::CollectAll {
-        return run_collect(link, unit, display.as_deref(), events).await;
-    }
-    if action == bench::Action::DisplayTest {
-        return run_display_test(link, unit, display, events).await;
+    match action {
+        bench::Action::CollectAll => {
+            return run_collect(link, unit, display.report.as_deref(), events).await;
+        }
+        bench::Action::DisplayTest => {
+            return run_display_test(link, unit, false, display, events).await;
+        }
+        bench::Action::DisplayPicture if !display.picture => {
+            return (
+                false,
+                "Run the display test first: the test picture needs a usable window configuration."
+                    .into(),
+            );
+        }
+        bench::Action::DisplayPicture => {
+            return run_display_test(link, unit, true, display, events).await;
+        }
+        bench::Action::DisplaySeen(_) if !display.seen => {
+            return (false, "Show the test picture first.".into());
+        }
+        bench::Action::DisplaySeen(seen) => {
+            display.seen = false;
+            display
+                .report
+                .get_or_insert_with(Vec::new)
+                .extend_from_slice(
+                    format!("Seen on the car screen: {}.\n", seen.describe()).as_bytes(),
+                );
+            return (true, bench::done(&action, 0));
+        }
+        _ => {}
     }
     if matches!(
         action,
@@ -1953,18 +1994,42 @@ const DISPLAY_SECONDS: u64 = 300;
 const DISPLAY_MAX: usize = 256 * 1024;
 
 /* The installed launcher's display probe (original NBT): each line it prints
- * is shown as it comes; its whole output is kept for Collect everything. */
+ * is shown as it comes; its whole output is kept for Collect everything. The
+ * read-only run starts the record afresh and, when it finds a usable window
+ * configuration, offers the test picture; the picture adds its run and asks
+ * what was seen once it made a window. */
 async fn run_display_test(
     link: &Link,
     unit: &'static unit::Profile,
-    display: &mut Option<Vec<u8>>,
+    picture: bool,
+    display: &mut DisplayRecord,
     events: &mpsc::Sender<Event>,
 ) -> (bool, String) {
-    let action = bench::Action::DisplayTest;
+    let action = if picture {
+        bench::Action::DisplayPicture
+    } else {
+        bench::Action::DisplayTest
+    };
     let Some(command) = bench::command(&action, unit) else {
         return (false, unavailable(unit));
     };
-    phase(events, 0, 1, "Running the display test on the head unit", 0);
+    if !picture {
+        *display = DisplayRecord::default();
+    }
+    display.seen = false;
+    let report = display.report.get_or_insert_with(Vec::new);
+    report.extend_from_slice(format!("$ {command}\n").as_bytes());
+    phase(
+        events,
+        0,
+        1,
+        if picture {
+            "Showing the test picture on the car screen"
+        } else {
+            "Running the display test on the head unit"
+        },
+        0,
+    );
     let _ = events.send(Event::Detail(format!("Running: {command}")));
     let mut pending = Vec::new();
     let show = |line: &[u8]| {
@@ -1996,7 +2061,7 @@ async fn run_display_test(
     let output = match result {
         Ok(output) => output,
         Err(error) => {
-            *display = Some(format!("----- not completed: {error} -----\n").into_bytes());
+            report.extend_from_slice(format!("----- not completed: {error} -----\n").as_bytes());
             return (false, format!("The display test did not complete: {error}"));
         }
     };
@@ -2004,21 +2069,35 @@ async fn run_display_test(
         "Display test: {}",
         output.describe()
     )));
-    let mut kept = output.stdout.clone();
-    if !kept.is_empty() && !kept.ends_with(b"\n") {
-        kept.push(b'\n');
+    report.extend_from_slice(&output.stdout);
+    if !report.ends_with(b"\n") {
+        report.push(b'\n');
     }
     if !output.stderr.is_empty() {
-        kept.extend_from_slice(b"----- standard error -----\n");
-        kept.extend_from_slice(&output.stderr);
-        if !kept.ends_with(b"\n") {
-            kept.push(b'\n');
+        report.extend_from_slice(b"----- standard error -----\n");
+        report.extend_from_slice(&output.stderr);
+        if !report.ends_with(b"\n") {
+            report.push(b'\n');
         }
     }
-    kept.extend_from_slice(format!("----- {} -----\n", output.describe_exit()).as_bytes());
-    *display = Some(kept);
+    report.extend_from_slice(format!("----- {} -----\n", output.describe_exit()).as_bytes());
+    let clean = output.exit == Some(0) && output.signal.is_none() && !output.truncated;
+    if picture {
+        // A window was made: the user may have seen something on the screen.
+        if output
+            .stdout
+            .split(|&b| b == b'\n')
+            .any(|line| line.starts_with(b"WINDOW "))
+        {
+            display.seen = true;
+            let _ = events.send(Event::Display(bench::DisplayNext::Seen));
+        }
+    } else if clean && bench::display_window_usable(&output.stdout) {
+        display.picture = true;
+        let _ = events.send(Event::Display(bench::DisplayNext::Picture));
+    }
     match output.exit {
-        Some(0) if output.signal.is_none() && !output.truncated => (true, bench::done(&action, 0)),
+        Some(0) if clean => (true, bench::done(&action, 0)),
         // A launcher without the verb exits 2 and prints nothing.
         Some(2) if output.stdout.is_empty() => (
             false,
@@ -2593,8 +2672,8 @@ async fn run<const ACTIONS: bool>(
             )));
         }
     }
-    // The session's last display test, for Collect everything.
-    let mut display = None;
+    // The session's display test, for Collect everything.
+    let mut display = DisplayRecord::default();
     loop {
         tokio::select! {
             command = commands.recv() => match command {
@@ -3023,21 +3102,42 @@ mod tests {
                 session.channel_failure(channel)?;
                 return Ok(());
             }
+            // Collect everything's read-only sections (original NBT, 13): no output.
+            if self.response == 13
+                && crate::collect::sections(&unit::ORIGINAL_NBT)
+                    .iter()
+                    .any(|section| section.command.as_bytes() == command)
+            {
+                session.channel_success(channel)?;
+                session.exit_status_request(channel, 0)?;
+                session.eof(channel)?;
+                session.close(channel)?;
+                return Ok(());
+            }
             // The installed launcher's display probe (original NBT, 13).
             if command.windows(15).any(|part| part == b"--display-probe") {
-                assert_eq!(
-                    command,
-                    bench::command(&bench::Action::DisplayTest, &unit::ORIGINAL_NBT)
-                        .unwrap()
-                        .as_bytes()
-                );
+                let picture =
+                    bench::command(&bench::Action::DisplayPicture, &unit::ORIGINAL_NBT).unwrap();
+                let lines: &[u8] = if command == picture.as_bytes() {
+                    b"DISPLAY_PROBE 1 window=1 show=1 id=4752 gradient=5 timeout=10\nWINDOW 4752 config=3 size=1280x480 surface=1280x480\nRESULT OK\n"
+                } else {
+                    assert_eq!(
+                        command,
+                        bench::command(&bench::Action::DisplayTest, &unit::ORIGINAL_NBT)
+                            .unwrap()
+                            .as_bytes()
+                    );
+                    b"\nCONFIGS 4 window=2 lock=2\nRESULT OK\n"
+                };
                 session.channel_success(channel)?;
-                session.data(
-                    channel,
-                    b"DISPLAY_PROBE 1 window=0 show=0 id=4752 gradient=0 timeout=10\r\nKD init 0"
-                        .to_vec(),
-                )?;
-                session.data(channel, b"\nRESULT OK\n".to_vec())?;
+                if command != picture.as_bytes() {
+                    session.data(
+                        channel,
+                        b"DISPLAY_PROBE 1 window=0 show=0 id=4752 gradient=0 timeout=10\r\nKD init 0"
+                            .to_vec(),
+                    )?;
+                }
+                session.data(channel, lines.to_vec())?;
                 session.exit_status_request(channel, 0)?;
                 session.eof(channel)?;
                 session.close(channel)?;
@@ -4401,29 +4501,78 @@ mod tests {
                 ("Removing the staging folder".to_owned(), 3),
             ]
         );
-        commands
-            .send(Command::Bench {
-                action: bench::Action::DisplayTest,
-                test_app: None,
-            })
-            .unwrap();
-        let mut lines = Vec::new();
-        let (ok, message) = loop {
-            match receive.recv_timeout(Duration::from_secs(15)).unwrap() {
-                Event::Note(text) => lines.push(text),
-                Event::BenchFinished { ok, message } => break (ok, message),
-                Event::Finished(message) => panic!("{message}"),
-                _ => {}
+        // A tool's notes, its display question and its result.
+        let tool = |action| {
+            commands
+                .send(Command::Bench {
+                    action,
+                    test_app: None,
+                })
+                .unwrap();
+            let (mut lines, mut question, mut report) = (Vec::new(), None, None);
+            loop {
+                match receive.recv_timeout(Duration::from_secs(15)).unwrap() {
+                    Event::Note(text) => lines.push(text),
+                    Event::Display(asked) => question = Some(asked),
+                    Event::Collected(data) => report = Some(data),
+                    Event::BenchFinished { ok, message } => {
+                        break (ok, message, lines, question, report);
+                    }
+                    Event::Finished(message) => panic!("{message}"),
+                    _ => {}
+                }
             }
         };
+        // The test picture and its question come only after a usable read-only run.
+        for action in [
+            bench::Action::DisplayPicture,
+            bench::Action::DisplaySeen(bench::Seen::Both),
+        ] {
+            let (ok, message, _, question, _) = tool(action);
+            assert!(!ok && question.is_none(), "{message}");
+        }
+        let (ok, message, lines, question, _) = tool(bench::Action::DisplayTest);
         assert!(ok, "{message}");
+        assert_eq!(question, Some(bench::DisplayNext::Picture));
         assert_eq!(
             lines,
             [
                 "Display test: DISPLAY_PROBE 1 window=0 show=0 id=4752 gradient=0 timeout=10",
                 "Display test: KD init 0",
+                "Display test: CONFIGS 4 window=2 lock=2",
                 "Display test: RESULT OK"
             ]
+        );
+        let (ok, message, lines, question, _) = tool(bench::Action::DisplayPicture);
+        assert!(ok, "{message}");
+        assert_eq!(question, Some(bench::DisplayNext::Seen));
+        assert_eq!(
+            lines[1],
+            "Display test: WINDOW 4752 config=3 size=1280x480 surface=1280x480"
+        );
+        let (ok, message, _, _, _) = tool(bench::Action::DisplaySeen(bench::Seen::OnlyRed));
+        assert!(ok, "{message}");
+        assert_eq!(
+            message,
+            "Noted for Collect everything: you saw only the red screen."
+        );
+        // Asked once per picture.
+        assert!(!tool(bench::Action::DisplaySeen(bench::Seen::Both)).0);
+        // Collect everything keeps both runs and the answer.
+        let (_, _, _, _, report) = tool(bench::Action::CollectAll);
+        let report = String::from_utf8(report.unwrap()).unwrap();
+        let section = &report[report
+            .find("===== display test (last run this session) =====")
+            .unwrap()..];
+        assert!(
+            section.contains("--display-probe\nDISPLAY_PROBE 1 window=0")
+                && section.contains(
+                    "--display-probe --window --show --hold 3 --gradient 5\nDISPLAY_PROBE 1 window=1"
+                )
+                && section.ends_with(
+                    "RESULT OK\n----- exit status 0 -----\nSeen on the car screen: only the red screen.\n"
+                ),
+            "{section}"
         );
         // No capture shim on the original NBT, nor the NBT Evo test application.
         for action in [bench::Action::Shim(true), bench::Action::ProvisionTestApp] {

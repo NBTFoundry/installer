@@ -268,8 +268,12 @@ when a car run proves a write that survives a restart (manager
   `--display-probe` (read-only, no window; manager `docs/original-nbt.md`) and
   shows each line in the log. Exit 1: a step failed; 2: the display libraries
   are absent; 3: a call never returned (restart the head unit). A launcher
-  without the verb says to Update. Collect everything adds the session's last
-  run.
+  without the verb says to Update. When it finds a usable window
+  configuration, it offers a test picture (asks first, with a warning: if the
+  display service fails, the screen may stay black until the head unit
+  restarts): `--window --show --hold 3 --gradient 5`, red then a moving
+  gradient, about 10 s. Then it asks what was seen (Yes, Only red, No).
+  Collect everything adds the session's runs and the answer.
 - **Shim on / Shim off** (NBT Evo): the capture shim.
 - **Controller settings:** edit and write `manager/controller.conf` (prefilled
   with the documented defaults, `core/assets/controller.conf.example`), or remove
