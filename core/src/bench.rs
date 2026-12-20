@@ -168,10 +168,12 @@ pub fn command(action: &Action, unit: &Profile) -> Option<String> {
         Action::Shim(on) => {
             format!("{LAUNCHER} --shim {}", if *on { "on" } else { "off" })
         }
-        // No launcher: exit 3, as the other tools say "not installed". A
-        // launcher without the verb exits 2 and prints nothing.
+        // Read-only, no window (manager docs/original-nbt.md "Display
+        // probe"): exit 0 done, 1 a step failed, 2 libraries absent, 3 a call
+        // never returned. No launcher: exit 4. A launcher without the verb
+        // exits 2 and prints nothing.
         Action::DisplayTest if unit.capture => return None,
-        Action::DisplayTest => format!("test -x {LAUNCHER} || exit 3; {LAUNCHER} --display-probe"),
+        Action::DisplayTest => format!("test -x {LAUNCHER} || exit 4; {LAUNCHER} --display-probe"),
         Action::ProvisionTestApp
         | Action::CollectAll
         | Action::CodeForApps
@@ -262,6 +264,10 @@ pub fn failure(action: &Action, exit: Option<u32>, errors: &[u8]) -> &'static st
         .find(|line| !line.is_empty())
         .unwrap_or(&[]);
     match (action, exit) {
+        (Action::DisplayTest, Some(4)) => "NBT Manager is not installed on this head unit.",
+        (Action::DisplayTest, Some(3)) => {
+            "The display test stopped: a call to the head unit's display libraries never returned. Restart the head unit before running it again. Its lines are above and in Collect everything."
+        }
         (_, Some(3)) => "NBT Manager is not installed on this head unit.",
         (Action::FetchLog, Some(4)) => {
             "There is no debug log on the head unit. Switch it on first."
@@ -412,14 +418,15 @@ mod tests {
         let display = command(&Action::DisplayTest, &ORIGINAL_NBT).unwrap();
         assert_eq!(
             display,
-            "test -x /var/opt/nbt-manager/manager/nbt-manager-launcher || exit 3; /var/opt/nbt-manager/manager/nbt-manager-launcher --display-probe"
+            "test -x /var/opt/nbt-manager/manager/nbt-manager-launcher || exit 4; /var/opt/nbt-manager/manager/nbt-manager-launcher --display-probe"
         );
         assert!(!display.contains('\''));
         assert!(failure(&Action::DisplayTest, Some(2), b"").contains("libraries"));
         assert_eq!(
-            failure(&Action::DisplayTest, Some(3), b""),
+            failure(&Action::DisplayTest, Some(4), b""),
             "NBT Manager is not installed on this head unit."
         );
+        assert!(failure(&Action::DisplayTest, Some(3), b"").contains("never returned"));
         // Commands that do not depend on the unit are the same on both.
         for action in [Action::LogOn, Action::FetchLog, Action::RestartIdrive] {
             assert_eq!(command(&action, &EVO), command(&action, &ORIGINAL_NBT));

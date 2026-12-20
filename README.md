@@ -20,13 +20,13 @@
        alt="The installer's window: connection settings, Connect, Install and Update, test tools and the log">
 </p>
 
-Installs, updates and removes NBT Manager on a BMW NBT Evo (iDrive 6) head unit
-over SSH, from a computer on the car's ENET cable or a Wi-Fi ENET adapter. A Rust
+Installs, updates and removes NBT Manager on a BMW NBT Evo (iDrive 6) or original
+NBT head unit over SSH, from a computer on the car's ENET cable or a Wi-Fi ENET adapter. A Rust
 desktop application (egui) and the installer core it shares with the NBT Manager
 phone app.
 
-**Supported head units:** BMW NBT Evo (iDrive 6). Support for the earlier NBT
-may come later.
+**Supported head units:** BMW NBT Evo (iDrive 6); the original NBT (x86) in a
+first beta.
 
 Part of [NBTFoundry](https://github.com/NBTFoundry):
 [manager](https://github.com/NBTFoundry/manager) (what it installs) ·
@@ -136,10 +136,16 @@ download runs.
 
 - **At start** the installer reads the online catalog
   (`nbtfoundry.github.io/catalog.json`, as the phone app does), picks the
-  newest release for NBT Evo head units and downloads it from NBT Manager's
+  newest release for the chosen head unit and downloads it from NBT Manager's
   GitHub releases, checked against the catalog's size and SHA-256, into its
   data folder: one file, replaced by the next download, used offline at the
   next start.
+- **Head unit** (NBT Evo by default, kept for the next start) chooses whose
+  releases are downloaded: NBT Evo's `nbt-manager-<version>.nbtr` (catalog
+  `apps`) or the original NBT's `nbt-manager-<version>-x86.nbtr` (catalog
+  `platforms["qnx6.5-x86"].apps`). Connect switches to the unit it finds. Each
+  unit keeps its own download and version choice. A release for another unit
+  is never sent.
 - **Beta releases** (on by default) includes pre-releases. Unticked: the
   newest stable release, even an older one than kept; kept for the next start.
 - **Version** (Newest by default) picks any release the catalog lists (betas
@@ -151,9 +157,9 @@ download runs.
   is taken instead, for a computer without internet.
 
 Each is used only when it verifies with the built-in key (beside a kit's
-embedded release: for the same head units and not older).
+embedded release: for the same head unit and not older).
 
-Install takes five steps, the same every time:
+Install takes five steps on NBT Evo, the same every time:
 
 1. Make the iDrive plugin partition writable: `mount -uw /net/hu-omap/fs/sda0`
    (it is mounted read-only at boot).
@@ -166,7 +172,10 @@ Install takes five steps, the same every time:
    (`mount -ur /net/hu-omap/fs/sda0`). If that fails the installer says so; the
    partition is read-only again after the next reboot either way.
 
-Update takes six: the same remount, upload and clean-up around two runs of the
+On the original NBT the plugin folder (`/var/opt/hmi/data/rw/Plugins`) is
+always writable: steps 1 and 5 are left out.
+
+Update takes six on NBT Evo (four on the original NBT): the same remount, upload and clean-up around two runs of the
 uploaded launcher, `--stage-update <bytes> <sha256>` (the release on stdin,
 expects `PENDING`) and `--refresh-setup` (replaces the installed launcher and the
 iDrive plugin; `REFRESHED` or `REFRESHED plugin`). The installed launcher is never
@@ -179,12 +188,21 @@ restart the head unit; the application never reboots it on its own.
 
 ## Original NBT
 
-NBT Manager runs on NBT Evo head units only. On every Connect the installer
-reads the processor (`uname -p`) and the software build
-(`/opt/sys/etc/nbt_version.txt`, `core/src/unit.rs`): an x86 processor or an
-`NBT_…` build is an original NBT, and the installer says so and offers nothing.
-A unit without Wi-Fi Direct (`/opt/conn/bin/wifidir_app`; the early software
-family) gets a note: the phone app cannot connect to NBT Manager there.
+A first beta. On every Connect the installer reads the processor (`uname -p`)
+and the software build (`/opt/sys/etc/nbt_version.txt`), and picks the unit's
+profile (`core/src/unit.rs`, one entry per unit):
+
+| | NBT Evo | Original NBT |
+| --- | --- | --- |
+| Processor, builds | `arm…`, `NBTevo_…` | `x86`, `NBT_…` |
+| Release | `platform=qnx6.5-armv7le` | `platform=qnx6.5-x86` |
+| Plugin folder | `/opt/hmi/ID5/data/ro/Plugins`, remounted writable | `/var/opt/hmi/data/rw/Plugins`, writable |
+| Capture shim | yes | no |
+
+A build of one unit on the other's processor, or anything else, is refused
+before any change. An NBT Evo without Wi-Fi Direct
+(`/opt/conn/bin/wifidir_app`; the early software family) gets a note: the phone
+app cannot connect to NBT Manager there.
 
 ## Coding for apps
 
@@ -217,6 +235,11 @@ BimmerCode (expert mode) or E-Sys, then restart the head unit.
   the phone alike. It runs while writes are off. The phone shows it with a
   core that sends `dismissible` in its `coding` event (`codingChecked` tool).
 
+**On the original NBT** the coding is not read (no NBT Evo coding shell).
+Unless the installed launcher's `--plugin-status` says `loaded`, Connect gives
+the hint: HU_NBT `A4A_REMOTE_APPS` or `REMOTE_HMI` set to `aktiv`, or
+`TERMINAL_UI` coded.
+
 The write path (backup of the values found, `setc` from `nicht_aktiv` to
 `aktiv`, `store`, read-back; restore from the backup) and its tests stay, for
 when a car run proves a write that survives a restart (manager
@@ -238,9 +261,16 @@ when a car run proves a write that survives a restart (manager
   it off and delete it.
 - **System log:** runs `sloginfo` on the head unit and saves it as
   `slog-<time>.log`. Works with or without NBT Manager installed.
-- **Install test application v1:** provisions the application `test` from the
-  embedded signed package through the launcher's `--provision-app`. The head unit
-  verifies it and refuses to replace an existing application.
+- **Install test application v1** (NBT Evo): provisions the application `test`
+  from the embedded signed package through the launcher's `--provision-app`. The
+  head unit verifies it and refuses to replace an existing application.
+- **Display test** (original NBT): runs the installed launcher's
+  `--display-probe` (read-only, no window; manager `docs/original-nbt.md`) and
+  shows each line in the log. Exit 1: a step failed; 2: the display libraries
+  are absent; 3: a call never returned (restart the head unit). A launcher
+  without the verb says to Update. Collect everything adds the session's last
+  run.
+- **Shim on / Shim off** (NBT Evo): the capture shim.
 - **Controller settings:** edit and write `manager/controller.conf` (prefilled
   with the documented defaults, `core/assets/controller.conf.example`), or remove
   it.
@@ -250,8 +280,8 @@ when a car run proves a write that survives a restart (manager
   SSH again.
 - **Remove NBT Manager:** after a confirmation, deletes `/var/opt/nbt-manager`,
   the applications' files on the hard disk (`/mnt/share/nbt-manager`) and the
-  plugin folders `Plugins/NbtManager` and `Plugins/.NbtManager.setup` under
-  `/opt/hmi/ID5/data/ro`, nothing else. Running copies keep their open
+  plugin folders `Plugins/NbtManager` and `Plugins/.NbtManager.setup` in the
+  unit's plugin folder, nothing else. Running copies keep their open
   files until the reboot that unloads the plugin.
 
 Logs and reports go to `Documents\NBT Manager logs` on Windows, else the
@@ -322,6 +352,10 @@ installer asks whether to enable SSH:
    messages.
 3. It connects again.
 
+Enabling SSH is proven on NBT Evo only. When it fails, the installer says that
+an original NBT whose SSH another tool already switched on needs no activation:
+check the address, then Connect.
+
 Service messages the installer does not know (tag 0x84 since 2026-11) are
 skipped; an error that follows names their tag and size, never their content.
 If activation ends with a protocol or transport error, the installer keeps the
@@ -382,6 +416,10 @@ cargo run -p nbt-installer-mobile --features bindgen --bin uniffi-bindgen -- \
 The release library is stripped of the metadata the binding is generated from; a
 host debug build carries the same interface.
 
+The `target` event carries the unit read (`platform`: `qnx6.5-armv7le` or
+`qnx6.5-x86`), and `release_file` / `prepareRelease` the release's. The native
+core refuses another unit's release before sending anything (error `platform`).
+
 The phone app is not rebuilt for a manager release. Its store build embeds the
 manager's public key and no release (`NBT_MANAGER_PUBLIC_KEY` alone); the app
 downloads the release, and `release_file` takes it when it verifies with that
@@ -416,7 +454,10 @@ The phone app keeps the compiled Rust transport and coding mechanics. Its
 commands, coding definitions, workflows and result checks are the signed
 JavaScript package built from `js/` and attached to full installer releases.
 See [the implementation plan](docs/downloadable-core-plan.md) for the interface
-and rollout requirements.
+and rollout requirements. `program.platforms` lists the units a core installs
+on; the host passes the target event's platform to `connected(platform)` (none:
+NBT Evo). `js/actions.test.mjs` checks the core's units against
+`core/src/unit.rs`.
 
 ```sh
 node --test js/*.test.mjs

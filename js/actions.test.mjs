@@ -469,14 +469,14 @@ test('a release for the other unit is refused before anything is sent', async ()
   }
 });
 test('the original NBT\'s tools: display test kept for Collect everything, no shim, no test application', async () => {
-  const probe = 'DISPLAY wal ok\r\nDISPLAY gradient 2 s\nDISPLAY OK\n';
+  const probe = 'DISPLAY_PROBE 1 window=0 show=0 id=4752 gradient=0 timeout=10\r\nKD init 0\nRESULT OK\n';
   const f = fixture(original(c => c.includes('--display-probe') ? probe : c.includes('echo REMOVED') ? 'REMOVED\n' : 'OK\n'));
   await f.actions.connected(X86);
   await f.actions.tool('displayTest', null);
   assert.equal(f.events.at(-1).ok, true);
   const notes = f.events.filter(e => e.type === 'message').map(e => e.text);
-  assert.deepEqual(notes.filter(t => t.startsWith('Display test:')), ['Display test: DISPLAY wal ok', 'Display test: DISPLAY gradient 2 s', 'Display test: DISPLAY OK']);
-  assert.equal(f.calls.at(-1).command, 'test -x /var/opt/nbt-manager/manager/nbt-manager-launcher || exit 3; /var/opt/nbt-manager/manager/nbt-manager-launcher --display-probe');
+  assert.deepEqual(notes.filter(t => t.startsWith('Display test:')), ['Display test: DISPLAY_PROBE 1 window=0 show=0 id=4752 gradient=0 timeout=10', 'Display test: KD init 0', 'Display test: RESULT OK']);
+  assert.equal(f.calls.at(-1).command, 'test -x /var/opt/nbt-manager/manager/nbt-manager-launcher || exit 4; /var/opt/nbt-manager/manager/nbt-manager-launcher --display-probe');
   let saved;
   f.host.saveLog = async (kind, text) => { saved = text; return { type: 'log', kind, uri: 'file://log', size: text.length }; };
   await f.actions.tool('collectAll', null);
@@ -489,7 +489,7 @@ test('the original NBT\'s tools: display test kept for Collect everything, no sh
     assert.equal(f.events.filter(e => e.type === 'message').at(-1).text, 'This tool is not available on the original NBT.');
   }
   // A launcher without the verb, libraries missing, no launcher.
-  for (const [result, text] of [[{ exit: 2 }, 'has no display test yet'], [{ exit: 2, stdout: 'DISPLAY libEGL missing\n' }, 'graphics libraries'], [{ exit: 3 }, 'not installed']]) {
+  for (const [result, text] of [[{ exit: 2 }, 'has no display test yet'], [{ exit: 2, stdout: 'RESULT UNAVAILABLE libKD.so absent\n' }, 'graphics libraries'], [{ exit: 3, stdout: 'RESULT TIMEOUT eglInitialize\n' }, 'never returned'], [{ exit: 4 }, 'not installed']]) {
     const g = fixture(original(c => c.includes('--display-probe') ? result : 'OK\n'));
     await g.actions.connected(X86);
     await g.actions.tool('displayTest', null);

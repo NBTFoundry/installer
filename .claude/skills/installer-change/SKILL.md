@@ -29,6 +29,11 @@ Rules:
   `/tmp/nbt-manager-<random>`; remount the plugin partition read-only and
   remove the staging folder after a failure too. The installed launcher is
   never run.
+- **Head units**: whatever differs between NBT Evo and the original NBT
+  (platform, CPU, plugin folder, remount, capture shim, file tag) comes from
+  `core/src/unit.rs` `PROFILES` and its mirror `js/common.js` `UNITS`
+  (`js/actions.test.mjs` compares them). Never write a unit's path or name
+  anywhere else. Another unit's release is refused before anything is sent.
 - **Release format** (`core/src/release.rs`) checks what the manager's C
   verifier checks, independently. After a format change in the manager,
   rebuild the fixtures: `NBT_MANAGER_DIR=../manager python3

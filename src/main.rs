@@ -1173,7 +1173,7 @@ impl eframe::App for App {
                         ui.horizontal_wrapped(|ui| {
                             if ui
                                 .button("Display test")
-                                .on_hover_text("Checks that NBT Manager can draw on the car's screen: a test picture shows for a few seconds and each result appears in the log. Collect everything keeps its lines. Update NBT Manager first.")
+                                .on_hover_text("Reads what the head unit's display libraries offer, with NBT Manager's display probe; nothing changes on the screen. Its lines appear in the log, and Collect everything keeps them.")
                                 .clicked()
                             {
                                 self.bench(bench::Action::DisplayTest);

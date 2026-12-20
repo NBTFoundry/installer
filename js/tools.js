@@ -19,8 +19,10 @@ function toolCommands(unit) {
     restartIdrive: 'OnOffDSICommander appreset',
   };
   if (unit.capture) { commands.shimOn = `${LAUNCHER} --shim on`; commands.shimOff = `${LAUNCHER} --shim off`; }
-  // The installed launcher's display probe; no launcher: exit 3. One without the verb exits 2, silent.
-  else commands.displayTest = `test -x ${LAUNCHER} || exit 3; ${LAUNCHER} --display-probe`;
+  // The installed launcher's display probe, read-only (manager docs/original-nbt.md): exit 0 done,
+  // 1 a step failed, 2 libraries absent, 3 a call never returned. No launcher: exit 4. One
+  // without the verb exits 2, silent.
+  else commands.displayTest = `test -x ${LAUNCHER} || exit 4; ${LAUNCHER} --display-probe`;
   return commands;
 }
 async function runTool(c, name, text) {
@@ -92,7 +94,8 @@ async function displayTest(c, command) {
   c.display = kept;
   if (completed(r)) { c.note('Display test passed. Its lines are above and in Collect everything.'); return; }
   c.note(r.exit === 2 && !r.stdout ? 'The NBT Manager on this head unit has no display test yet: Update it, then try again.'
-    : r.exit === 3 ? 'NBT Manager is not installed on this head unit.'
+    : r.exit === 4 ? 'NBT Manager is not installed on this head unit.'
+    : r.exit === 3 ? 'The display test stopped: a call to the head unit\'s display libraries never returned. Restart the head unit before running it again. Its lines are above and in Collect everything.'
     : r.exit === 2 ? 'The display test stopped: graphics libraries it needs are missing on the head unit. Its lines are above and in Collect everything.'
     : 'The display test did not pass. Its lines are above and in Collect everything.');
   throw failure();

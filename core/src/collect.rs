@@ -208,10 +208,10 @@ mod tests {
             hmi.command
         );
         let mut report = Vec::new();
-        append_display_test(&mut report, b"DISPLAY OK");
+        append_display_test(&mut report, b"RESULT OK");
         assert_eq!(
             report,
-            b"\n===== display test (last run this session) =====\nDISPLAY OK\n"
+            b"\n===== display test (last run this session) =====\nRESULT OK\n"
         );
     }
 

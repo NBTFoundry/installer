@@ -3032,8 +3032,12 @@ mod tests {
                         .as_bytes()
                 );
                 session.channel_success(channel)?;
-                session.data(channel, b"DISPLAY wal ok\r\nDISPLAY gradient 2 s".to_vec())?;
-                session.data(channel, b"\nDISPLAY OK\n".to_vec())?;
+                session.data(
+                    channel,
+                    b"DISPLAY_PROBE 1 window=0 show=0 id=4752 gradient=0 timeout=10\r\nKD init 0"
+                        .to_vec(),
+                )?;
+                session.data(channel, b"\nRESULT OK\n".to_vec())?;
                 session.exit_status_request(channel, 0)?;
                 session.eof(channel)?;
                 session.close(channel)?;
@@ -4416,9 +4420,9 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "Display test: DISPLAY wal ok",
-                "Display test: DISPLAY gradient 2 s",
-                "Display test: DISPLAY OK"
+                "Display test: DISPLAY_PROBE 1 window=0 show=0 id=4752 gradient=0 timeout=10",
+                "Display test: KD init 0",
+                "Display test: RESULT OK"
             ]
         );
         // No capture shim on the original NBT, nor the NBT Evo test application.
