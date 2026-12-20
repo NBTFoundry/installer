@@ -48,6 +48,9 @@ struct App {
     target: bool,
     /// The head unit connected to, once read.
     car: Option<&'static unit::Profile>,
+    /// The head unit whose NBT Manager release Install and Update send: the
+    /// one connected to, else the user's choice (kept in `data`).
+    unit: &'static unit::Profile,
     bundle: Option<bundle::Bundle>,
     /// Whether `bundle` is a beta (pre-release), as far as known.
     beta: bool,
@@ -134,6 +137,7 @@ impl Default for App {
             connected: false,
             target: false,
             car: None,
+            unit: bundle.as_ref().map_or(&unit::EVO, |bundle| bundle.unit),
             own: bundle.as_ref().map(|bundle| bundle.sequence),
             bundle,
             beta: false,
@@ -174,26 +178,20 @@ impl App {
             betas: !data
                 .as_deref()
                 .is_some_and(|folder| folder.join(STABLE_ONLY).exists()),
-            version: data
-                .as_deref()
-                .and_then(|folder| std::fs::read_to_string(folder.join(VERSION)).ok())
-                .map(|text| text.trim().to_owned())
-                .filter(|version| plain_version(version)),
             ..Self::default()
         };
-        if let Some((kept, beta)) = data
-            .as_deref()
-            .and_then(|folder| fetch::kept(&folder.join(RELEASES)))
+        // A release built in decides the unit; otherwise the last one chosen.
+        if app.own.is_none()
+            && let Some(chosen) = data
+                .as_deref()
+                .and_then(|folder| std::fs::read_to_string(folder.join(UNIT)).ok())
+                .and_then(|text| unit::by_platform(text.trim()))
         {
-            app.log(format!(
-                "Using the release downloaded earlier: NBT Manager {}{}.",
-                kept.version,
-                beta_tag(beta)
-            ));
-            app.bundle = Some(kept);
-            app.beta = beta;
+            app.unit = chosen;
         }
         app.data = data;
+        app.version = app.kept_version();
+        app.take_kept();
         match file {
             Some(file) => app.take_file(&file, None),
             None if app.own.is_none() && bundle::takes_files() => app.fetch(),
@@ -202,23 +200,110 @@ impl App {
         app
     }
 
+    /// The release of the chosen unit an earlier download left, when it is
+    /// newer than any built in.
+    fn take_kept(&mut self) {
+        if let Some((kept, beta)) = self
+            .data
+            .as_deref()
+            .and_then(|folder| fetch::kept(&folder.join(RELEASES), self.unit))
+        {
+            self.log(format!(
+                "Using the release downloaded earlier: NBT Manager {}{} for the {}.",
+                kept.version,
+                beta_tag(beta),
+                kept.unit.name
+            ));
+            self.bundle = Some(kept);
+            self.beta = beta;
+        }
+    }
+
+    /// The version chosen for the unit's releases, kept in `data`.
+    fn kept_version(&self) -> Option<String> {
+        self.data
+            .as_deref()
+            .and_then(|folder| std::fs::read_to_string(folder.join(version_file(self.unit))).ok())
+            .map(|text| text.trim().to_owned())
+            .filter(|version| plain_version(version))
+    }
+
+    /// Install and Update send `unit`'s NBT Manager from now on: the release
+    /// downloaded for it earlier, then the chosen or newest one online. A
+    /// release built in (a test kit) is for its unit only.
+    fn select_unit(&mut self, unit: &'static unit::Profile) {
+        if unit == self.unit {
+            return;
+        }
+        if self.own.is_some() {
+            self.log(format!(
+                "This installer carries NBT Manager for the {} only: for the {}, use the published installer.",
+                self.unit.name, unit.name
+            ));
+            return;
+        }
+        self.log(format!(
+            "Install and Update send NBT Manager for the {} from now on.",
+            unit.name
+        ));
+        self.set_unit(unit);
+        self.bundle = None;
+        self.beta = false;
+        self.take_kept();
+        if bundle::takes_files() {
+            self.fetch();
+        }
+    }
+
+    /// The unit chosen, kept for the next start with its own version choice.
+    fn set_unit(&mut self, unit: &'static unit::Profile) {
+        self.unit = unit;
+        self.keep(
+            UNIT,
+            (unit != &unit::EVO).then_some(unit.platform.as_bytes()),
+        );
+        self.version = self.kept_version();
+        self.listed.clear();
+    }
+
     /// Install and Update send the release in `path` from now on, when it is
-    /// a signed NBT Manager release this installer may send. `download`:
-    /// whether it is a beta, for a release this installer downloaded.
+    /// a signed NBT Manager release this installer may send, for the head
+    /// unit connected to if any. `download`: whether it is a beta, for a
+    /// release this installer downloaded for the chosen unit.
     fn take_file(&mut self, path: &Path, download: Option<bool>) {
         match bundle::supplied_file(path) {
+            Some(taken) if download.is_some() && taken.unit != self.unit => self.log(format!(
+                "The download is not NBT Manager for the {}: it is not used.",
+                self.unit.name
+            )),
+            Some(taken) if self.car.is_some_and(|car| car != taken.unit) => {
+                let car = self.car.unwrap_or(taken.unit);
+                self.log(format!(
+                    "{} is NBT Manager for the {}, and this head unit is an {}: it is not used. Take the {}'s release (nbt-manager-<version>{}.nbtr).",
+                    path.display(),
+                    taken.unit.name,
+                    car.name,
+                    car.name,
+                    car.tag,
+                ));
+            }
             Some(taken) => {
                 let beta = download.unwrap_or(false);
+                if taken.unit != self.unit {
+                    self.set_unit(taken.unit);
+                }
                 self.log(match download {
                     Some(_) => format!(
-                        "Downloaded. Install and Update now send NBT Manager {}{}, sequence {}.",
+                        "Downloaded. Install and Update now send NBT Manager {}{} for the {}, sequence {}.",
                         taken.version,
                         beta_tag(beta),
+                        taken.unit.name,
                         taken.sequence
                     ),
                     None => format!(
-                        "Install and Update now send NBT Manager {} (sequence {}), from {}.",
+                        "Install and Update now send NBT Manager {} for the {} (sequence {}), from {}.",
                         taken.version,
+                        taken.unit.name,
                         taken.sequence,
                         path.display()
                     ),
@@ -245,6 +330,7 @@ impl App {
             return;
         };
         let request = fetch::Request {
+            unit: self.unit,
             compatibility: self.bundle.as_ref().map_or_else(
                 || DEFAULT_COMPATIBILITY.to_owned(),
                 |bundle| bundle.compatibility.clone(),
@@ -259,12 +345,17 @@ impl App {
         fetch::start(request, send);
         self.fetching = Some(receive);
         self.fetched = (0, 0);
+        let unit = self.unit.name;
         self.log(match (&self.version, self.betas) {
-            (Some(version), _) => format!("Looking up NBT Manager {version} online…"),
-            (None, true) => {
-                "Looking up the newest NBT Manager release online, betas included…".to_owned()
+            (Some(version), _) => {
+                format!("Looking up NBT Manager {version} for the {unit} online…")
             }
-            (None, false) => "Looking up the newest stable NBT Manager release online…".to_owned(),
+            (None, true) => format!(
+                "Looking up the newest NBT Manager release for the {unit} online, betas included…"
+            ),
+            (None, false) => {
+                format!("Looking up the newest stable NBT Manager release for the {unit} online…")
+            }
         });
     }
 
@@ -293,7 +384,10 @@ impl App {
     }
 
     fn keep_version(&mut self, version: Option<String>) {
-        self.keep(VERSION, version.as_deref().map(str::as_bytes));
+        self.keep(
+            &version_file(self.unit),
+            version.as_deref().map(str::as_bytes),
+        );
         self.version = version;
     }
 
@@ -369,7 +463,7 @@ impl App {
                 }
                 fetch::Event::Nothing => self.log(match self.bundle {
                     Some(_) => format!("Nothing newer is published. {sends}"),
-                    None => format!("No NBT Manager release is published for these head units. {sends}"),
+                    None => format!("No NBT Manager release is published for the {} yet. {sends}", self.unit.name),
                 }),
                 fetch::Event::Downloading { version, size: bytes, beta } => {
                     self.fetched = (0, bytes);
@@ -502,10 +596,14 @@ impl App {
         }
     }
 
-    /// Install and Update can send a release: there is one, and no
-    /// operation or download is running.
+    /// Install and Update can send a release: there is one, for the head
+    /// unit connected to, and no operation or download is running.
     fn sendable(&self) -> bool {
-        self.bundle.is_some() && !self.updating && self.fetching.is_none()
+        self.bundle
+            .as_ref()
+            .is_some_and(|bundle| self.car.is_none_or(|car| car == bundle.unit))
+            && !self.updating
+            && self.fetching.is_none()
     }
 
     fn start_transfer(&mut self) {
@@ -635,7 +733,10 @@ impl App {
                     self.progress = (0, bytes);
                     self.progress_since = None;
                 }
-                ssh::Event::Unit(unit) => self.car = Some(unit),
+                ssh::Event::Unit(unit) => {
+                    self.car = Some(unit);
+                    self.select_unit(unit);
+                }
                 ssh::Event::Target(target) => {
                     self.target = target;
                     self.phase = None;
@@ -836,12 +937,28 @@ impl eframe::App for App {
                 }
             });
             ui.horizontal_wrapped(|ui| {
+                let idle = bundle::takes_files() && self.fetching.is_none() && !self.updating;
+                let mut chosen = self.unit;
+                ui.add_enabled_ui(idle && self.car.is_none() && self.own.is_none(), |ui| {
+                    egui::ComboBox::from_id_salt("unit")
+                        .selected_text(self.unit.title())
+                        .show_ui(ui, |ui| {
+                            for unit in unit::PROFILES {
+                                ui.selectable_value(&mut chosen, unit, unit.title());
+                            }
+                        })
+                })
+                .response
+                .on_hover_text("The head unit NBT Manager is for. Connect chooses it by itself.")
+                .on_disabled_hover_text("Chosen by the head unit connected to, or by the release this installer carries.");
+                if chosen != self.unit {
+                    self.select_unit(chosen);
+                }
                 ui.label(match &self.bundle {
                     Some(bundle) => format!("Sends NBT Manager {}{}.", bundle.version, beta_tag(self.beta)),
                     None if self.fetching.is_some() => "Looking up NBT Manager…".to_owned(),
                     None => "No NBT Manager release yet.".to_owned(),
                 });
-                let idle = bundle::takes_files() && self.fetching.is_none() && !self.updating;
                 let mut betas = self.betas;
                 if ui
                     .add_enabled(idle, egui::Checkbox::new(&mut betas, "Beta releases"))
@@ -1051,26 +1168,40 @@ impl eframe::App for App {
                             self.restart_prompt = true;
                         }
                     });
+                    let car = self.car.unwrap_or(&unit::EVO);
+                    if bench::command(&bench::Action::DisplayTest, car).is_some() {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .button("Display test")
+                                .on_hover_text("Checks that NBT Manager can draw on the car's screen: a test picture shows for a few seconds and each result appears in the log. Collect everything keeps its lines. Update NBT Manager first.")
+                                .clicked()
+                            {
+                                self.bench(bench::Action::DisplayTest);
+                            }
+                        });
+                    }
+                    if car.capture {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .button("Shim on")
+                                .on_hover_text("Turns the automatic shim on again after it failed or was turned off.")
+                                .clicked()
+                            {
+                                self.bench(bench::Action::Shim(true));
+                            }
+                            if ui
+                                .button("Shim off")
+                                .on_hover_text("iDrive starts without the shim from its next start, until Shim on.")
+                                .clicked()
+                            {
+                                self.bench(bench::Action::Shim(false));
+                            }
+                        });
+                    }
                     ui.horizontal_wrapped(|ui| {
                         if ui
-                            .button("Shim on")
-                            .on_hover_text("Turns the automatic shim on again after it failed or was turned off.")
-                            .clicked()
-                        {
-                            self.bench(bench::Action::Shim(true));
-                        }
-                        if ui
-                            .button("Shim off")
-                            .on_hover_text("iDrive starts without the shim from its next start, until Shim on.")
-                            .clicked()
-                        {
-                            self.bench(bench::Action::Shim(false));
-                        }
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .add_enabled(self.test_app.is_some(), egui::Button::new("Install test application v1"))
-                            .on_disabled_hover_text("This installer was built without a test application.")
+                            .add_enabled(self.test_app.is_some() && car == &unit::EVO, egui::Button::new("Install test application v1"))
+                            .on_disabled_hover_text("This installer was built without a test application, or the head unit is not an NBT Evo (the test application is an NBT Evo program).")
                             .clicked()
                         {
                             self.bench(bench::Action::ProvisionTestApp);
@@ -1412,8 +1543,16 @@ const DEFAULT_COMPATIBILITY: &str = "nbt-evo-dev";
 const RELEASES: &str = "releases";
 /// In the data folder: present when the user unticked Beta releases.
 const STABLE_ONLY: &str = "stable-only";
-/// In the data folder: the version the user chose instead of the newest.
+/// In the data folder: the version the user chose instead of the newest, for
+/// NBT Evo; another unit's file ends with its tag (`version-x86`).
 const VERSION: &str = "version";
+/// In the data folder: the platform of the unit chosen, when not NBT Evo.
+const UNIT: &str = "unit";
+
+/// The data file of the version chosen for `unit`'s releases.
+fn version_file(unit: &unit::Profile) -> String {
+    format!("{VERSION}{}", unit.tag)
+}
 
 /// A version as the catalog may name it.
 fn plain_version(version: &str) -> bool {
@@ -1580,6 +1719,81 @@ mod tests {
         let (_send, receive) = mpsc::channel();
         app.fetching = Some(receive);
         assert!(!app.sendable());
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    fn release_for(unit: &'static unit::Profile) -> bundle::Bundle {
+        bundle::Bundle {
+            release: b"",
+            launcher: b"",
+            key: b"",
+            sha256: String::new(),
+            compatibility: "nbt-evo-dev".into(),
+            version: "0.49.0".into(),
+            sequence: 49000,
+            unit,
+        }
+    }
+
+    #[test]
+    fn the_unit_follows_the_choice_then_the_head_unit_connected_to() {
+        let folder = std::env::temp_dir().join(format!("nbt-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let mut app = App {
+            data: Some(folder.clone()),
+            ..App::default()
+        };
+        assert_eq!(app.unit, &unit::EVO);
+        app.keep_version(Some("0.48.0".into()));
+        app.bundle = Some(release_for(&unit::EVO));
+        // Chosen: kept for the next start, with its own version choice.
+        app.select_unit(&unit::ORIGINAL_NBT);
+        app.fetching = None;
+        assert!(app.bundle.is_none() && app.version.is_none());
+        assert_eq!(
+            std::fs::read_to_string(folder.join(UNIT)).unwrap(),
+            "qnx6.5-x86"
+        );
+        app.keep_version(Some("0.49.0".into()));
+        assert!(folder.join("version-x86").exists());
+        let again = App::started(Some(folder.clone()), Some(folder.join("none")));
+        assert_eq!(again.unit, &unit::ORIGINAL_NBT);
+        assert_eq!(again.version.as_deref(), Some("0.49.0"));
+        // Connected to an NBT Evo: its releases again, and its version choice.
+        let (send, receive) = mpsc::channel();
+        app.receiver = Some(receive);
+        app.bundle = Some(release_for(&unit::ORIGINAL_NBT));
+        send.send(ssh::Event::Connected).unwrap();
+        send.send(ssh::Event::Unit(&unit::EVO)).unwrap();
+        send.send(ssh::Event::Target(true)).unwrap();
+        app.poll();
+        app.fetching = None;
+        assert_eq!((app.car, app.unit), (Some(&unit::EVO), &unit::EVO));
+        assert_eq!(app.version.as_deref(), Some("0.48.0"));
+        assert!(!folder.join(UNIT).exists());
+        assert!(
+            app.log_text()
+                .contains("Install and Update send NBT Manager for the NBT Evo from now on."),
+            "{}",
+            app.log_text()
+        );
+        // Another unit's release is never sent to it; its own is.
+        app.bundle = Some(release_for(&unit::ORIGINAL_NBT));
+        assert!(!app.sendable());
+        app.bundle = Some(release_for(&unit::EVO));
+        assert!(app.sendable());
+        // A release built in fixes the unit.
+        let mut kit = App {
+            own: Some(49000),
+            bundle: Some(release_for(&unit::EVO)),
+            ..App::default()
+        };
+        kit.select_unit(&unit::ORIGINAL_NBT);
+        assert!(kit.unit == &unit::EVO && kit.bundle.is_some() && kit.fetching.is_none());
+        assert!(
+            kit.log_text()
+                .ends_with("for the original NBT, use the published installer.")
+        );
         let _ = std::fs::remove_dir_all(&folder);
     }
 

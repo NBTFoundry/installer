@@ -2088,6 +2088,10 @@ async fn run_bench_command(
     events: &mpsc::Sender<Event>,
 ) -> (bool, String) {
     let (command, inputs): (Option<String>, Vec<&[u8]>) = match (&action, &test_app) {
+        // The bundled test application is an NBT Evo program.
+        (bench::Action::ProvisionTestApp, _) if unit != &unit::EVO => {
+            return (false, unavailable(unit));
+        }
         (bench::Action::ProvisionTestApp, Some(app)) => (
             bench::provision(
                 &app.compatibility,
@@ -4417,17 +4421,19 @@ mod tests {
                 "Display test: DISPLAY OK"
             ]
         );
-        // No capture shim on the original NBT.
-        commands
-            .send(Command::Bench {
-                action: bench::Action::Shim(true),
-                test_app: None,
-            })
-            .unwrap();
-        assert!(matches!(
-            next(&receive),
-            Event::BenchFinished { ok: false, message } if message == "This tool is not available on the original NBT."
-        ));
+        // No capture shim on the original NBT, nor the NBT Evo test application.
+        for action in [bench::Action::Shim(true), bench::Action::ProvisionTestApp] {
+            commands
+                .send(Command::Bench {
+                    action,
+                    test_app: None,
+                })
+                .unwrap();
+            assert!(matches!(
+                next(&receive),
+                Event::BenchFinished { ok: false, message } if message == "This tool is not available on the original NBT."
+            ));
+        }
         commands.send(Command::Disconnect).unwrap();
         assert!(matches!(next(&receive), Event::Finished(_)));
     }

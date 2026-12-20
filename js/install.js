@@ -1,25 +1,42 @@
 // SPDX-License-Identifier: MPL-2.0
 async function installManager(c, file, update) {
+  const unit = c.unit;
+  if (!unit) throw failure();
   const r = await c.host.prepareRelease(file);
   let path;
   let ownsFolder = false;
+  // NBT Evo's plugin folder is remounted writable around the write; the original NBT's is writable.
+  const steps = [];
+  if (unit.partition) steps.push('Making the iDrive plugin folder writable');
+  steps.push('Uploading the launcher', update ? 'Sending the update' : 'Installing NBT Manager',
+    'Updating the launcher and iDrive entry', 'Removing the staging folder');
+  if (unit.partition) steps.push('Making the iDrive plugin folder read-only');
+  const phase = (label, bytes = 0) => c.phase(steps.indexOf(label), steps.length, label, bytes);
   try {
+    // Hosts from the original NBT's on name the release's unit; the native side refuses it too.
+    const released = r.platform === undefined ? EVO : unitOf(r.platform);
+    if (released !== unit) {
+      c.note(`This NBT Manager release is for the ${released ? released.name : 'another head unit'}, and this head unit is an ${unit.name}: nothing was sent. Choose the ${unit.name}'s release, then try again.`);
+      throw failure();
+    }
     const nonce = c.host.nonce();
     if (!/^[0-9a-f]{32}$/.test(nonce) || !/^[a-z0-9_.-]{1,48}$/.test(r.compatibility)
         || !/^[0-9a-f]{64}$/.test(r.sha256)) throw failure();
     path = '/tmp/nbt-manager-' + nonce;
-    c.phase(0, 6, 'Making the iDrive plugin folder writable');
-    await c.step(REMOUNT, 'OK\n');
-    try { await c.execute(TIGHTEN_PLUGINS, '', '', 256, 30); } catch {}
+    if (unit.partition) {
+      phase('Making the iDrive plugin folder writable');
+      await c.step(remount(unit), 'OK\n');
+    }
+    try { await c.execute(tightenPlugins(unit), '', '', 256, 30); } catch {}
     try { await c.execute(TIGHTEN_VAR_OPT, '', '', 256, 30); } catch {}
-    c.phase(1, 6, 'Uploading the launcher', r.launcherSize);
+    phase('Uploading the launcher', r.launcherSize);
     await c.step(`umask 077; mkdir ${path} && echo CREATED`, 'CREATED\n');
     ownsFolder = true;
     await c.step(`cat > ${path}/launcher && chmod 700 ${path}/launcher && echo READY`, 'READY\n', '', 'launcher', 600);
-    c.phase(2, 6, update ? 'Sending the update' : 'Installing NBT Manager', r.size + (update ? 0 : r.keySize));
+    phase(update ? 'Sending the update' : 'Installing NBT Manager', r.size + (update ? 0 : r.keySize));
     if (update) {
       await c.step(`${path}/launcher --stage-update ${r.size} ${r.sha256}`, 'PENDING\n', '', 'release', 600);
-      c.phase(3, 6, 'Updating the launcher and iDrive entry');
+      phase('Updating the launcher and iDrive entry');
       try {
         const refresh = await c.execute(`${path}/launcher --refresh-setup`, '', '', 4096, 120);
         if (succeeded(refresh, 'REFRESHED plugin\n')) c.emit({ type: 'restartNeeded' });
@@ -31,13 +48,15 @@ async function installManager(c, file, update) {
     }
   } finally {
     if (ownsFolder) {
-      c.phase(4, 6, 'Removing the staging folder');
+      phase('Removing the staging folder');
       try { await c.step(`rm -rf ${path}; test ! -e ${path}`, ''); }
       catch { c.note('The staging folder could not be removed. It is cleared at the next reboot.'); }
     }
-    c.phase(5, 6, 'Making the iDrive plugin folder read-only');
-    try { await c.step(READ_ONLY, 'OK\n'); }
-    catch { c.note('Could not confirm that the plugin partition is read-only.'); }
+    if (unit.partition) {
+      phase('Making the iDrive plugin folder read-only');
+      try { await c.step(readOnly(unit), 'OK\n'); }
+      catch { c.note('Could not confirm that the plugin partition is read-only.'); }
+    }
     c.host.releasePrepared(r.handle);
   }
 }

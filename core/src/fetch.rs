@@ -6,12 +6,18 @@
 //! release of its own (a test kit) looks only when asked and takes only a
 //! newer one.
 //!
+//! Each head unit has its own releases: the catalog's `apps` are NBT Evo's
+//! (older installers and phones read only those), another unit's are under
+//! `platforms.<platform>.apps`, in the same shape. A request is for one unit,
+//! and its download is kept beside the other units' (the unit's tag in the
+//! name).
+//!
 //! Untrusted, bounded input: the catalog may only name a file in NBT Manager's
 //! own GitHub releases, its size and SHA-256 are checked here, and
 //! [`bundle::supplied_file`] checks its signature against the built-in key
 //! before anything is sent to a car.
 
-use crate::{bundle, net, release};
+use crate::{bundle, net, release, unit};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -47,6 +53,8 @@ pub struct Offer {
 
 /// What to look up.
 pub struct Request {
+    /// The head unit the release is for.
+    pub unit: &'static unit::Profile,
     /// Head units the release must be for.
     pub compatibility: String,
     /// Offer betas too: the newest release, whatever it is.
@@ -127,7 +135,12 @@ async fn run(request: &Request, events: &mpsc::Sender<Event>) -> Result<(), Erro
     let catalog = timeout(CATALOG_TIME, get(CATALOG_URL, CATALOG_MAX, |_, _| {}))
         .await
         .map_err(|_| Error::Offline)??;
-    let mut offers = listed(&catalog, &request.compatibility, request.betas)?;
+    let mut offers = listed(
+        &catalog,
+        request.unit,
+        &request.compatibility,
+        request.betas,
+    )?;
     offers.retain(|offer| offer.sequence >= request.oldest);
     let _ = events.send(Event::Listed(offers.clone()));
     let Some(offer) = pick(&offers, request.version.as_deref()).cloned() else {
@@ -161,8 +174,14 @@ async fn run(request: &Request, events: &mpsc::Sender<Event>) -> Result<(), Erro
     if data.len() != offer.size || release::hash_hex(&data) != offer.sha256 {
         return Err(Error::Download);
     }
-    let path =
-        store(&request.folder, &offer.version, offer.beta, &data).map_err(|_| Error::Disk)?;
+    let path = store(
+        &request.folder,
+        request.unit,
+        &offer.version,
+        offer.beta,
+        &data,
+    )
+    .map_err(|_| Error::Disk)?;
     let _ = events.send(Event::Ready {
         version: offer.version,
         path,
@@ -171,11 +190,25 @@ async fn run(request: &Request, events: &mpsc::Sender<Event>) -> Result<(), Erro
     Ok(())
 }
 
-/// The catalog's NBT Manager releases for `compatibility`, stable ones or,
-/// with `betas`, all, newest first.
-fn listed(catalog: &[u8], compatibility: &str, betas: bool) -> Result<Vec<Offer>, Error> {
+/// The catalog's NBT Manager releases for `unit` and `compatibility`, stable
+/// ones or, with `betas`, all, newest first. None for a unit the catalog does
+/// not list yet.
+fn listed(
+    catalog: &[u8],
+    unit: &'static unit::Profile,
+    compatibility: &str,
+    betas: bool,
+) -> Result<Vec<Offer>, Error> {
     let catalog: serde_json::Value = serde_json::from_slice(catalog).map_err(|_| Error::Catalog)?;
-    let apps = catalog["apps"].as_array().ok_or(Error::Catalog)?;
+    let section = if unit == &unit::EVO {
+        &catalog
+    } else {
+        match &catalog["platforms"][unit.platform] {
+            serde_json::Value::Null if catalog.is_object() => return Ok(Vec::new()),
+            section => section,
+        }
+    };
+    let apps = section["apps"].as_array().ok_or(Error::Catalog)?;
     let Some(manager) = apps.iter().find(|app| app["id"] == "manager") else {
         return Ok(Vec::new());
     };
@@ -187,7 +220,7 @@ fn listed(catalog: &[u8], compatibility: &str, betas: bool) -> Result<Vec<Offer>
             (betas || release["prerelease"] != true)
                 && release["compat"].as_str() == Some(compatibility)
         })
-        .filter_map(offer)
+        .filter_map(|release| offer(release, unit))
         .collect();
     offers.sort_by_key(|offer| std::cmp::Reverse(offer.sequence));
     offers.dedup_by_key(|offer| offer.sequence);
@@ -202,8 +235,9 @@ fn pick<'a>(offers: &'a [Offer], version: Option<&str>) -> Option<&'a Offer> {
     }
 }
 
-/// One catalog release as an offer; `None` when anything about it is off.
-fn offer(release: &serde_json::Value) -> Option<Offer> {
+/// One catalog release as an offer of `unit`'s release file; `None` when
+/// anything about it is off.
+fn offer(release: &serde_json::Value, unit: &'static unit::Profile) -> Option<Offer> {
     let version = release["version"].as_str()?;
     let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
     if version.is_empty() || version.len() > 48 || !version.chars().all(plain) {
@@ -216,7 +250,7 @@ fn offer(release: &serde_json::Value) -> Option<Offer> {
     let file = release["files"].as_array()?.iter().find(|file| {
         file["name"]
             .as_str()
-            .is_some_and(|name| name.ends_with(".nbtr"))
+            .is_some_and(|name| name.ends_with(SUFFIX) && unit::by_file_name(name) == unit)
     })?;
     // A format this installer cannot read is left out (an older catalog has none).
     if file
@@ -443,8 +477,8 @@ const SUFFIX: &str = ".nbtr";
 /// Before [`SUFFIX`] in a beta's file name.
 const BETA: &str = "-beta";
 
-/// The release files kept in `folder`.
-fn files(folder: &Path) -> Vec<PathBuf> {
+/// `unit`'s release files kept in `folder`.
+fn files(folder: &Path, unit: &'static unit::Profile) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(folder) else {
         return Vec::new();
     };
@@ -452,24 +486,35 @@ fn files(folder: &Path) -> Vec<PathBuf> {
         .filter_map(|entry| entry.ok())
         .filter(|entry| {
             entry.file_type().is_ok_and(|kind| kind.is_file())
-                && entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| name.starts_with(PREFIX) && name.ends_with(SUFFIX))
+                && entry.file_name().to_str().is_some_and(|name| {
+                    name.starts_with(PREFIX)
+                        && name.ends_with(SUFFIX)
+                        && unit::by_file_name(name) == unit
+                })
         })
         .map(|entry| entry.path())
         .collect()
 }
 
-/// Saves a download as the one release kept in `folder`.
-fn store(folder: &Path, version: &str, beta: bool, data: &[u8]) -> io::Result<PathBuf> {
+/// Saves a download as the one release of `unit` kept in `folder`.
+fn store(
+    folder: &Path,
+    unit: &'static unit::Profile,
+    version: &str,
+    beta: bool,
+    data: &[u8],
+) -> io::Result<PathBuf> {
     fs::create_dir_all(folder)?;
-    let name = format!("{PREFIX}{version}{}{SUFFIX}", if beta { BETA } else { "" });
+    let name = format!(
+        "{PREFIX}{version}{}{}{SUFFIX}",
+        unit.tag,
+        if beta { BETA } else { "" }
+    );
     let path = folder.join(&name);
     let part = folder.join(format!("{name}.part"));
     fs::write(&part, data)?;
     fs::rename(&part, &path)?;
-    for other in files(folder) {
+    for other in files(folder, unit) {
         if other != path {
             let _ = fs::remove_file(other);
         }
@@ -477,12 +522,12 @@ fn store(folder: &Path, version: &str, beta: bool, data: &[u8]) -> io::Result<Pa
     Ok(path)
 }
 
-/// The release an earlier download left in `folder`, and whether it is a
-/// beta, when this installer can use it and its embedded release, if any, is
-/// older. A file it cannot use stays until the next download replaces it.
-pub fn kept(folder: &Path) -> Option<(bundle::Bundle, bool)> {
+/// The release of `unit` an earlier download left in `folder`, and whether it
+/// is a beta, when this installer can use it and its embedded release, if any,
+/// is older. A file it cannot use stays until the next download replaces it.
+pub fn kept(folder: &Path, unit: &'static unit::Profile) -> Option<(bundle::Bundle, bool)> {
     let embedded = bundle::load().0.map(|bundle| bundle.sequence);
-    files(folder)
+    files(folder, unit)
         .iter()
         .filter_map(|path| {
             let beta = path
@@ -491,6 +536,7 @@ pub fn kept(folder: &Path) -> Option<(bundle::Bundle, bool)> {
                 .is_some_and(|name| name.ends_with(&format!("{BETA}{SUFFIX}")));
             bundle::supplied_file(path).map(|found| (found, beta))
         })
+        .filter(|(found, _)| found.unit == unit)
         .filter(|(found, _)| embedded.is_none_or(|sequence| found.sequence > sequence))
         .max_by_key(|(found, _)| found.sequence)
 }
@@ -549,7 +595,7 @@ mod tests {
             beta: false,
         };
         let listed = catalog(&listed);
-        let stables = super::listed(&listed, "nbt-evo-dev", false).unwrap();
+        let stables = super::listed(&listed, &unit::EVO, "nbt-evo-dev", false).unwrap();
         let older = stables[1].clone();
         assert_eq!(
             (stables.len(), stables[0].clone(), older.version.as_str()),
@@ -567,16 +613,16 @@ mod tests {
             sha256: SHA.into(),
             beta: true,
         };
-        let all = super::listed(&listed, "nbt-evo-dev", true).unwrap();
+        let all = super::listed(&listed, &unit::EVO, "nbt-evo-dev", true).unwrap();
         assert_eq!(all, vec![beta.clone(), stable, older]);
         assert_eq!(pick(&all, Some("0.11.0")), Some(&beta));
         for betas in [false, true] {
             assert_eq!(
-                super::listed(&catalog(""), "nbt-evo-dev", betas),
+                super::listed(&catalog(""), &unit::EVO, "nbt-evo-dev", betas),
                 Ok(vec![])
             );
             assert_eq!(
-                super::listed(br#"{"apps":[]}"#, "nbt-evo-dev", betas),
+                super::listed(br#"{"apps":[]}"#, &unit::EVO, "nbt-evo-dev", betas),
                 Ok(vec![])
             );
         }
@@ -585,7 +631,10 @@ mod tests {
             br#"{"apps":3}"#,
             br#"{"apps":[{"id":"manager"}]}"#,
         ] {
-            assert_eq!(super::listed(bad, "nbt-evo-dev", true), Err(Error::Catalog));
+            assert_eq!(
+                super::listed(bad, &unit::EVO, "nbt-evo-dev", true),
+                Err(Error::Catalog)
+            );
         }
     }
 
@@ -683,8 +732,8 @@ mod tests {
     #[ignore]
     async fn live_catalog_and_download() {
         let catalog = get(CATALOG_URL, CATALOG_MAX, |_, _| {}).await.unwrap();
-        let stable = listed(&catalog, "nbt-evo-dev", false).unwrap()[0].clone();
-        let all = listed(&catalog, "nbt-evo-dev", true).unwrap();
+        let stable = listed(&catalog, &unit::EVO, "nbt-evo-dev", false).unwrap()[0].clone();
+        let all = listed(&catalog, &unit::EVO, "nbt-evo-dev", true).unwrap();
         let offer = all[0].clone();
         assert!(!stable.beta && offer.sequence >= stable.sequence && all.len() > 1);
         let mut last = 0;
@@ -693,22 +742,77 @@ mod tests {
             .unwrap();
         assert_eq!((data.len(), last), (offer.size, offer.size));
         assert_eq!(release::hash_hex(&data), offer.sha256);
+        // The original NBT's, once the catalog lists them: their own files.
+        for offer in listed(&catalog, &unit::ORIGINAL_NBT, "nbt-evo-dev", true).unwrap() {
+            assert!(offer.url.ends_with("-x86.nbtr"), "{}", offer.url);
+        }
+    }
+
+    #[test]
+    fn each_unit_reads_its_own_releases() {
+        let evo = entry(
+            "0.50.0",
+            "50000",
+            "",
+            &format!("{RELEASES}v0.50.0/nbt-manager-0.50.0.nbtr"),
+        );
+        let x86_url = format!("{RELEASES}v0.50.0/nbt-manager-0.50.0-x86.nbtr");
+        let x86 = entry("0.50.0", "50000", r#","prerelease":true"#, &x86_url)
+            .replace("nbt-manager-0.50.0.nbtr", "nbt-manager-0.50.0-x86.nbtr");
+        let both = format!(
+            r#"{{"schema":1,"apps":[{{"id":"manager","releases":[{evo}]}}],"platforms":{{"qnx6.5-x86":{{"apps":[{{"id":"manager","releases":[{x86}]}}]}}}}}}"#
+        );
+        let original = |catalog: &[u8], betas| {
+            super::listed(catalog, &unit::ORIGINAL_NBT, "nbt-evo-dev", betas)
+        };
+        let offers = original(both.as_bytes(), true).unwrap();
+        assert_eq!(
+            (offers.len(), offers[0].url.as_str(), offers[0].beta),
+            (1, x86_url.as_str(), true)
+        );
+        assert_eq!(original(both.as_bytes(), false), Ok(vec![]));
+        let evo_offers = super::listed(both.as_bytes(), &unit::EVO, "nbt-evo-dev", true).unwrap();
+        assert!(evo_offers.len() == 1 && evo_offers[0].url.ends_with("/nbt-manager-0.50.0.nbtr"));
+        // A catalog without the unit: nothing offered, not an error.
+        assert_eq!(original(&catalog(&evo), true), Ok(vec![]));
+        assert_eq!(original(br#"{"apps":[],"platforms":{}}"#, true), Ok(vec![]));
+        // Another unit's file in a record is never offered.
+        let swapped = format!(
+            r#"{{"apps":[{{"id":"manager","releases":[{x86}]}}],"platforms":{{"qnx6.5-x86":{{"apps":[{{"id":"manager","releases":[{evo}]}}]}}}}}}"#
+        );
+        assert_eq!(original(swapped.as_bytes(), true), Ok(vec![]));
+        assert_eq!(
+            super::listed(swapped.as_bytes(), &unit::EVO, "nbt-evo-dev", true),
+            Ok(vec![])
+        );
+        for bad in [
+            &br#"{"apps":[],"platforms":{"qnx6.5-x86":{}}}"#[..],
+            br#"{"apps":[],"platforms":{"qnx6.5-x86":{"apps":3}}}"#,
+            br#"[]"#,
+        ] {
+            assert_eq!(original(bad, true), Err(Error::Catalog));
+        }
     }
 
     #[test]
     fn one_download_is_kept_and_only_a_signed_release_is_used() {
         let folder = std::env::temp_dir().join(format!("nbt-fetch-{}", std::process::id()));
         let _ = fs::remove_dir_all(&folder);
-        let first = store(&folder, "0.9.0", false, b"old").unwrap();
+        let first = store(&folder, &unit::EVO, "0.9.0", false, b"old").unwrap();
         fs::write(folder.join("notes.txt"), b"mine").unwrap();
-        let second = store(&folder, "0.10.0", true, b"new").unwrap();
-        assert!(!first.exists() && second.exists());
+        // The other unit's download stays beside it.
+        let x86 = store(&folder, &unit::ORIGINAL_NBT, "0.9.0", true, b"x86").unwrap();
+        assert_eq!(x86.file_name().unwrap(), "nbt-manager-0.9.0-x86-beta.nbtr");
+        let second = store(&folder, &unit::EVO, "0.10.0", true, b"new").unwrap();
+        assert!(!first.exists() && second.exists() && x86.exists());
         assert_eq!(second.file_name().unwrap(), "nbt-manager-0.10.0-beta.nbtr");
-        assert_eq!(files(&folder), vec![second.clone()]);
+        assert_eq!(files(&folder, &unit::EVO), vec![second.clone()]);
+        assert_eq!(files(&folder, &unit::ORIGINAL_NBT), vec![x86.clone()]);
         assert!(folder.join("notes.txt").exists());
         // Not a signed release: never used.
-        assert!(kept(&folder).is_none());
+        assert!(kept(&folder, &unit::EVO).is_none());
+        assert!(kept(&folder, &unit::ORIGINAL_NBT).is_none());
         fs::remove_dir_all(&folder).unwrap();
-        assert!(kept(&folder).is_none());
+        assert!(kept(&folder, &unit::EVO).is_none());
     }
 }

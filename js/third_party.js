@@ -188,7 +188,7 @@ async function executeThirdPartyRemoval(c, items, status) {
   try {
     if (needsRemount) {
       c.phase(0, count, 'Making the iDrive plugin folder writable');
-      await c.step(REMOUNT, 'OK\n');
+      await c.step(remount(EVO), 'OK\n');
       remounted = true;
     }
     c.phase(needsRemount ? 1 : 0, count, 'Removing third-party files');
@@ -197,7 +197,7 @@ async function executeThirdPartyRemoval(c, items, status) {
   } finally {
     if (remounted) {
       c.phase(2, count, 'Making the iDrive plugin folder read-only again');
-      try { await c.step(READ_ONLY, 'OK\n'); }
+      try { await c.step(readOnly(EVO), 'OK\n'); }
       catch { c.note('Could not confirm that the plugin partition is read-only.'); }
     }
     await checkThirdParty(c);

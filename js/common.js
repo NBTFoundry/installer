@@ -3,15 +3,36 @@ const VAR_OPT = '/var/opt';
 const ROOT = VAR_OPT + '/nbt-manager';
 const MANAGER = ROOT + '/manager';
 const LAUNCHER = MANAGER + '/nbt-manager-launcher';
-const PLUGINS = '/opt/hmi/ID5/data/ro/Plugins';
-const VAR_PLUGINS = '/var/opt/hmi/data/ID5/Plugins';
+// The head units by release platform, as core/src/unit.rs (actions.test.mjs compares them): iDrive's
+// folder whose Plugins holds NBT Manager's plugin, its other plugin folder, the partition remounted
+// writable around a plugin write (none: always writable), and the capture shim.
+const UNITS = {
+  'qnx6.5-armv7le': { name: 'NBT Evo', hmi: '/opt/hmi/ID5/data/ro', otherPlugins: '/var/opt/hmi/data/ID5/Plugins',
+    partition: '/net/hu-omap/fs/sda0', capture: true },
+  'qnx6.5-x86': { name: 'original NBT', hmi: '/var/opt/hmi/data/rw', otherPlugins: '/opt/hmi/data/ro/Plugins',
+    partition: null, capture: false },
+};
+const EVO = UNITS['qnx6.5-armv7le'];
+// The unit of the target event's `platform`; NBT Evo for a host that sends none (older ones run
+// only on it), null for one this core does not know.
+function unitOf(platform) {
+  if (platform === undefined || platform === null) return EVO;
+  return typeof platform === 'string' && Object.prototype.hasOwnProperty.call(UNITS, platform) ? UNITS[platform] : null;
+}
+function pluginsOf(unit) { return unit.hmi + '/Plugins'; }
+function remount(unit) { return unit.partition ? `mount -uw ${unit.partition} && echo OK` : null; }
+function readOnly(unit) { return unit.partition ? `mount -ur ${unit.partition} && echo OK` : null; }
+function tightenPlugins(unit) {
+  const p = pluginsOf(unit);
+  return `if test ! -L ${p} && test -d ${p}; then chmod 755 ${p}; fi; echo OK`;
+}
+// Third-party plugins are known on NBT Evo only (third_party.js).
+const PLUGINS = pluginsOf(EVO);
+const VAR_PLUGINS = EVO.otherPlugins;
 const OPT_AA = '/opt/aa';
 const VAR_AA = '/var/opt/aa';
 const VAR_NBTAPP = '/var/opt/nbtapp';
-const REMOUNT = 'mount -uw /net/hu-omap/fs/sda0 && echo OK';
-const TIGHTEN_PLUGINS = `if test ! -L ${PLUGINS} && test -d ${PLUGINS}; then chmod 755 ${PLUGINS}; fi; echo OK`;
 const TIGHTEN_VAR_OPT = `if test ! -L ${VAR_OPT} && test -d ${VAR_OPT}; then chmod 755 ${VAR_OPT}; fi; echo OK`;
-const READ_ONLY = 'mount -ur /net/hu-omap/fs/sda0 && echo OK';
 function succeeded(r, expected) {
   return r.exit === 0 && !r.signal && !r.truncated && r.stdout === expected;
 }
@@ -32,5 +53,7 @@ function context(host, emit) {
     if (!succeeded(r, expected)) throw failure();
     return r;
   }
-  return { host, emit, phase, note, execute, step };
+  // `unit`: the head unit connected to, from connected(); `display`: the session's last display
+  // test, for Collect everything.
+  return { host, emit, phase, note, execute, step, unit: EVO, display: null };
 }

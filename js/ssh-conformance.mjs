@@ -32,7 +32,7 @@ const program = new Function(text)();
 const actions = program.create(host, event => notify({ op: 'event', event }));
 const operation = process.argv[2];
 const argument = process.argv[3] ?? null;
-if (operation === 'connected') await actions.connected();
+if (operation === 'connected') await actions.connected(argument ?? undefined);
 else if (operation === 'install' || operation === 'update') await actions[operation](argument);
 else await actions.tool(operation, argument);
 notify({ op: 'done' });

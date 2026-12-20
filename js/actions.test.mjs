@@ -2,6 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { source } from './build.mjs';
+import { readFileSync } from 'node:fs';
 // The core as built, or with its coding write switch on: the write path stays tested for when a
 // car proves it (coding.js `CODING_WRITES`).
 function core(codingWrites) {
@@ -18,10 +19,13 @@ function fixture(answer = () => 'OK\n', thirdPartyEvents = true, codingWrites = 
       calls.push({ command, stdin, source, limit, seconds });
       const output = answer(command, stdin, source);
       if (output instanceof Error) throw output;
-      return { stdout: output, stderr: '', exit: 0, signal: null, truncated: false };
+      // A string is standard output with exit 0; an object, the whole result.
+      return { stdout: '', stderr: '', exit: 0, signal: null, truncated: false,
+        ...(typeof output === 'string' ? { stdout: output } : output) };
     },
+    release: undefined,
     async prepareRelease() { return { size: 5400000, launcherSize: 200000, keySize: 625,
-      handle: 1, compatibility: 'nbt-evo-dev', sha256: 'a'.repeat(64) }; },
+      handle: 1, compatibility: 'nbt-evo-dev', sha256: 'a'.repeat(64), ...(host.release ? { platform: host.release } : {}) }; },
     releasePrepared() { calls.push({ closed: true }); },
     nonce: () => '1'.repeat(32),
     parseCoding(output, fields) {
@@ -39,7 +43,7 @@ function fixture(answer = () => 'OK\n', thirdPartyEvents = true, codingWrites = 
   };
   const program = new Function(core(codingWrites))();
   assert.equal(program.host, 1);
-  return { host, events, calls, actions: program.create(host, e => events.push(e)) };
+  return { host, events, calls, program, actions: program.create(host, e => events.push(e)) };
 }
 const installAnswer = command => command.includes('mkdir /tmp/') ? 'CREATED\n'
   : command.includes('cat > /tmp/') ? 'READY\n'
@@ -373,4 +377,128 @@ test('new coding backup must read back the values found before writing', async (
   await f.actions.tool('codeForApps', null);
   assert.equal(f.events.at(-1).ok, false);
   assert(!f.calls.some(c => c.stdin?.includes('store\n')));
+});
+
+// The units as core/src/unit.rs has them: platform, iDrive's folder, its other plugin folder, the
+// partition remounted around a plugin write, the capture shim.
+function rustUnits() {
+  const text = readFileSync(new URL('../core/src/unit.rs', import.meta.url), 'utf8');
+  const units = {};
+  for (const [, body] of text.matchAll(/pub static [A-Z_]+: Profile = Profile \{([\s\S]*?)\n\};/g)) {
+    const field = name => body.match(new RegExp(`\\b${name}: ([^,]+),`))[1].trim();
+    const string = name => JSON.parse(field(name));
+    const partition = field('partition');
+    units[string('platform')] = { hmi: string('hmi_root'), otherPlugins: string('other_plugins'),
+      partition: partition === 'None' ? null : JSON.parse(partition.match(/^Some\((.*)\)$/)[1]),
+      capture: field('capture') === 'true', name: string('name') };
+  }
+  return units;
+}
+const X86 = 'qnx6.5-x86';
+const original = answer => command => command.includes('--plugin-status') ? 'loaded\n' : answer(command);
+test('the core lists the units core/src/unit.rs knows, with the same folders', async () => {
+  const units = rustUnits();
+  assert.deepEqual(fixture().program.platforms, Object.keys(units));
+  assert.deepEqual(Object.keys(units), ['qnx6.5-armv7le', X86]);
+  for (const [platform, unit] of Object.entries(units)) {
+    const f = fixture(c => c.includes('--plugin-status') ? 'loaded\n' : c.includes('sysetshellevo') ? coding('AKTIV') : c.includes('echo REMOVED') ? 'REMOVED\n' : c.includes('===END') ? '===END\n' : 'OK\n');
+    await f.actions.connected(platform);
+    await f.actions.tool('removeAll', null);
+    assert.equal(f.events.at(-1).ok, true, platform);
+    const commands = f.calls.map(c => c.command).filter(Boolean);
+    const removal = commands.find(c => c.includes('echo REMOVED'));
+    assert(removal.startsWith(unit.capture ? '(test ! -e ' + unit.hmi + '/NbtCapture' : 'rm -rf ' + unit.hmi + '/Plugins/NbtManager '), removal);
+    assert.equal(commands.includes(`mount -uw ${unit.partition} && echo OK`), unit.partition !== null, platform);
+    assert.equal(commands.includes(`mount -ur ${unit.partition} && echo OK`), unit.partition !== null, platform);
+    if (!unit.partition) assert(!commands.some(c => c.startsWith('mount ')), platform);
+    // Collect everything lists the other plugin folder and the shim where there is one.
+    await f.actions.tool('collectAll', null);
+    const report = f.events.filter(e => e.type === 'log').at(-1);
+    const collected = f.calls.map(c => c.command).filter(Boolean);
+    assert(collected.some(c => c.includes(`if test -d ${unit.otherPlugins}; then`)), platform);
+    assert.equal(collected.some(c => c.includes('shim-state')), unit.capture, platform);
+    assert.equal(report.kind, 'collection');
+  }
+});
+test('the original NBT: no coding read, the hint unless the plugin loads, no third-party inspection', async () => {
+  const f = fixture(() => '');
+  await f.actions.connected(X86);
+  assert.deepEqual(f.events.find(e => e.type === 'coding'),
+    { type: 'coding', known: false, coded: false, codable: false, restorable: false, changed: false, dismissible: false });
+  assert(f.events.some(e => e.type === 'message' && e.text.startsWith('On the original NBT, iDrive shows App Manager only when')));
+  assert.deepEqual(f.calls.map(c => c.command), ['/var/opt/nbt-manager/manager/nbt-manager-launcher --plugin-status']);
+  assert(!f.events.some(e => e.type === 'thirdParty'));
+  const loaded = fixture(original(() => ''));
+  await loaded.actions.connected(X86);
+  assert(!loaded.events.some(e => e.type === 'message'));
+  // A unit this core does not know: told, and nothing runs.
+  const unknown = fixture(installAnswer);
+  await unknown.actions.connected('qnx7-aarch64');
+  await unknown.actions.install(null);
+  assert.equal(unknown.calls.length, 0);
+  assert.deepEqual(unknown.events.at(-1), { type: 'installFinished', ok: false });
+});
+test('the original NBT installs and updates into its writable plugin folder, without a remount', async () => {
+  for (const update of [false, true]) {
+    const f = fixture(original(c => c.includes('--stage-update') ? 'PENDING\n' : c.includes('--refresh-setup') ? 'REFRESHED plugin\n' : installAnswer(c)));
+    f.host.release = X86;
+    await f.actions.connected(X86);
+    await f.actions[update ? 'update' : 'install'](null);
+    assert.equal(f.events.at(-1).ok, true);
+    const commands = f.calls.map(c => c.command).filter(Boolean);
+    assert(!commands.some(c => c.startsWith('mount ')), commands.join('\n'));
+    assert(commands.includes('if test ! -L /var/opt/hmi/data/rw/Plugins && test -d /var/opt/hmi/data/rw/Plugins; then chmod 755 /var/opt/hmi/data/rw/Plugins; fi; echo OK'));
+    const phases = f.events.filter(e => e.type === 'phase');
+    assert(phases.every(p => p.count === 4), JSON.stringify(phases));
+    assert.equal(phases[0].label, 'Uploading the launcher');
+    assert(f.events.some(e => e.type === 'restartNeeded'));
+  }
+});
+test('a release for the other unit is refused before anything is sent', async () => {
+  for (const [car, release] of [[X86, 'qnx6.5-armv7le'], ['qnx6.5-armv7le', X86], [X86, undefined]]) {
+    const f = fixture(original(installAnswer));
+    f.host.release = release;
+    await f.actions.connected(car);
+    const before = f.calls.length;
+    await f.actions.install(null);
+    assert.deepEqual(f.events.at(-1), { type: 'installFinished', ok: false });
+    const sent = f.calls.slice(before).filter(c => c.command);
+    assert(!sent.some(c => c.source || c.command.includes('mkdir')), JSON.stringify(sent));
+    assert(f.calls.some(c => c.closed), 'the prepared release is released');
+    assert(f.events.some(e => e.type === 'message' && /nothing was sent/.test(e.text)), car);
+  }
+});
+test('the original NBT\'s tools: display test kept for Collect everything, no shim, no test application', async () => {
+  const probe = 'DISPLAY wal ok\r\nDISPLAY gradient 2 s\nDISPLAY OK\n';
+  const f = fixture(original(c => c.includes('--display-probe') ? probe : c.includes('echo REMOVED') ? 'REMOVED\n' : 'OK\n'));
+  await f.actions.connected(X86);
+  await f.actions.tool('displayTest', null);
+  assert.equal(f.events.at(-1).ok, true);
+  const notes = f.events.filter(e => e.type === 'message').map(e => e.text);
+  assert.deepEqual(notes.filter(t => t.startsWith('Display test:')), ['Display test: DISPLAY wal ok', 'Display test: DISPLAY gradient 2 s', 'Display test: DISPLAY OK']);
+  assert.equal(f.calls.at(-1).command, 'test -x /var/opt/nbt-manager/manager/nbt-manager-launcher || exit 3; /var/opt/nbt-manager/manager/nbt-manager-launcher --display-probe');
+  let saved;
+  f.host.saveLog = async (kind, text) => { saved = text; return { type: 'log', kind, uri: 'file://log', size: text.length }; };
+  await f.actions.tool('collectAll', null);
+  assert(saved.endsWith('\n===== display test (last run this session) =====\n' + probe + '----- exit 0 -----\n'), saved.slice(-300));
+  for (const tool of ['shimOn', 'shimOff', 'provisionTestApp', 'removeThirdParty', 'cleanThirdParty']) {
+    const before = f.calls.length;
+    await f.actions.tool(tool, 'x');
+    assert.equal(f.events.at(-1).ok, false, tool);
+    assert.equal(f.calls.length, before, tool);
+    assert.equal(f.events.filter(e => e.type === 'message').at(-1).text, 'This tool is not available on the original NBT.');
+  }
+  // A launcher without the verb, libraries missing, no launcher.
+  for (const [result, text] of [[{ exit: 2 }, 'has no display test yet'], [{ exit: 2, stdout: 'DISPLAY libEGL missing\n' }, 'graphics libraries'], [{ exit: 3 }, 'not installed']]) {
+    const g = fixture(original(c => c.includes('--display-probe') ? result : 'OK\n'));
+    await g.actions.connected(X86);
+    await g.actions.tool('displayTest', null);
+    assert.equal(g.events.at(-1).ok, false);
+    assert(g.events.filter(e => e.type === 'message').at(-1).text.includes(text), text);
+  }
+  // NBT Evo has no display test; its Collect everything no display section.
+  const evo = fixture(() => 'OK\n');
+  await evo.actions.tool('displayTest', null);
+  assert.equal(evo.events.at(-1).ok, false);
+  assert.equal(evo.calls.length, 0);
 });
