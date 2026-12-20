@@ -11,6 +11,7 @@ Writes, next to this script:
   release-v3.nbtr       NBTRLS3: the capture library, nbt-runner and a named
                         component no verifier knows (only hashed)
   release-v4.nbtr       NBTRLS4: the same as v3, each component zstd compressed
+  release-x86.nbtr      v4 for the original NBT (platform qnx6.5-x86, EM_386)
   malformed-N.nbtr      v1 with one manifest field broken, validly signed
   release.pub           the public half of a throwaway key (the private half
                         is deleted; nothing secret is kept)
@@ -36,16 +37,33 @@ import bridge  # noqa: E402  the packer's default bridge line
 BRIDGE_LINE = f"bridge={bridge.CURRENT[0]}\n"
 
 
-def elf(object_type):
-    """The 128-byte ARM ELF stand-in the test rebuilds (ET_EXEC 2, ET_DYN 3)."""
+def elf(object_type, machine=40):
+    """The 128-byte ELF stand-in the test rebuilds (ET_EXEC 2, ET_DYN 3; EM_ARM 40, EM_386 3)."""
     data = bytearray(128)
     data[:7] = b"\x7fELF\x01\x01\x01"
     data[16] = object_type
-    data[18] = 40
+    data[18] = machine
     return bytes(data)
 
 
-def pack(work, key, output, version, sequence, capture=False, named=(), compress=False):
+def stand_ins(work, machine):
+    """The components the packer takes, as ELF stand-ins for `machine`."""
+    work.mkdir()
+    for name in ("launcher", "gui", "worker", "runner"):
+        (work / name).write_bytes(elf(2, machine))
+    plugin = work / "plugin"
+    plugin.mkdir()
+    (plugin / "libNbtManager.so").write_bytes(elf(3, machine))
+    for name in ("NbtManager.manifest", "NbtManager.xml", "NbtManager_ALL_Texts.zip",
+                 "NbtManager_ALL_Images.zip"):
+        (plugin / name).write_bytes(name.encode())
+    (work / "libnbt-capture.so").write_bytes(elf(3, machine))
+    (work / "later_data").write_bytes(b"a later release's data, only hashed")
+    return work
+
+
+def pack(work, key, output, version, sequence, capture=False, named=(), compress=False,
+         platform=None):
     command = [sys.executable, str(PACKER), "--version", version, "--sequence", str(sequence),
                "--compat", "demo-1", "--key", str(key), "--output", str(output),
                "--launcher", str(work / "launcher"), "--gui", str(work / "gui"),
@@ -56,6 +74,8 @@ def pack(work, key, output, version, sequence, capture=False, named=(), compress
         command += ["--component", f"{name}={work / name}"]
     if compress:
         command += ["--compress", "zstd"]
+    if platform:
+        command += ["--platform", platform]
     subprocess.run(command, check=True)
 
 
@@ -68,26 +88,16 @@ def main():
     if not PACKER.is_file():
         sys.exit(f"no packer at {PACKER} (set NBT_MANAGER_DIR)")
     with tempfile.TemporaryDirectory(prefix="nbt-release-fixtures-") as temporary:
-        work = Path(temporary)
-        key = work / "key.pem"
+        key = Path(temporary) / "key.pem"
         subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt",
                         "rsa_keygen_bits:3072", "-out", str(key)], check=True,
                        capture_output=True)
         subprocess.run(["openssl", "pkey", "-in", str(key), "-pubout", "-out",
                         str(HERE / "release.pub")], check=True)
-        for name in ("launcher", "gui", "worker"):
-            (work / name).write_bytes(elf(2))
-        plugin = work / "plugin"
-        plugin.mkdir()
-        (plugin / "libNbtManager.so").write_bytes(elf(3))
-        for name in ("NbtManager.manifest", "NbtManager.xml", "NbtManager_ALL_Texts.zip",
-                     "NbtManager_ALL_Images.zip"):
-            (plugin / name).write_bytes(name.encode())
-        (work / "libnbt-capture.so").write_bytes(elf(3))
-        (work / "runner").write_bytes(elf(2))
-        (work / "later_data").write_bytes(b"a later release's data, only hashed")
+        work = stand_ins(Path(temporary) / "evo", 40)
+        x86 = stand_ins(Path(temporary) / "x86", 3)
 
-        for old in HERE.glob("release-v*.nbtr"):
+        for old in HERE.glob("release-*.nbtr"):
             old.unlink()  # the packer never overwrites
         v1 = HERE / "release-v1.nbtr"
         pack(work, key, v1, "v1", 1)
@@ -95,6 +105,8 @@ def main():
         pack(work, key, HERE / "release-v3.nbtr", "v3", 3, capture=True, named=("runner", "later_data"))
         pack(work, key, HERE / "release-v4.nbtr", "v4", 4, capture=True, named=("runner", "later_data"),
              compress=True)
+        pack(x86, key, HERE / "release-x86.nbtr", "v4", 4, named=("runner", "later_data"),
+             compress=True, platform="qnx6.5-x86")
 
         data = v1.read_bytes()
         manifest_size = struct.unpack(">I", data[8:12])[0]

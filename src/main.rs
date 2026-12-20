@@ -6,7 +6,7 @@ mod terminal;
 
 use nbt_installer_core::{
     DEFAULT_HOST, DEFAULT_PASSWORD, DEFAULT_PORT, DEFAULT_USER, activation, bench, bundle, coding,
-    fetch, ssh, third_party,
+    fetch, ssh, third_party, unit,
 };
 
 use eframe::egui::{self, FontId, RichText};
@@ -46,6 +46,8 @@ struct App {
     activation_confirmation: Option<(String, Option<String>, oneshot::Sender<bool>)>,
     connected: bool,
     target: bool,
+    /// The head unit connected to, once read.
+    car: Option<&'static unit::Profile>,
     bundle: Option<bundle::Bundle>,
     /// Whether `bundle` is a beta (pre-release), as far as known.
     beta: bool,
@@ -131,6 +133,7 @@ impl Default for App {
             activation_confirmation: None,
             connected: false,
             target: false,
+            car: None,
             own: bundle.as_ref().map(|bundle| bundle.sequence),
             bundle,
             beta: false,
@@ -632,6 +635,7 @@ impl App {
                     self.progress = (0, bytes);
                     self.progress_since = None;
                 }
+                ssh::Event::Unit(unit) => self.car = Some(unit),
                 ssh::Event::Target(target) => {
                     self.target = target;
                     self.phase = None;
@@ -695,6 +699,7 @@ impl App {
                     self.phase = None;
                     self.connected = false;
                     self.target = false;
+                    self.car = None;
                     self.updating = false;
                     self.receiver = None;
                     self.commands = None;

@@ -8,6 +8,8 @@ use rsa::{
 };
 use sha2::{Digest, Sha256};
 
+use crate::unit;
+
 /* The fixed roles of every format; NBTRLS2 adds capture_lib, NBTRLS3 up to
  * eight named components, NBTRLS4 compresses each component as one zstd
  * frame (NBT Manager's docs/manager-release.md). */
@@ -33,6 +35,8 @@ const MAX_WINDOW: u64 = 8 * 1024 * 1024;
 
 pub struct Release {
     pub version: String,
+    /// The head unit it is for (`platform=`): its programs are that unit's ELF.
+    pub unit: &'static unit::Profile,
     pub sequence: u64,
     pub compatibility: String,
     #[allow(dead_code)]
@@ -206,10 +210,12 @@ fn next_name(line: &str) -> Option<&str> {
         .filter(|name| component_name(name))
 }
 
-fn arm_elf(data: &[u8], plugin: bool) -> bool {
+/* A 32-bit little-endian ELF for `machine` (EM_ARM, EM_386): a shared
+ * library when `plugin`, else a program or a library. */
+fn unit_elf(data: &[u8], machine: u8, plugin: bool) -> bool {
     data.len() >= 52
         && &data[..7] == b"\x7fELF\x01\x01\x01"
-        && data[18..20] == [40, 0]
+        && data[18..20] == [machine, 0]
         && if plugin {
             data[16..18] == [3, 0]
         } else {
@@ -267,9 +273,7 @@ pub fn verify(
         return Err("invalid version");
     }
     let sequence = number(field(&mut lines, "sequence")?)?;
-    if field(&mut lines, "platform")? != "qnx6.5-armv7le" {
-        return Err("incompatible platform");
-    }
+    let unit = unit::by_platform(field(&mut lines, "platform")?).ok_or("incompatible platform")?;
     let compat = field(&mut lines, "compat")?;
     if !token(compat, false) || compatibility.is_some_and(|expected| expected != compat) {
         return Err("incompatible release");
@@ -318,8 +322,8 @@ pub fn verify(
             names.push(name);
         }
         let role = names[index];
-        // The fixed programs and the named ones this installer knows are ARM
-        // ELF; any other named component is only hashed.
+        // The fixed programs and the named ones this installer knows are the
+        // unit's ELF; any other named component is only hashed.
         let is_elf = index < 4 || role == CAPTURE || role == RUNNER;
         let must_be_so = index == 3 || role == CAPTURE;
         let size = number(field(&mut lines, &format!("{role}_size"))?)?;
@@ -359,7 +363,9 @@ pub fn verify(
             packed.push((pos..end, size, hash, is_elf, must_be_so));
         } else {
             let payload = &bytes[pos..end];
-            if hash_hex(payload) != hash || (is_elf && !arm_elf(payload, must_be_so)) {
+            if hash_hex(payload) != hash
+                || (is_elf && !unit_elf(payload, unit.elf_machine, must_be_so))
+            {
                 return Err("invalid component");
             }
         }
@@ -375,13 +381,16 @@ pub fn verify(
         }
         for (range, size, hash, is_elf, must_be_so) in packed {
             let payload = unpack(&bytes[range], size)?;
-            if hash_hex(&payload) != hash || (is_elf && !arm_elf(&payload, must_be_so)) {
+            if hash_hex(&payload) != hash
+                || (is_elf && !unit_elf(&payload, unit.elf_machine, must_be_so))
+            {
                 return Err("invalid component");
             }
         }
     }
     Ok(Release {
         version: version.to_owned(),
+        unit,
         sequence,
         compatibility: compat.to_owned(),
         format_version,
@@ -407,6 +416,8 @@ mod tests {
     const RELEASE_V3: &[u8] = include_bytes!("../tests/fixtures/release/release-v3.nbtr");
     /* NBTRLS4: v3's components, each one zstd frame. */
     const RELEASE_V4: &[u8] = include_bytes!("../tests/fixtures/release/release-v4.nbtr");
+    /* v4 for the original NBT: platform qnx6.5-x86, EM_386 programs. */
+    const RELEASE_X86: &[u8] = include_bytes!("../tests/fixtures/release/release-x86.nbtr");
     /* v1 with one manifest field broken and a valid signature: a sequence
      * with a leading zero, malformed or out-of-order bridge lines, a path in
      * the compatibility, a repeated field. */
@@ -530,5 +541,35 @@ mod tests {
         trailing.push(0);
         assert!(unpack(&trailing, 128).is_err());
         assert!(unpack(&frame[..frame.len() - 1], 128).is_err());
+    }
+
+    #[test]
+    fn each_unit_takes_its_own_programs() {
+        let evo = verify(RELEASE_V4, PUBLIC, Some("demo-1")).unwrap();
+        assert_eq!(evo.unit, &unit::EVO);
+        let x86 = verify(RELEASE_X86, PUBLIC, Some("demo-1")).unwrap();
+        assert_eq!(
+            (x86.unit, x86.version.as_str(), x86.sequence),
+            (&unit::ORIGINAL_NBT, "v4", 4)
+        );
+        let launcher = launcher(RELEASE_X86, &x86).unwrap();
+        assert_eq!((launcher[16], launcher[18]), (2, 3));
+        // A program for the other CPU is refused.
+        let mut x86_elf = elf(2);
+        x86_elf[18] = 3;
+        assert!(unit_elf(&elf(2), 40, false) && !unit_elf(&elf(2), 3, false));
+        assert!(unit_elf(&x86_elf, 3, false) && !unit_elf(&x86_elf, 40, false));
+        assert!(!unit_elf(&elf(2), 40, true) && unit_elf(&elf(3), 40, true));
+        // The platform line is signed: another one breaks the signature.
+        let at = RELEASE_X86
+            .windows(10)
+            .position(|w| w == b"qnx6.5-x86")
+            .unwrap();
+        let mut relabelled = RELEASE_X86.to_vec();
+        relabelled[at + 7] = b'y';
+        assert_eq!(
+            verify(&relabelled, PUBLIC, None).err(),
+            Some("invalid signature")
+        );
     }
 }

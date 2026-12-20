@@ -109,8 +109,47 @@ fn a_refused_activation_answer_reaches_the_session() {
             respond,
         },
         &pending,
+        &mut None,
     );
-    assert!(matches!(event, InstallerEvent::ConfirmActivation { .. }));
+    assert!(matches!(
+        event,
+        Some(InstallerEvent::ConfirmActivation { .. })
+    ));
     pending.lock().unwrap().take().unwrap().send(false).unwrap();
     assert_eq!(answer.try_recv(), Ok(false));
+}
+
+#[test]
+fn the_target_names_the_head_unit_read_before_it() {
+    use nbt_installer_core::unit;
+    let pending = Mutex::new(None);
+    let mut read = None;
+    let platform = |event| match event {
+        Some(InstallerEvent::Target { ok, platform }) => (ok, platform),
+        _ => panic!("not a target event"),
+    };
+    // Not read: no platform.
+    assert_eq!(
+        platform(convert(ssh::Event::Target(false), &pending, &mut read)),
+        (false, None)
+    );
+    for unit in unit::PROFILES {
+        // The unit itself does not reach the phone; the target carries it.
+        assert!(convert(ssh::Event::Unit(unit), &pending, &mut read).is_none());
+        assert_eq!(
+            platform(convert(ssh::Event::Target(true), &pending, &mut read)),
+            (true, Some(unit.platform.to_owned()))
+        );
+    }
+}
+
+#[test]
+fn either_units_release_file_is_read_with_its_platform() {
+    // Only a build with the manager's key reads files (the store app's form).
+    if !takes_release_files() {
+        assert!(!release_file("/nonexistent.nbtr".into()).available);
+        return;
+    }
+    let refused = release_file("/nonexistent.nbtr".into());
+    assert!(!refused.available && refused.platform.is_empty());
 }

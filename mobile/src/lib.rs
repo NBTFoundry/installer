@@ -39,6 +39,9 @@ pub struct Release {
     /// One line for the log: verified, missing or failed.
     pub message: String,
     pub test_app: bool,
+    /// The head unit it is for (`qnx6.5-armv7le`, `qnx6.5-x86`); empty when
+    /// there is none. Install and Update refuse it on another unit.
+    pub platform: String,
 }
 
 #[uniffi::export]
@@ -51,6 +54,10 @@ pub fn bundled_release() -> Release {
             .map(|b| b.version.clone())
             .unwrap_or_default(),
         sequence: bundle.as_ref().map(|b| b.sequence).unwrap_or(0),
+        platform: bundle
+            .as_ref()
+            .map(|b| b.unit.platform.to_owned())
+            .unwrap_or_default(),
         message,
         test_app: bundle::test_app().is_some(),
     }
@@ -73,10 +80,15 @@ pub fn release_formats() -> Vec<String> {
 /// A manager release the app downloaded, in a file of its own storage: usable
 /// when it verifies with the built-in key and is not older than a built-in
 /// release. Nothing is copied; a new release needs no new build of the app.
+/// Either unit's release is taken; `platform` says which.
 #[uniffi::export]
 pub fn release_file(path: String) -> Release {
     let bundle = bundle::snapshot(Some(Path::new(&path)));
     Release {
+        platform: bundle
+            .as_ref()
+            .map(|b| b.metadata.unit.platform.to_owned())
+            .unwrap_or_default(),
         available: bundle.is_some(),
         version: bundle
             .as_ref()
@@ -85,8 +97,11 @@ pub fn release_file(path: String) -> Release {
         sequence: bundle.as_ref().map(|b| b.metadata.sequence).unwrap_or(0),
         message: match &bundle {
             Some(b) => format!(
-                "Verified downloaded release: {} (sequence {}, compatibility {}).",
-                b.metadata.version, b.metadata.sequence, b.metadata.compatibility
+                "Verified downloaded release: {} for the {} (sequence {}, compatibility {}).",
+                b.metadata.version,
+                b.metadata.unit.name,
+                b.metadata.sequence,
+                b.metadata.compatibility
             ),
             None => "The downloaded manager release was refused.".into(),
         },
@@ -240,9 +255,12 @@ impl Session {
         let confirmation = Arc::new(Mutex::new(None));
         let pending = confirmation.clone();
         std::thread::spawn(move || {
+            let mut unit = None;
             while let Ok(event) = receive.recv() {
                 let finished = matches!(event, ssh::Event::Finished(_));
-                listener.on_event(convert(event, &pending));
+                if let Some(event) = convert(event, &pending, &mut unit) {
+                    listener.on_event(event);
+                }
                 if finished {
                     break;
                 }

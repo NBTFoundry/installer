@@ -13,31 +13,52 @@
 //! Every command is a constant or built only from validated values; nothing
 //! typed by the user reaches a shell except the controller configuration,
 //! which travels on standard input after validation.
+//! Paths that differ between head units come from their profile (unit.rs).
+
+use crate::unit::Profile;
 
 pub const VAR_OPT: &str = "/var/opt";
 pub const ROOT: &str = "/var/opt/nbt-manager";
 /// Applications' files (games, media) on the head unit's hard disk, which
 /// NBT Manager keeps apart from ROOT (manager docs/files-bridge.md).
 pub const FILES_ROOT: &str = "/mnt/share/nbt-manager";
-pub const PLUGINS: &str = "/opt/hmi/ID5/data/ro/Plugins";
-pub const CAPTURE: &str = "/opt/hmi/ID5/data/ro/NbtCapture";
-/// The capture shim since dev105, next to iDrive's environment file.
-pub const CAPTURE_SHIM: &str = "/var/opt/nbt-manager/state/manager/libnbt-capture.so";
-/// Makes the iDrive plugin folder writable (it is mounted read-only at boot),
-/// run on the processor SSH lands on: QNX 6.5 `mount -u` (remount) with `-w`
-/// (read/write). Install and removal run it first, every time; remounting an
-/// already writable partition changes nothing.
-pub const REMOUNT: &str = "mount -uw /net/hu-omap/fs/sda0 && echo OK";
+/// Makes the iDrive plugin folder writable where it is mounted read-only at
+/// boot (NBT Evo), run on the processor SSH lands on: QNX 6.5 `mount -u`
+/// (remount) with `-w` (read/write). Install and removal run it first, every
+/// time; remounting an already writable partition changes nothing. `None`: the
+/// unit's plugin folder is always writable.
+pub fn remount(unit: &Profile) -> Option<String> {
+    unit.partition
+        .map(|partition| format!("mount -uw {partition} && echo OK"))
+}
+
+/// Puts the partition back to read-only, as it is after boot: install and
+/// removal run it last, whether they succeeded or not (`mount -ur`).
+pub fn remount_read_only(unit: &Profile) -> Option<String> {
+    unit.partition
+        .map(|partition| format!("mount -ur {partition} && echo OK"))
+}
+
 /// Tightens an overly permissive root-owned Plugins directory (left `0777` by
 /// third-party installers) to `0755` without following symlinks.
-pub const TIGHTEN_PLUGINS: &str = "if test ! -L /opt/hmi/ID5/data/ro/Plugins && test -d /opt/hmi/ID5/data/ro/Plugins; then chmod 755 /opt/hmi/ID5/data/ro/Plugins; fi; echo OK";
+pub fn tighten_plugins(unit: &Profile) -> String {
+    let plugins = unit.plugins();
+    format!("if test ! -L {plugins} && test -d {plugins}; then chmod 755 {plugins}; fi; echo OK")
+}
+
+/// The capture shim's folder before dev105, on a unit with the shim.
+pub fn capture(unit: &Profile) -> Option<String> {
+    unit.capture
+        .then(|| format!("{}/NbtCapture", unit.hmi_root))
+}
+
+/// The capture shim since dev105, next to iDrive's environment file.
+pub const CAPTURE_SHIM: &str = "/var/opt/nbt-manager/state/manager/libnbt-capture.so";
 /// Tightens an overly permissive `/var/opt` parent directory (e.g. `0777` or
 /// non-root group-writable) to `0755` without following symlinks so
 /// `nbt_fs_setup_root` accepts `/var/opt/nbt-manager`'s parent.
-pub const TIGHTEN_VAR_OPT: &str = "if test ! -L /var/opt && test -d /var/opt; then chmod 755 /var/opt; fi; echo OK";
-/// Puts the partition back to read-only, as it is after boot: install and
-/// removal run it last, whether they succeeded or not (`mount -ur`).
-pub const REMOUNT_READ_ONLY: &str = "mount -ur /net/hu-omap/fs/sda0 && echo OK";
+pub const TIGHTEN_VAR_OPT: &str =
+    "if test ! -L /var/opt && test -d /var/opt; then chmod 755 /var/opt; fi; echo OK";
 pub const LAUNCHER: &str = "/var/opt/nbt-manager/manager/nbt-manager-launcher";
 /// The test application's id; the kit embeds its first package.
 pub const TEST_APP: &str = "test";
@@ -61,8 +82,8 @@ pub enum Action {
     ProvisionTestApp,
     WriteConfig(String),
     RemoveConfig,
-    /// Removes the manager and its plugin; REMOUNT runs first and
-    /// REMOUNT_READ_ONLY last (see `ssh.rs`).
+    /// Removes the manager and its plugin; [`remount`] runs first and
+    /// [`remount_read_only`] last where the unit has them (see `ssh.rs`).
     RemoveAll,
     /// Restarts the whole head unit (`OnOffDSICommander appreset`), as switching
     /// the car off and on does; SSH switches off. Not an iDrive-only restart.
@@ -77,6 +98,10 @@ pub enum Action {
     /// Turns the automatic shim on again (after it failed or was turned off),
     /// or off.
     Shim(bool),
+    /// Original NBT: the installed launcher's display probe
+    /// (`--display-probe`), its lines shown as they come and kept for
+    /// Collect everything.
+    DisplayTest,
     /// One read-only report of what a car run needs (collect.rs): the logs
     /// (the applications' too), the audio connections, the processes and the
     /// manager's files.
@@ -97,10 +122,12 @@ pub enum Action {
     CleanThirdParty(Vec<String>),
 }
 
-/// The remote command for an action, as typed in an SSH session (`ssh.rs`
-/// runs it in a login shell), or None for ProvisionTestApp (see `provision`).
-pub fn command(action: &Action) -> Option<String> {
+/// The remote command for an action on `unit`, as typed in an SSH session
+/// (`ssh.rs` runs it in a login shell), or None for ProvisionTestApp (see
+/// `provision`), the actions with their own commands, and those `unit` lacks.
+pub fn command(action: &Action, unit: &Profile) -> Option<String> {
     let manager = format!("{ROOT}/manager");
+    let plugins = unit.plugins();
     Some(match action {
         Action::LogOn => format!(
             "umask 077; test -d {manager} || exit 3; : >> {manager}/debug.log && chmod 600 {manager}/debug.log && echo OK"
@@ -123,15 +150,28 @@ pub fn command(action: &Action) -> Option<String> {
         // older one rejects --remove-capture (exit 2), which would block the removal.
         // With the shim present but no launcher, nothing is removed (starter.cfg
         // still names the shim).
-        Action::RemoveAll => format!(
-            "(test ! -e {CAPTURE} -a ! -e {CAPTURE_SHIM} || {LAUNCHER} --remove-capture >/dev/null) && rm -rf {PLUGINS}/NbtManager {PLUGINS}/.NbtManager.setup {ROOT} {FILES_ROOT}; test ! -e {ROOT} && test ! -e {FILES_ROOT} && test ! -e {PLUGINS}/NbtManager && test ! -e {PLUGINS}/.NbtManager.setup && test ! -e {CAPTURE} && echo REMOVED"
-        ),
+        Action::RemoveAll => {
+            let removed = format!(
+                "rm -rf {plugins}/NbtManager {plugins}/.NbtManager.setup {ROOT} {FILES_ROOT}; test ! -e {ROOT} && test ! -e {FILES_ROOT} && test ! -e {plugins}/NbtManager && test ! -e {plugins}/.NbtManager.setup"
+            );
+            match capture(unit) {
+                Some(capture) => format!(
+                    "(test ! -e {capture} -a ! -e {CAPTURE_SHIM} || {LAUNCHER} --remove-capture >/dev/null) && {removed} && test ! -e {capture} && echo REMOVED"
+                ),
+                None => format!("{removed} && echo REMOVED"),
+            }
+        }
         Action::RestartIdrive => "OnOffDSICommander appreset".into(),
         Action::RestartHmiOnly => format!("{LAUNCHER} --restart-hmi"),
+        Action::TryShim | Action::Shim(_) if !unit.capture => return None,
         Action::TryShim => format!("{LAUNCHER} --try-shim"),
         Action::Shim(on) => {
             format!("{LAUNCHER} --shim {}", if *on { "on" } else { "off" })
         }
+        // No launcher: exit 3, as the other tools say "not installed". A
+        // launcher without the verb exits 2 and prints nothing.
+        Action::DisplayTest if unit.capture => return None,
+        Action::DisplayTest => format!("test -x {LAUNCHER} || exit 3; {LAUNCHER} --display-probe"),
         Action::ProvisionTestApp
         | Action::CollectAll
         | Action::CodeForApps
@@ -152,7 +192,8 @@ pub fn expected(action: &Action) -> &'static [u8] {
         | Action::RestartIdrive
         | Action::RestartHmiOnly
         | Action::TryShim
-        | Action::Shim(_) => b"",
+        | Action::Shim(_)
+        | Action::DisplayTest => b"",
         _ => b"OK\n",
     }
 }
@@ -246,6 +287,12 @@ pub fn failure(action: &Action, exit: Option<u32>, errors: &[u8]) -> &'static st
         }
         (Action::TryShim, _) => "The shim trial did not pass; its steps are in the details.",
         (Action::Shim(_), _) => "The head unit refused; the reason is in the details.",
+        (Action::DisplayTest, Some(2)) => {
+            "The display test stopped: graphics libraries it needs are missing on the head unit. Its lines are above and in Collect everything."
+        }
+        (Action::DisplayTest, _) => {
+            "The display test did not pass. Its lines are above and in Collect everything."
+        }
         (Action::RemoveThirdParty(_), _) => "Removal failed; see the details.",
         (Action::CleanThirdParty(_), _) => "Cleanup failed; see the details.",
         _ => "The head unit reported an error.",
@@ -267,6 +314,7 @@ pub fn done(action: &Action, bytes: usize) -> String {
         Action::TryShim => "iDrive ran 20 s with the shim; it keeps it for the next starts.".into(),
         Action::Shim(true) => "Shim on: iDrive loads it at its next start and keeps it after 60 s of running.".into(),
         Action::Shim(false) => "Shim off: iDrive starts without it from its next start.".into(),
+        Action::DisplayTest => "Display test passed. Its lines are above and in Collect everything.".into(),
         Action::CollectAll => format!("Collected {bytes} bytes: logs (the applications' too), audio connections, processes and the manager's files."),
         Action::CodeForApps => "Coded for apps: REMOTE_HMI, A4A and A4A_REMOTE_APPS are aktiv. Restart the head unit: iDrive applies coding when it starts, then App Manager appears.".into(),
         Action::RestoreCoding => "Coding restored to the values found before the installer changed it. Restart the head unit to apply it.".into(),
@@ -279,6 +327,7 @@ pub fn done(action: &Action, bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::unit::{EVO, ORIGINAL_NBT};
 
     #[test]
     fn commands_are_fixed_and_quoted_once() {
@@ -290,40 +339,40 @@ mod tests {
             Action::RemoveConfig,
             Action::RemoveAll,
         ] {
-            let command = command(&action).unwrap();
+            let command = command(&action, &EVO).unwrap();
             // ssh.rs quotes each command once for the login shell.
             assert!(!command.contains('\''), "{command}");
         }
         // The configuration text never appears in the command.
         assert!(
-            !command(&Action::WriteConfig("NBTCTL1\nrelease=1\n".into()))
+            !command(&Action::WriteConfig("NBTCTL1\nrelease=1\n".into()), &EVO)
                 .unwrap()
                 .contains("release")
         );
-        assert!(command(&Action::ProvisionTestApp).is_none());
+        assert!(command(&Action::ProvisionTestApp, &EVO).is_none());
         // Coding checked runs coding.rs's own command (ssh.rs), never one of these.
-        assert!(command(&Action::CodingChecked).is_none());
+        assert!(command(&Action::CodingChecked, &EVO).is_none());
         assert!(done(&Action::CodingChecked, 0).contains("The coding did not change"));
         assert_eq!(
-            command(&Action::RestartIdrive).unwrap(),
+            command(&Action::RestartIdrive, &EVO).unwrap(),
             "OnOffDSICommander appreset"
         );
         assert_eq!(
-            command(&Action::RestartHmiOnly).unwrap(),
+            command(&Action::RestartHmiOnly, &EVO).unwrap(),
             "/var/opt/nbt-manager/manager/nbt-manager-launcher --restart-hmi"
         );
         assert_eq!(
-            command(&Action::TryShim).unwrap(),
+            command(&Action::TryShim, &EVO).unwrap(),
             "/var/opt/nbt-manager/manager/nbt-manager-launcher --try-shim"
         );
         assert_eq!(
-            command(&Action::Shim(false)).unwrap(),
+            command(&Action::Shim(false), &EVO).unwrap(),
             "/var/opt/nbt-manager/manager/nbt-manager-launcher --shim off"
         );
         // The iDrive processor's slog, printed to standard output; it reads nothing.
-        assert_eq!(command(&Action::FetchSystemLog).unwrap(), "sloginfo");
+        assert_eq!(command(&Action::FetchSystemLog, &EVO).unwrap(), "sloginfo");
         assert_eq!(expected(&Action::FetchSystemLog), b"");
-        let removal = command(&Action::RemoveAll).unwrap();
+        let removal = command(&Action::RemoveAll, &EVO).unwrap();
         assert!(removal.starts_with(
             "(test ! -e /opt/hmi/ID5/data/ro/NbtCapture -a ! -e /var/opt/nbt-manager/state/manager/libnbt-capture.so || /var/opt/nbt-manager/manager/nbt-manager-launcher --remove-capture >/dev/null) && rm -rf"
         ));
@@ -331,6 +380,53 @@ mod tests {
         // Applications' files on the hard disk go too.
         assert!(removal.contains("test ! -e /mnt/share/nbt-manager &&"));
         assert!(removal.contains("test ! -e /opt/hmi/ID5/data/ro/NbtCapture"));
+    }
+
+    #[test]
+    fn each_unit_has_its_own_folders() {
+        assert_eq!(
+            remount(&EVO).unwrap(),
+            "mount -uw /net/hu-omap/fs/sda0 && echo OK"
+        );
+        assert_eq!(
+            remount_read_only(&EVO).unwrap(),
+            "mount -ur /net/hu-omap/fs/sda0 && echo OK"
+        );
+        assert_eq!(
+            tighten_plugins(&EVO),
+            "if test ! -L /opt/hmi/ID5/data/ro/Plugins && test -d /opt/hmi/ID5/data/ro/Plugins; then chmod 755 /opt/hmi/ID5/data/ro/Plugins; fi; echo OK"
+        );
+        // The original NBT: a writable plugin folder, no capture shim.
+        assert!(remount(&ORIGINAL_NBT).is_none() && remount_read_only(&ORIGINAL_NBT).is_none());
+        assert!(capture(&ORIGINAL_NBT).is_none());
+        assert_eq!(
+            command(&Action::RemoveAll, &ORIGINAL_NBT).unwrap(),
+            "rm -rf /var/opt/hmi/data/rw/Plugins/NbtManager /var/opt/hmi/data/rw/Plugins/.NbtManager.setup /var/opt/nbt-manager /mnt/share/nbt-manager; test ! -e /var/opt/nbt-manager && test ! -e /mnt/share/nbt-manager && test ! -e /var/opt/hmi/data/rw/Plugins/NbtManager && test ! -e /var/opt/hmi/data/rw/Plugins/.NbtManager.setup && echo REMOVED"
+        );
+        for action in [Action::TryShim, Action::Shim(true), Action::Shim(false)] {
+            assert!(command(&action, &ORIGINAL_NBT).is_none());
+            assert!(command(&action, &EVO).is_some());
+        }
+        // The display test is the original NBT's.
+        assert!(command(&Action::DisplayTest, &EVO).is_none());
+        let display = command(&Action::DisplayTest, &ORIGINAL_NBT).unwrap();
+        assert_eq!(
+            display,
+            "test -x /var/opt/nbt-manager/manager/nbt-manager-launcher || exit 3; /var/opt/nbt-manager/manager/nbt-manager-launcher --display-probe"
+        );
+        assert!(!display.contains('\''));
+        assert!(failure(&Action::DisplayTest, Some(2), b"").contains("libraries"));
+        assert_eq!(
+            failure(&Action::DisplayTest, Some(3), b""),
+            "NBT Manager is not installed on this head unit."
+        );
+        // Commands that do not depend on the unit are the same on both.
+        for action in [Action::LogOn, Action::FetchLog, Action::RestartIdrive] {
+            assert_eq!(command(&action, &EVO), command(&action, &ORIGINAL_NBT));
+        }
+        // third_party.rs inspects NBT Evo's folders.
+        assert_eq!(crate::third_party::RO_PLUGINS, EVO.plugins());
+        assert_eq!(crate::third_party::VAR_PLUGINS, EVO.other_plugins);
     }
 
     #[test]

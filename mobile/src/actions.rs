@@ -16,6 +16,9 @@ pub struct PreparedInfo {
     pub size: u64,
     pub launcher_size: u64,
     pub key_size: u64,
+    /// The head unit it is for (`qnx6.5-armv7le`, `qnx6.5-x86`): `execute`
+    /// refuses its components on another unit with the error `platform`.
+    pub platform: String,
 }
 
 #[uniffi::export]
@@ -36,6 +39,7 @@ impl PreparedRelease {
             size: s.bytes.len() as u64,
             launcher_size: s.launcher.len() as u64,
             key_size: s.key.len() as u64,
+            platform: s.metadata.unit.platform.to_owned(),
         }
     }
 }
@@ -52,6 +56,9 @@ pub struct CommandResult {
 #[uniffi::export]
 impl Session {
     /// Call on a worker thread. Disconnect cancels the command and releases the waiter.
+    /// A release's components (`launcher`, `release`, `keyRelease`) are sent
+    /// only to the head unit they are for: else the error `platform`, with
+    /// nothing sent.
     pub fn execute(
         &self,
         command: String,
@@ -72,6 +79,7 @@ impl Session {
             return Err(invalid("invalid"));
         }
         let mut inputs: Vec<Arc<[u8]>> = vec![];
+        let mut platform = None;
         if !stdin.is_empty() {
             inputs.push(stdin.into());
         }
@@ -83,6 +91,7 @@ impl Session {
             } else {
                 let release = release.ok_or_else(|| invalid("release"))?;
                 let s = &release.snapshot;
+                platform = Some(s.metadata.unit.platform);
                 match source.as_str() {
                     "launcher" => inputs.push(s.launcher.clone()),
                     "release" => inputs.push(s.bytes.clone()),
@@ -102,6 +111,7 @@ impl Session {
                     inputs,
                     max_stdout: max_stdout as usize,
                     seconds: seconds.into(),
+                    platform,
                 },
                 reply,
             })
@@ -110,7 +120,9 @@ impl Session {
             .blocking_recv()
             .map_err(|_| invalid("closed"))?
             .map_err(|e| {
-                invalid(if e.starts_with("no end after") {
+                invalid(if e == ssh::WRONG_PLATFORM {
+                    "platform"
+                } else if e.starts_with("no end after") {
                     "transport-started"
                 } else {
                     "transport"

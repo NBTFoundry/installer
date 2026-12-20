@@ -46,6 +46,8 @@ pub(super) struct Link {
     pub(super) session: client::Handle<Handler>,
     pub(super) wire: Arc<AtomicUsize>,
     pub(super) on_omap: bool,
+    /// The head unit, once read after Connect (unit.rs).
+    pub(super) unit: Option<&'static unit::Profile>,
 }
 
 /// Standard error kept per command, for the log; the rest is dropped.
@@ -84,9 +86,10 @@ pub(super) fn printable(bytes: &[u8]) -> String {
 }
 
 impl Output {
-    fn record(&mut self, message: ChannelMsg, max_stdout: usize) {
+    fn record(&mut self, message: ChannelMsg, max_stdout: usize, stdout: &mut impl FnMut(&[u8])) {
         match message {
             ChannelMsg::Data { data } => {
+                stdout(&data);
                 keep(&mut self.stdout, &data, max_stdout, &mut self.truncated)
             }
             ChannelMsg::ExtendedData { data, .. } => {
@@ -109,6 +112,18 @@ impl Output {
     /// Exit status 0, no signal and exactly `expected` on standard output.
     pub(super) fn succeeded(&self, expected: &[u8]) -> bool {
         self.exit == Some(0) && self.signal.is_none() && !self.truncated && self.stdout == expected
+    }
+
+    /// The exit status, and the signal if any.
+    pub(super) fn describe_exit(&self) -> String {
+        let mut text = match self.exit {
+            Some(code) => format!("exit status {code}"),
+            None => "no exit status".into(),
+        };
+        if let Some(signal) = &self.signal {
+            text += &format!(", signal {signal}");
+        }
+        text
     }
 
     pub(super) fn describe(&self) -> String {
@@ -144,7 +159,21 @@ pub(super) async fn execute(
     inputs: &[&[u8]],
     max_stdout: usize,
     seconds: u64,
+    progress: impl FnMut(usize),
+) -> Result<Output, String> {
+    execute_streaming(link, command, inputs, max_stdout, seconds, progress, |_| {}).await
+}
+
+/* `execute`, with each piece of standard output also given to `stdout` as it
+ * arrives, for a tool whose lines are shown while it runs. */
+pub(super) async fn execute_streaming(
+    link: &Link,
+    command: &str,
+    inputs: &[&[u8]],
+    max_stdout: usize,
+    seconds: u64,
     mut progress: impl FnMut(usize),
+    mut stdout: impl FnMut(&[u8]),
 ) -> Result<Output, String> {
     let session = &link.session;
     let mut deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
@@ -183,7 +212,7 @@ pub(super) async fn execute(
                 return Err("the head unit refused to run the command".into());
             }
             Ok(Some(ChannelMsg::Success)) => break,
-            Ok(Some(message)) => output.record(message, max_stdout),
+            Ok(Some(message)) => output.record(message, max_stdout, &mut stdout),
         }
     }
     let total: usize = inputs.iter().map(|input| input.len()).sum();
@@ -248,7 +277,7 @@ pub(super) async fn execute(
                     ));
                 }
                 Ok(None | Some(ChannelMsg::Close)) => break,
-                Ok(Some(message)) => output.record(message, max_stdout),
+                Ok(Some(message)) => output.record(message, max_stdout, &mut stdout),
             }
         }
     }

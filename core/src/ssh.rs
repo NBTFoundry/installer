@@ -4,7 +4,7 @@ mod reconnect;
 #[path = "ssh_transport.rs"]
 mod transport;
 pub use transport::Output;
-use transport::{Counted, Link, execute, printable};
+use transport::{Counted, Link, execute, execute_streaming, printable};
 
 use crate::{activation, bench, coding, discovery, sweep, third_party, unit};
 use rand::TryRng;
@@ -54,6 +54,9 @@ pub enum Event {
         bytes: usize,
     },
     Connected,
+    /// The head unit that answered (unit.rs), read after Connect; sent
+    /// before `Target` when it was read.
+    Unit(&'static unit::Profile),
     Target(bool),
     Progress {
         sent: usize,
@@ -102,7 +105,9 @@ pub enum Command {
         reply: oneshot::Sender<Result<Output, String>>,
     },
     Disconnect,
+    /// Refused before anything is sent unless `unit` is the head unit's.
     Install {
+        unit: &'static unit::Profile,
         launcher: &'static [u8],
         release: &'static [u8],
         key: &'static [u8],
@@ -114,6 +119,7 @@ pub enum Command {
     /// iDrive plugin (`--refresh-setup`): the installed launcher's age never
     /// matters, so one release serves every car.
     Update {
+        unit: &'static unit::Profile,
         launcher: &'static [u8],
         release: &'static [u8],
         sha256: String,
@@ -128,9 +134,16 @@ pub enum Command {
 pub struct Execution {
     pub command: String,
     pub inputs: Vec<Arc<[u8]>>,
+    /// The platform of the release the inputs come from: refused with the
+    /// error [`WRONG_PLATFORM`], before anything is sent, unless it is the
+    /// head unit's.
+    pub platform: Option<&'static str>,
     pub max_stdout: usize,
     pub seconds: u64,
 }
+
+/// What `Execute` answers when its release is for another head unit.
+pub const WRONG_PLATFORM: &str = "platform";
 
 pub struct Settings {
     pub host: String,
@@ -231,6 +244,12 @@ pub const DIAGNOSTIC_ADAPTER: &str =
     "This Wi-Fi adapter relays diagnostics only; the head unit cannot be reached through it.";
 
 /// How long the search keeps looking after SSH was enabled, and how often.
+/// After Enable SSH failed: the activation service is proven on NBT Evo only.
+pub const ACTIVATION_ORIGINAL_NBT: &str = "Enabling SSH is known to work on NBT Evo head units; \
+     whether it works on the original NBT is not known. An original NBT whose SSH another tool \
+     already switched on needs no activation: check the address under Connection settings, then \
+     press Connect.";
+
 const SEARCH_AFTER_ACTIVATION: Duration = Duration::from_secs(60);
 const SEARCH_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -291,7 +310,9 @@ fn unreachable_address(host: &str) -> Option<String> {
     ))
 }
 
-const TARGET_PROBE: &str = "uname -s && uname -n && if test -d /opt/hmi/ID5/data/ro/Plugins || test -d /fs/sda0/opt; then echo direct; elif test -d /net/hu-omap/opt/hmi/ID5/data/ro/Plugins || test -d /net/hu-omap/fs/sda0/opt; then echo hu-omap; else echo other; fi";
+/* NBT Evo's HMI processor has /opt/hmi/ID5 (or /fs/sda0), its hu-jacinto
+ * reaches it over Qnet; the original NBT's has /opt/hmi/data/ro/Plugins. */
+const TARGET_PROBE: &str = "uname -s && uname -n && if test -d /opt/hmi/ID5/data/ro/Plugins || test -d /fs/sda0/opt; then echo direct; elif test -d /net/hu-omap/opt/hmi/ID5/data/ro/Plugins || test -d /net/hu-omap/fs/sda0/opt; then echo hu-omap; elif test -d /opt/hmi/data/ro/Plugins; then echo direct; else echo other; fi";
 const TARGET_PROBE_MAX: usize = 256;
 const MAX_SSH_CANDIDATES: usize = 8;
 const EXTRA_HANDSHAKE_SECONDS: u64 = 15;
@@ -607,6 +628,7 @@ async fn connect_candidates(
             session,
             wire,
             on_omap: false,
+            unit: None,
         };
         if !sent_probe_phase {
             emit_phase(options.base + 2, "Checking the head unit");
@@ -669,11 +691,11 @@ async fn connect_candidates(
     })
 }
 
-/// After a Connect, whether the head unit is an original NBT (unit.rs), which
-/// NBT Manager cannot run on: then a note says so and nothing is offered.
-/// Best effort: a unit that does not answer is not stopped.
-async fn original_nbt(link: &Link, events: &mpsc::Sender<Event>) -> bool {
-    let unit = match execute(
+/// After a Connect, which head unit answered (unit.rs): its profile, or
+/// `None`, with a note, for one NBT Manager does not know or that did not
+/// say. The phone's actions (`ACTIONS`) learn it from the `Target` event.
+async fn read_unit(link: &Link, events: &mpsc::Sender<Event>) -> Option<&'static unit::Profile> {
+    let read = match execute(
         link,
         unit::COMMAND,
         &[],
@@ -686,20 +708,36 @@ async fn original_nbt(link: &Link, events: &mpsc::Sender<Event>) -> bool {
         Ok(output) if output.exit == Some(0) && !output.truncated => unit::parse(&output.stdout),
         _ => None,
     };
-    let Some(unit) = unit else {
-        let _ = events.send(Event::Detail("Head unit software not read.".into()));
-        return false;
+    let Some(read) = read else {
+        let _ = events.send(Event::Note(
+            "The head unit did not say which unit it is (processor and software), so the \
+             installer stops here; nothing was changed. Connect again; if it persists, send the \
+             log with Debug log on."
+                .into(),
+        ));
+        return None;
     };
-    if unit.original_nbt() {
+    let Some(profile) = read.profile() else {
         let _ = events.send(Event::Note(format!(
-            "This head unit is an original NBT ({}), not an NBT Evo. NBT Manager runs only on \
-             NBT Evo head units, so the installer stops here; nothing was changed.",
-            unit.describe()
+            "This head unit ({}, {} processor) is not one NBT Manager runs on: it knows the NBT \
+             Evo and the original NBT. The installer stops here; nothing was changed.",
+            read.describe(),
+            read.processor
         )));
-        return true;
-    }
-    let _ = events.send(Event::Detail(format!("Head unit: {}.", unit.describe())));
-    if !unit.wifi_direct {
+        return None;
+    };
+    let _ = events.send(Event::Detail(format!(
+        "Head unit: {} ({}).",
+        profile.name,
+        read.describe()
+    )));
+    if profile == &unit::ORIGINAL_NBT {
+        let _ = events.send(Event::Note(format!(
+            "This head unit is an original NBT ({}). NBT Manager for the original NBT is a first \
+             beta: install it only to test, and send Collect everything after a run.",
+            read.describe()
+        )));
+    } else if !read.wifi_direct {
         let _ = events.send(Event::Note(
             "This head unit has no Wi-Fi Direct, so the phone app cannot connect to NBT Manager \
              in this car. NBT Manager works on the car screen; install and update it with this \
@@ -707,7 +745,7 @@ async fn original_nbt(link: &Link, events: &mpsc::Sender<Event>) -> bool {
                 .into(),
         ));
     }
-    false
+    Some(profile)
 }
 
 /// After a Connect, whether the head unit is coded for apps. The values are
@@ -718,13 +756,22 @@ async fn original_nbt(link: &Link, events: &mpsc::Sender<Event>) -> bool {
 /// read (no coding shell, output not understood), the installed launcher's
 /// `--plugin-status` still tells a head unit that installs the plugin but
 /// never loads it. Best effort: errors only reach the details.
-async fn coding_check(link: &Link, events: &mpsc::Sender<Event>) {
+async fn coding_check(link: &Link, unit: &'static unit::Profile, events: &mpsc::Sender<Event>) {
+    if unit != &unit::EVO {
+        // The coding is read with NBT Evo's coding shell only: on the original
+        // NBT, the hint, unless the plugin is known to load.
+        let _ = events.send(Event::Coding(coding::Status::default()));
+        if plugin_status(link, unit, events, true).await.as_deref() != Some("loaded") {
+            let _ = events.send(Event::Note(coding::guidance(unit).into()));
+        }
+        return;
+    }
     let found = match read_coding(link, events).await {
         Ok(found) => found,
         Err(error) => {
             let _ = events.send(Event::Detail(format!("Coding not read: {error}")));
             let _ = events.send(Event::Coding(coding::Status::default()));
-            plugin_status(link, events, true).await;
+            plugin_status(link, unit, events, true).await;
             return;
         }
     };
@@ -738,7 +785,7 @@ async fn coding_check(link: &Link, events: &mpsc::Sender<Event>) {
             "Coded for apps: {}.",
             found.describe()
         )));
-        plugin_status(link, events, false).await;
+        plugin_status(link, unit, events, false).await;
     } else if status.codable {
         let _ = events.send(Event::Note(format!(
             "This head unit is not coded for apps ({} off), so iDrive will not show App \
@@ -758,10 +805,16 @@ async fn coding_check(link: &Link, events: &mpsc::Sender<Event>) {
 }
 
 /// Whether iDrive loaded the plugin: the installed launcher's `--plugin-status`
-/// (read-only, like the bench tools). Says nothing without the verb or on any
-/// error. With `warn`, "not-coded" (installed, restarted since, never loaded)
-/// raises the coding note; otherwise the coding was read and it is a detail.
-async fn plugin_status(link: &Link, events: &mpsc::Sender<Event>, warn: bool) {
+/// (read-only, like the bench tools), whose word it returns. Says nothing
+/// without the verb or on any error. With `warn`, "not-coded" (installed,
+/// restarted since, never loaded) raises the coding note; otherwise the coding
+/// was read and it is a detail.
+async fn plugin_status(
+    link: &Link,
+    unit: &'static unit::Profile,
+    events: &mpsc::Sender<Event>,
+    warn: bool,
+) -> Option<String> {
     let command = format!("{} --plugin-status", bench::LAUNCHER);
     let output = match execute(link, &command, &[], 64, PROBE_SECONDS, |_| {}).await {
         Ok(output) if output.exit == Some(0) => output,
@@ -773,7 +826,7 @@ async fn plugin_status(link: &Link, events: &mpsc::Sender<Event>, warn: bool) {
                     Err(error) => error,
                 }
             )));
-            return;
+            return None;
         }
     };
     let token = String::from_utf8_lossy(&output.stdout);
@@ -784,7 +837,7 @@ async fn plugin_status(link: &Link, events: &mpsc::Sender<Event>, warn: bool) {
                 "NBT Manager is installed, but iDrive is not loading it: this head unit is not \
                  coded for apps, so App Manager will not appear. {} Steps: \
                  https://nbtfoundry.github.io/install.html#coding",
-                coding::GUIDANCE
+                coding::guidance(unit)
             )));
         }
         Some(status) => {
@@ -797,6 +850,7 @@ async fn plugin_status(link: &Link, events: &mpsc::Sender<Event>, warn: bool) {
             )));
         }
     }
+    token.map(str::to_owned)
 }
 
 async fn third_party_check(link: &Link, events: &mpsc::Sender<Event>, announce: bool) {
@@ -917,7 +971,8 @@ async fn run_remove_third_party(
             "Making the iDrive plugin folder writable",
             0,
         );
-        if let Err(error) = make_writable(link, events).await {
+        // Third-party plugins are inspected on NBT Evo only.
+        if let Err(error) = make_writable(link, &unit::EVO, events).await {
             return (false, error);
         }
     }
@@ -952,7 +1007,7 @@ async fn run_remove_third_party(
     };
     if needs_remount {
         phase(events, 2, steps, READ_ONLY_STEP, 0);
-        make_read_only(link, events).await;
+        make_read_only(link, &unit::EVO, events).await;
     }
     third_party_check(link, events, false).await;
     if result.0 && needs_restart {
@@ -1280,7 +1335,10 @@ async fn drop_backup(link: &Link, events: &mpsc::Sender<Event>) -> bool {
 /// The launcher's known refusals, explained; the raw text is logged as well.
 /// Its reason is the last line: the login shell's profile can print first
 /// (`/etc/profile[28]: bind: cannot bind, not a tty` on the car).
-fn known_error(stderr: &[u8]) -> Option<String> {
+/// `unit`: the head unit, whose plugin folder a refusal names (NBT Evo's
+/// when not read).
+fn known_error(stderr: &[u8], unit: Option<&unit::Profile>) -> Option<String> {
+    let unit = unit.unwrap_or(&unit::EVO);
     let text = std::str::from_utf8(stderr).ok()?.strip_suffix('\n')?;
     let text = text.rsplit('\n').next()?;
     if let Some(reason) = text.strip_prefix("HMI layout: ") {
@@ -1299,11 +1357,15 @@ fn known_error(stderr: &[u8]) -> Option<String> {
             "NBT Manager is not installed on this head unit: use Install.".into()
         }
         "insufficient HMI storage" => "There is not enough space for the iDrive plugin.".into(),
-        "unsupported platform" => "The head unit is not a supported QNX 6.5 ARMv7 host.".into(),
-        "unsafe HMI plugin directory" => "The head unit refused /opt/hmi/ID5/data/ro/Plugins \
-            (unexpected permissions, ownership, symbolic link, or files). Run Collect everything \
-            in Test tools to inspect it."
-            .into(),
+        "unsupported platform" => format!(
+            "The head unit does not run this release: it is not the {} the release is for.",
+            unit.name
+        ),
+        "unsafe HMI plugin directory" => format!(
+            "The head unit refused {} (unexpected permissions, ownership, symbolic link, or \
+             files). Run Collect everything in Test tools to inspect it.",
+            unit.plugins()
+        ),
         "existing HMI plugin conflicts with release" => {
             "A different NBT Manager iDrive plugin is installed. Remove NBT Manager first.".into()
         }
@@ -1379,7 +1441,8 @@ async fn step(
         output.describe(),
         printable(expected)
     )));
-    Err(known_error(&output.stderr).unwrap_or_else(|| format!("{label} failed on the head unit.")))
+    Err(known_error(&output.stderr, link.unit)
+        .unwrap_or_else(|| format!("{label} failed on the head unit.")))
 }
 
 fn valid_digest(digest: &str) -> bool {
@@ -1398,32 +1461,32 @@ fn nonce() -> Result<String, String> {
     Ok(random.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-/* The plugin folder is on a partition mounted read-only at boot; installing
- * and removing write to it, so they remount it first, every time. Whether it
- * worked is checked by the launcher (install) and by the removal command. */
-async fn make_writable(link: &Link, events: &mpsc::Sender<Event>) -> Result<(), String> {
-    step(
-        link,
-        "Making the iDrive plugin folder writable",
-        bench::REMOUNT,
-        &[],
-        b"OK\n",
-        30,
-        events,
-    )
-    .await
-    .map_err(|_| "The head unit refused to make the iDrive plugin folder writable.".to_owned())
+/* NBT Evo's plugin folder is on a partition mounted read-only at boot;
+ * installing and removing write to it, so they remount it first, every time.
+ * Whether it worked is checked by the launcher (install) and by the removal
+ * command. The original NBT's is always writable: nothing to do. */
+async fn make_writable(
+    link: &Link,
+    unit: &unit::Profile,
+    events: &mpsc::Sender<Event>,
+) -> Result<(), String> {
+    let Some(command) = bench::remount(unit) else {
+        return Ok(());
+    };
+    step(link, WRITABLE_STEP, &command, &[], b"OK\n", 30, events)
+        .await
+        .map_err(|_| "The head unit refused to make the iDrive plugin folder writable.".to_owned())
 }
 
-async fn tighten_plugins(link: &Link, events: &mpsc::Sender<Event>) {
+async fn tighten_plugins(link: &Link, unit: &unit::Profile, events: &mpsc::Sender<Event>) {
     for (name, command) in [
-        ("plugin folder", bench::TIGHTEN_PLUGINS),
-        ("/var/opt", bench::TIGHTEN_VAR_OPT),
+        ("plugin folder", bench::tighten_plugins(unit)),
+        ("/var/opt", bench::TIGHTEN_VAR_OPT.to_owned()),
     ] {
         let _ = events.send(Event::Detail(format!(
             "Tightening {name} permissions: {command}"
         )));
-        match execute(link, command, &[], 256, 30, |_| {}).await {
+        match execute(link, &command, &[], 256, 30, |_| {}).await {
             Ok(output) if output.succeeded(b"OK\n") => {}
             Ok(output) => {
                 let _ = events.send(Event::Detail(format!(
@@ -1443,18 +1506,13 @@ async fn tighten_plugins(link: &Link, events: &mpsc::Sender<Event>) {
 /* Back to read-only, as after boot, whatever the outcome. A failure only
  * leaves the partition writable until the next reboot, so it is reported
  * as a note and does not change the operation's own result. */
-async fn make_read_only(link: &Link, events: &mpsc::Sender<Event>) {
-    if step(
-        link,
-        READ_ONLY_STEP,
-        bench::REMOUNT_READ_ONLY,
-        &[],
-        b"OK\n",
-        30,
-        events,
-    )
-    .await
-    .is_err()
+async fn make_read_only(link: &Link, unit: &unit::Profile, events: &mpsc::Sender<Event>) {
+    let Some(command) = bench::remount_read_only(unit) else {
+        return;
+    };
+    if step(link, READ_ONLY_STEP, &command, &[], b"OK\n", 30, events)
+        .await
+        .is_err()
     {
         let _ = events.send(Event::Note(
             "The iDrive plugin folder could not be made read-only again; it is read-only after the next reboot.".into(),
@@ -1462,7 +1520,29 @@ async fn make_read_only(link: &Link, events: &mpsc::Sender<Event>) {
     }
 }
 
+const WRITABLE_STEP: &str = "Making the iDrive plugin folder writable";
 const READ_ONLY_STEP: &str = "Making the iDrive plugin folder read-only again";
+
+/// The steps of an operation on `unit`: `middle`, between making the plugin
+/// folder writable and read-only again where the unit remounts it.
+fn steps(unit: &unit::Profile, middle: &[&'static str]) -> Vec<&'static str> {
+    let remount = unit.partition.is_some();
+    let mut steps = Vec::new();
+    if remount {
+        steps.push(WRITABLE_STEP);
+    }
+    steps.extend_from_slice(middle);
+    if remount {
+        steps.push(READ_ONLY_STEP);
+    }
+    steps
+}
+
+/// Step `label` of `steps` begins.
+fn begin(events: &mpsc::Sender<Event>, steps: &[&str], label: &str, bytes: usize) {
+    let index = steps.iter().position(|step| *step == label).unwrap_or(0);
+    phase(events, index, steps.len(), label, bytes);
+}
 
 fn installer_valid(
     launcher: &[u8],
@@ -1485,21 +1565,30 @@ fn installer_valid(
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_.".contains(&b))
 }
 
-const INSTALL_STEPS: [&str; 5] = [
-    "Making the iDrive plugin folder writable",
-    "Uploading the launcher",
-    "Installing the manager and iDrive plugin",
-    "Removing the staging folder",
-    READ_ONLY_STEP,
-];
+const UPLOAD_STEP: &str = "Uploading the launcher";
+const INSTALL_STEP: &str = "Installing the manager and iDrive plugin";
+const CLEANUP_STEP: &str = "Removing the staging folder";
+/// Install's steps between the remounts.
+const INSTALL_STEPS: [&str; 3] = [UPLOAD_STEP, INSTALL_STEP, CLEANUP_STEP];
 
-/* Remount, upload the launcher to a private staging folder, let it verify
- * and install the signed release (it checks the head unit and names what it
- * refuses), always remove the staging folder, and always remount read-only.
- * The staging path is generated locally; every shell argument is fixed or
- * validated. */
+/// Why Install or Update sends nothing: the release is for the other unit.
+fn wrong_unit(release: &unit::Profile, head_unit: &unit::Profile) -> String {
+    format!(
+        "This NBT Manager release is for the {}, and this head unit is an {}: nothing was sent. \
+         Choose the {}'s release, then try again.",
+        release.name, head_unit.name, head_unit.name
+    )
+}
+
+/* Remount where needed, upload the launcher to a private staging folder, let
+ * it verify and install the signed release (it checks the head unit and names
+ * what it refuses), always remove the staging folder, and always remount
+ * read-only. The staging path is generated locally; every shell argument is
+ * fixed or validated. */
+#[allow(clippy::too_many_arguments)]
 async fn install(
     link: &Link,
+    unit: &'static unit::Profile,
     launcher: &'static [u8],
     release: &'static [u8],
     key: &'static [u8],
@@ -1515,14 +1604,23 @@ async fn install(
             release.len()
         ));
     }
-    let result = install_writable(link, launcher, release, key, digest, compat, events).await;
-    phase(events, 4, INSTALL_STEPS.len(), INSTALL_STEPS[4], 0);
-    make_read_only(link, events).await;
+    let steps = steps(unit, &INSTALL_STEPS);
+    let result = install_writable(
+        link, unit, &steps, launcher, release, key, digest, compat, events,
+    )
+    .await;
+    if unit.partition.is_some() {
+        begin(events, &steps, READ_ONLY_STEP, 0);
+        make_read_only(link, unit, events).await;
+    }
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn install_writable(
     link: &Link,
+    unit: &'static unit::Profile,
+    steps: &[&str],
     launcher: &'static [u8],
     release: &'static [u8],
     key: &'static [u8],
@@ -1530,22 +1628,23 @@ async fn install_writable(
     compat: &str,
     events: &mpsc::Sender<Event>,
 ) -> Result<(), String> {
-    let count = INSTALL_STEPS.len();
     let path = format!("/tmp/nbt-manager-{}", nonce()?);
-    phase(events, 0, count, INSTALL_STEPS[0], 0);
-    make_writable(link, events).await?;
-    tighten_plugins(link, events).await;
+    if unit.partition.is_some() {
+        begin(events, steps, WRITABLE_STEP, 0);
+    }
+    make_writable(link, unit, events).await?;
+    tighten_plugins(link, unit, events).await;
     let _ = events.send(Event::Detail(format!(
         "Sending launcher ({} bytes), key ({} bytes) and release ({} bytes) to {path}.",
         launcher.len(),
         key.len(),
         release.len()
     )));
-    phase(events, 1, count, INSTALL_STEPS[1], launcher.len());
+    begin(events, steps, UPLOAD_STEP, launcher.len());
     // A failed mkdir means the folder is not ours: nothing to clean up.
     step(
         link,
-        INSTALL_STEPS[1],
+        UPLOAD_STEP,
         &upload_command(&path),
         &[launcher],
         b"READY\n",
@@ -1554,16 +1653,10 @@ async fn install_writable(
     )
     .await?;
     let _ = events.send(Event::Message("Verifying and installing on the head unit…"));
-    phase(
-        events,
-        2,
-        count,
-        INSTALL_STEPS[2],
-        key.len() + release.len(),
-    );
+    begin(events, steps, INSTALL_STEP, key.len() + release.len());
     let installed = step(
         link,
-        INSTALL_STEPS[2],
+        INSTALL_STEP,
         &format!(
             "{path}/launcher --bootstrap-manager {} {} {compat} {digest}",
             key.len(),
@@ -1575,10 +1668,10 @@ async fn install_writable(
         events,
     )
     .await;
-    phase(events, 3, count, INSTALL_STEPS[3], 0);
+    begin(events, steps, CLEANUP_STEP, 0);
     if let Err(error) = step(
         link,
-        INSTALL_STEPS[3],
+        CLEANUP_STEP,
         &cleanup_command(&path),
         &[],
         b"",
@@ -1595,22 +1688,20 @@ async fn install_writable(
     installed
 }
 
-const UPDATE_STEPS: [&str; 6] = [
-    "Making the iDrive plugin folder writable",
-    "Uploading the launcher",
-    "Sending the update",
-    "Updating the launcher and iDrive entry",
-    "Removing the staging folder",
-    READ_ONLY_STEP,
-];
+const STAGE_STEP: &str = "Sending the update";
+const REFRESH_STEP: &str = "Updating the launcher and iDrive entry";
+/// Update's steps between the remounts.
+const UPDATE_STEPS: [&str; 4] = [UPLOAD_STEP, STAGE_STEP, REFRESH_STEP, CLEANUP_STEP];
 
-/* Remount, upload the release's own launcher to a private staging folder, let
- * it stage the release (`--stage-update`) and replace the installed launcher
- * and iDrive plugin (`--refresh-setup`), always remove the staging folder and
- * always remount read-only. The installed launcher is not used: a launcher
- * older than the release's format (NBTRLS2, NBTRLS3) could not stage it. */
+/* Remount where needed, upload the release's own launcher to a private
+ * staging folder, let it stage the release (`--stage-update`) and replace the
+ * installed launcher and iDrive plugin (`--refresh-setup`), always remove the
+ * staging folder and always remount read-only. The installed launcher is not
+ * used: a launcher older than the release's format (NBTRLS2, NBTRLS3) could
+ * not stage it. */
 async fn update(
     link: &Link,
+    unit: &'static unit::Profile,
     launcher: &'static [u8],
     release: &'static [u8],
     digest: &str,
@@ -1624,29 +1715,35 @@ async fn update(
     {
         return Err("The bundled release or launcher is invalid.".into());
     }
-    let result = update_writable(link, launcher, release, digest, events).await;
-    phase(events, 5, UPDATE_STEPS.len(), UPDATE_STEPS[5], 0);
-    make_read_only(link, events).await;
+    let steps = steps(unit, &UPDATE_STEPS);
+    let result = update_writable(link, unit, &steps, launcher, release, digest, events).await;
+    if unit.partition.is_some() {
+        begin(events, &steps, READ_ONLY_STEP, 0);
+        make_read_only(link, unit, events).await;
+    }
     result
 }
 
 async fn update_writable(
     link: &Link,
+    unit: &'static unit::Profile,
+    steps: &[&str],
     launcher: &'static [u8],
     release: &'static [u8],
     digest: &str,
     events: &mpsc::Sender<Event>,
 ) -> Result<(), String> {
-    let count = UPDATE_STEPS.len();
     let path = format!("/tmp/nbt-manager-{}", nonce()?);
-    phase(events, 0, count, UPDATE_STEPS[0], 0);
-    make_writable(link, events).await?;
-    tighten_plugins(link, events).await;
-    phase(events, 1, count, UPDATE_STEPS[1], launcher.len());
+    if unit.partition.is_some() {
+        begin(events, steps, WRITABLE_STEP, 0);
+    }
+    make_writable(link, unit, events).await?;
+    tighten_plugins(link, unit, events).await;
+    begin(events, steps, UPLOAD_STEP, launcher.len());
     // A failed mkdir means the folder is not ours: nothing to clean up.
     step(
         link,
-        UPDATE_STEPS[1],
+        UPLOAD_STEP,
         &upload_command(&path),
         &[launcher],
         b"READY\n",
@@ -1654,11 +1751,11 @@ async fn update_writable(
         events,
     )
     .await?;
-    let result = stage_and_refresh(link, &path, release, digest, events).await;
-    phase(events, 4, count, UPDATE_STEPS[4], 0);
+    let result = stage_and_refresh(link, steps, &path, release, digest, events).await;
+    begin(events, steps, CLEANUP_STEP, 0);
     if let Err(error) = step(
         link,
-        UPDATE_STEPS[4],
+        CLEANUP_STEP,
         &cleanup_command(&path),
         &[],
         b"",
@@ -1677,16 +1774,16 @@ async fn update_writable(
 
 async fn stage_and_refresh(
     link: &Link,
+    steps: &[&str],
     path: &str,
     release: &'static [u8],
     digest: &str,
     events: &mpsc::Sender<Event>,
 ) -> Result<(), String> {
-    let count = UPDATE_STEPS.len();
-    phase(events, 2, count, UPDATE_STEPS[2], release.len());
+    begin(events, steps, STAGE_STEP, release.len());
     step(
         link,
-        UPDATE_STEPS[2],
+        STAGE_STEP,
         &format!("{path}/launcher --stage-update {} {digest}", release.len()),
         &[release],
         b"PENDING\n",
@@ -1694,7 +1791,7 @@ async fn stage_and_refresh(
         events,
     )
     .await?;
-    phase(events, 3, count, UPDATE_STEPS[3], 0);
+    begin(events, steps, REFRESH_STEP, 0);
     match refresh(link, path, events).await {
         Ok(true) => {
             let _ = events.send(Event::Message(
@@ -1722,7 +1819,7 @@ async fn stage_and_refresh(
 /// Ok(true) when the iDrive plugin was replaced (iDrive loads it after a
 /// restart); files whose checksums match the release are left alone.
 async fn refresh(link: &Link, path: &str, events: &mpsc::Sender<Event>) -> Result<bool, String> {
-    let label = UPDATE_STEPS[3];
+    let label = REFRESH_STEP;
     let command = format!("{path}/launcher --refresh-setup");
     let _ = events.send(Event::Detail(format!("{label}: {command}")));
     match execute(link, &command, &[], 64, 120, |_| {}).await {
@@ -1739,7 +1836,7 @@ async fn refresh(link: &Link, path: &str, events: &mpsc::Sender<Event>) -> Resul
                 "{label} failed: {}",
                 output.describe()
             )));
-            Err(known_error(&output.stderr)
+            Err(known_error(&output.stderr, link.unit)
                 .unwrap_or_else(|| format!("{label} failed on the head unit.")))
         }
         Err(error) => {
@@ -1796,15 +1893,21 @@ fn not_sent(error: &str) -> bool {
 }
 
 /* Removal writes to the plugin folder: remount it writable first and
- * read-only last, whatever happened in between. */
+ * read-only last, whatever happened in between, where the unit remounts it.
+ * `display`: the session's last display test, kept for Collect everything. */
 async fn run_bench(
     link: &Link,
+    unit: &'static unit::Profile,
     action: bench::Action,
     test_app: Option<TestApp>,
+    display: &mut Option<Vec<u8>>,
     events: &mpsc::Sender<Event>,
 ) -> (bool, String) {
     if action == bench::Action::CollectAll {
-        return run_collect(link, events).await;
+        return run_collect(link, unit, display.as_deref(), events).await;
+    }
+    if action == bench::Action::DisplayTest {
+        return run_display_test(link, unit, display, events).await;
     }
     if matches!(
         action,
@@ -1815,6 +1918,14 @@ async fn run_bench(
     if action == bench::Action::CodingChecked {
         return run_coding_checked(link, events).await;
     }
+    let third_party = matches!(
+        action,
+        bench::Action::RemoveThirdParty(_) | bench::Action::CleanThirdParty(_)
+    );
+    // Third-party plugins are known on NBT Evo only (third_party.rs).
+    if third_party && unit != &unit::EVO {
+        return (false, unavailable(unit));
+    }
     if let bench::Action::RemoveThirdParty(ref id) = action {
         return run_remove_third_party(link, std::slice::from_ref(id), events).await;
     }
@@ -1822,20 +1933,112 @@ async fn run_bench(
         return run_remove_third_party(link, ids, events).await;
     }
     if action != bench::Action::RemoveAll {
-        return run_bench_command(link, action, test_app, events).await;
+        return run_bench_command(link, unit, action, test_app, events).await;
     }
-    let result = match make_writable(link, events).await {
-        Ok(()) => run_bench_command(link, action, test_app, events).await,
+    let result = match make_writable(link, unit, events).await {
+        Ok(()) => run_bench_command(link, unit, action, test_app, events).await,
         Err(error) => (false, error),
     };
-    make_read_only(link, events).await;
+    make_read_only(link, unit, events).await;
     result
 }
 
+/// A tool the head unit lacks.
+fn unavailable(unit: &unit::Profile) -> String {
+    format!("This tool is not available on the {}.", unit.name)
+}
+
+/// How long the display test may run, and the most it prints.
+const DISPLAY_SECONDS: u64 = 300;
+const DISPLAY_MAX: usize = 256 * 1024;
+
+/* The installed launcher's display probe (original NBT): each line it prints
+ * is shown as it comes; its whole output is kept for Collect everything. */
+async fn run_display_test(
+    link: &Link,
+    unit: &'static unit::Profile,
+    display: &mut Option<Vec<u8>>,
+    events: &mpsc::Sender<Event>,
+) -> (bool, String) {
+    let action = bench::Action::DisplayTest;
+    let Some(command) = bench::command(&action, unit) else {
+        return (false, unavailable(unit));
+    };
+    phase(events, 0, 1, "Running the display test on the head unit", 0);
+    let _ = events.send(Event::Detail(format!("Running: {command}")));
+    let mut pending = Vec::new();
+    let show = |line: &[u8]| {
+        let text = String::from_utf8_lossy(line);
+        let _ = events.send(Event::Note(format!(
+            "Display test: {}",
+            text.trim_end_matches('\r')
+        )));
+    };
+    let result = execute_streaming(
+        link,
+        &command,
+        &[],
+        DISPLAY_MAX,
+        DISPLAY_SECONDS,
+        |_| {},
+        |data| {
+            pending.extend_from_slice(data);
+            while let Some(end) = pending.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = pending.drain(..=end).collect();
+                show(&line[..end]);
+            }
+        },
+    )
+    .await;
+    if !pending.is_empty() {
+        show(&pending);
+    }
+    let output = match result {
+        Ok(output) => output,
+        Err(error) => {
+            *display = Some(format!("----- not completed: {error} -----\n").into_bytes());
+            return (false, format!("The display test did not complete: {error}"));
+        }
+    };
+    let _ = events.send(Event::Detail(format!(
+        "Display test: {}",
+        output.describe()
+    )));
+    let mut kept = output.stdout.clone();
+    if !kept.is_empty() && !kept.ends_with(b"\n") {
+        kept.push(b'\n');
+    }
+    if !output.stderr.is_empty() {
+        kept.extend_from_slice(b"----- standard error -----\n");
+        kept.extend_from_slice(&output.stderr);
+        if !kept.ends_with(b"\n") {
+            kept.push(b'\n');
+        }
+    }
+    kept.extend_from_slice(format!("----- {} -----\n", output.describe_exit()).as_bytes());
+    *display = Some(kept);
+    match output.exit {
+        Some(0) if output.signal.is_none() && !output.truncated => (true, bench::done(&action, 0)),
+        // A launcher without the verb exits 2 and prints nothing.
+        Some(2) if output.stdout.is_empty() => (
+            false,
+            "The NBT Manager on this head unit has no display test yet: Update it, then try again."
+                .into(),
+        ),
+        exit => (false, bench::failure(&action, exit, &output.stderr).into()),
+    }
+}
+
 /// Runs every collect.rs section in turn; one that fails is noted in the
-/// report and the others still run.
-async fn run_collect(link: &Link, events: &mpsc::Sender<Event>) -> (bool, String) {
-    let sections = crate::collect::sections();
+/// report and the others still run. The session's last display test follows
+/// them on the original NBT.
+async fn run_collect(
+    link: &Link,
+    unit: &'static unit::Profile,
+    display: Option<&[u8]>,
+    events: &mpsc::Sender<Event>,
+) -> (bool, String) {
+    let sections = crate::collect::sections(unit);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -1866,6 +2069,12 @@ async fn run_collect(link: &Link, events: &mpsc::Sender<Event>) -> (bool, String
             Err(error) => crate::collect::append(&mut report, section, Err(error.as_str())),
         }
     }
+    if bench::command(&bench::Action::DisplayTest, unit).is_some() {
+        crate::collect::append_display_test(
+            &mut report,
+            display.unwrap_or(b"Not run this session (Test tools, Display test)."),
+        );
+    }
     let bytes = report.len();
     let _ = events.send(Event::Collected(report));
     (true, bench::done(&bench::Action::CollectAll, bytes))
@@ -1873,6 +2082,7 @@ async fn run_collect(link: &Link, events: &mpsc::Sender<Event>) -> (bool, String
 
 async fn run_bench_command(
     link: &Link,
+    unit: &'static unit::Profile,
     action: bench::Action,
     test_app: Option<TestApp>,
     events: &mpsc::Sender<Event>,
@@ -1896,11 +2106,20 @@ async fn run_bench_command(
         (bench::Action::WriteConfig(text), _) if !bench::valid_config(text) => {
             return (false, "The controller configuration must start with NBTCTL1 and contain only plain text lines (at most 1024 bytes).".into());
         }
-        (bench::Action::WriteConfig(text), _) => (bench::command(&action), vec![text.as_bytes()]),
-        _ => (bench::command(&action), Vec::new()),
+        (bench::Action::WriteConfig(text), _) => {
+            (bench::command(&action, unit), vec![text.as_bytes()])
+        }
+        _ => (bench::command(&action, unit), Vec::new()),
     };
     let Some(command) = command else {
-        return (false, "Invalid request.".into());
+        return (
+            false,
+            if matches!(action, bench::Action::TryShim | bench::Action::Shim(_)) {
+                unavailable(unit)
+            } else {
+                "Invalid request.".into()
+            },
+        );
     };
     let limit = match action {
         bench::Action::FetchLog => bench::LOG_MAX,
@@ -2225,6 +2444,7 @@ async fn run<const ACTIONS: bool>(
                 Ok(ip) => ip,
                 Err(error) => {
                     let _ = events.send(Event::Note(error));
+                    let _ = events.send(Event::Note(ACTIVATION_ORIGINAL_NBT.into()));
                     return "Enabling SSH failed.";
                 }
             };
@@ -2252,7 +2472,12 @@ async fn run<const ACTIONS: bool>(
             .await
             {
                 Ok(found) => found,
-                Err(error) => return error,
+                Err(error) => {
+                    if error != "Connection cancelled." {
+                        let _ = events.send(Event::Note(ACTIVATION_ORIGINAL_NBT.into()));
+                    }
+                    return error;
+                }
             }
         }
     };
@@ -2335,29 +2560,55 @@ async fn run<const ACTIONS: bool>(
         }
         Probe::Unsupported => false,
     };
-    let original = target && original_nbt(&link, &events).await;
-    let target = target && !original;
-    let _ = events.send(Event::Message(if original {
-        "This head unit is an original NBT, not an NBT Evo. Installation remains unavailable."
-    } else if target {
-        "QNX responded. Storage and installation compatibility remain unverified."
+    let unit = if target {
+        read_unit(&link, &events).await
     } else {
-        "Could not verify that the head unit runs QNX. Installation remains unavailable."
+        None
+    };
+    link.unit = unit;
+    let _ = events.send(Event::Message(match unit {
+        Some(_) => "QNX responded. Storage and installation compatibility remain unverified.",
+        None if target => "The head unit was not recognised. Installation remains unavailable.",
+        None => "Could not verify that the head unit runs QNX. Installation remains unavailable.",
     }));
-    let _ = events.send(Event::Target(target));
-    if target && !ACTIONS {
-        // Installed-but-not-loaded means the head unit is not coded for apps.
-        coding_check(&link, &events).await;
-        third_party_check(&link, &events, true).await;
+    if let Some(unit) = unit {
+        let _ = events.send(Event::Unit(unit));
     }
+    let _ = events.send(Event::Target(unit.is_some()));
+    if let Some(unit) = unit
+        && !ACTIONS
+    {
+        // Installed-but-not-loaded means the head unit is not coded for apps.
+        coding_check(&link, unit, &events).await;
+        if unit == &unit::EVO {
+            third_party_check(&link, &events, true).await;
+        } else {
+            let _ = events.send(Event::Detail(format!(
+                "Other plugins are not inspected on the {}.",
+                unit.name
+            )));
+        }
+    }
+    // The session's last display test, for Collect everything.
+    let mut display = None;
     loop {
         tokio::select! {
             command = commands.recv() => match command {
                 // Each operation checks the head unit again: `target` only
                 // enables the buttons.
                 Some(Command::Execute { request, reply }) => {
-                    if !target || !ACTIONS {
+                    let Some(unit) = unit.filter(|_| ACTIONS) else {
                         let _ = reply.send(Err("invalid".into()));
+                        continue;
+                    };
+                    // A release for the other unit: nothing is sent.
+                    if request.platform.is_some_and(|platform| platform != unit.platform) {
+                        let _ = events.send(Event::Detail(format!(
+                            "Refused: the release is for {}, the head unit is {}.",
+                            request.platform.unwrap_or_default(),
+                            unit.platform
+                        )));
+                        let _ = reply.send(Err(WRONG_PLATFORM.into()));
                         continue;
                     }
                     let inputs: Vec<&[u8]> = request.inputs.iter().map(|b| b.as_ref()).collect();
@@ -2372,8 +2623,14 @@ async fn run<const ACTIONS: bool>(
                     };
                     let _ = reply.send(result);
                 }
-                Some(Command::Install { launcher, release, key, sha256, compatibility }) if !ACTIONS => {
-                    let result = install(&link, launcher, release, key, &sha256, &compatibility, &events).await;
+                Some(Command::Install { unit: release_unit, launcher, release, key, sha256, compatibility }) if !ACTIONS => {
+                    let result = match unit {
+                        Some(unit) if unit == release_unit => {
+                            install(&link, unit, launcher, release, key, &sha256, &compatibility, &events).await
+                        }
+                        Some(unit) => Err(wrong_unit(release_unit, unit)),
+                        None => Err("The head unit was not recognised: nothing was sent.".into()),
+                    };
                     match &result {
                         // A new plugin loads only when iDrive restarts.
                         Ok(()) => { let _ = events.send(Event::RestartNeeded); }
@@ -2381,8 +2638,14 @@ async fn run<const ACTIONS: bool>(
                     }
                     let _ = events.send(Event::InstallFinished(result.is_ok()));
                 }
-                Some(Command::Update { launcher, release, sha256 }) if !ACTIONS => {
-                    let result = update(&link, launcher, release, &sha256, &events).await;
+                Some(Command::Update { unit: release_unit, launcher, release, sha256 }) if !ACTIONS => {
+                    let result = match unit {
+                        Some(unit) if unit == release_unit => {
+                            update(&link, unit, launcher, release, &sha256, &events).await
+                        }
+                        Some(unit) => Err(wrong_unit(release_unit, unit)),
+                        None => Err("The head unit was not recognised: nothing was sent.".into()),
+                    };
                     if let Err(error) = &result {
                         let _ = events.send(Event::Note(error.clone()));
                     }
@@ -2390,7 +2653,10 @@ async fn run<const ACTIONS: bool>(
                 }
                 Some(Command::Bench { action, test_app }) if !ACTIONS => {
                     let restart = action == bench::Action::RestartIdrive;
-                    let (ok, message) = run_bench(&link, action, test_app, &events).await;
+                    let (ok, message) = match unit {
+                        Some(unit) => run_bench(&link, unit, action, test_app, &mut display, &events).await,
+                        None => (false, "The head unit was not recognised.".into()),
+                    };
                     let _ = events.send(Event::BenchFinished { ok, message });
                     // The restart drops SSH anyway: close it now rather than
                     // wait for it to time out.
@@ -2452,24 +2718,31 @@ mod tests {
     fn known_errors_are_read_past_the_login_profile() {
         let car = b"/bin/sh: /etc/profile[28]: bind: cannot bind, not a tty\napplication already provisioned\n";
         assert!(
-            known_error(car)
+            known_error(car, None)
                 .unwrap()
                 .starts_with("This application is already installed.")
         );
         let car = b"/bin/sh: /etc/profile[28]: bind: cannot bind, not a tty\nconflicting manager setup files\n";
-        assert!(known_error(car).unwrap().contains("use Update instead"));
         assert!(
-            known_error(b"HMI layout: owner\n")
+            known_error(car, None)
+                .unwrap()
+                .contains("use Update instead")
+        );
+        assert!(
+            known_error(b"HMI layout: owner\n", None)
                 .unwrap()
                 .contains("plugin folder: owner.")
         );
         assert!(
-            known_error(b"HMI layout: Plugins writable by other users (mode 0777, gid 0)\n")
-                .unwrap()
-                .contains("Plugins writable by other users (mode 0777, gid 0).")
+            known_error(
+                b"HMI layout: Plugins writable by other users (mode 0777, gid 0)\n",
+                None
+            )
+            .unwrap()
+            .contains("Plugins writable by other users (mode 0777, gid 0).")
         );
         let unsafe_dir =
-            known_error(b"/bin/sh: /etc/profile[28]: bind: cannot bind, not a tty\nunsafe HMI plugin directory\n")
+            known_error(b"/bin/sh: /etc/profile[28]: bind: cannot bind, not a tty\nunsafe HMI plugin directory\n", None)
                 .unwrap();
         assert!(
             unsafe_dir.contains("/opt/hmi/ID5/data/ro/Plugins")
@@ -2477,20 +2750,24 @@ mod tests {
             "{unsafe_dir}"
         );
         let car = b"/bin/sh: /etc/profile[28]: bind: cannot bind, not a tty\nmanager operation is in progress\n";
-        assert!(known_error(car).unwrap().contains("Close it and try again"));
+        assert!(
+            known_error(car, None)
+                .unwrap()
+                .contains("Close it and try again")
+        );
         let car = b"/bin/sh: /etc/profile[28]: bind: cannot bind, not a tty\nmanager update awaiting confirmation\n";
         assert!(
-            known_error(car)
+            known_error(car, None)
                 .unwrap()
                 .contains("keep it open for 10 seconds")
         );
         let car = b"/bin/sh: /etc/profile[28]: bind: cannot bind, not a tty\nmanager release sequence rejected\n";
         assert!(
-            known_error(car)
+            known_error(car, None)
                 .unwrap()
                 .contains("already at this version or newer")
         );
-        assert!(known_error(b"something else\n").is_none());
+        assert!(known_error(b"something else\n", None).is_none());
     }
     #[cfg(unix)]
     fn group_of(path: &std::path::Path) -> u32 {
@@ -2691,7 +2968,7 @@ mod tests {
             // car's makes /fs/sda0 writable; response 11 refuses it.
             // The read-only remount restores the boot state; response 12
             // refuses it.
-            if command == bench::REMOUNT_READ_ONLY.as_bytes() {
+            if command == bench::remount_read_only(&unit::EVO).unwrap().as_bytes() {
                 session.channel_success(channel)?;
                 if self.response == 12 {
                     session.extended_data(channel, 1, b"mount: Resource busy\n".to_vec())?;
@@ -2710,7 +2987,7 @@ mod tests {
                 session.close(channel)?;
                 return Ok(());
             }
-            if command == bench::REMOUNT.as_bytes() {
+            if command == bench::remount(&unit::EVO).unwrap().as_bytes() {
                 session.channel_success(channel)?;
                 if self.response == 11 {
                     session.extended_data(channel, 1, b"mount: Permission denied\n".to_vec())?;
@@ -2742,13 +3019,31 @@ mod tests {
                 session.channel_failure(channel)?;
                 return Ok(());
             }
+            // The installed launcher's display probe (original NBT, 13).
+            if command.windows(15).any(|part| part == b"--display-probe") {
+                assert_eq!(
+                    command,
+                    bench::command(&bench::Action::DisplayTest, &unit::ORIGINAL_NBT)
+                        .unwrap()
+                        .as_bytes()
+                );
+                session.channel_success(channel)?;
+                session.data(channel, b"DISPLAY wal ok\r\nDISPLAY gradient 2 s".to_vec())?;
+                session.data(channel, b"\nDISPLAY OK\n".to_vec())?;
+                session.exit_status_request(channel, 0)?;
+                session.eof(channel)?;
+                session.close(channel)?;
+                return Ok(());
+            }
+            let tighten = |unit| command == bench::tighten_plugins(unit).as_bytes();
             if self.shell.is_none()
-                && (command == bench::TIGHTEN_PLUGINS.as_bytes()
+                && (tighten(&unit::EVO)
+                    || (self.response == 13 && tighten(&unit::ORIGINAL_NBT))
                     || command == bench::TIGHTEN_VAR_OPT.as_bytes())
             {
                 session.channel_success(channel)?;
                 if let Some(native) = &self.native {
-                    let target = if command == bench::TIGHTEN_PLUGINS.as_bytes() {
+                    let target = if command == bench::tighten_plugins(&unit::EVO).as_bytes() {
                         Some(native.hmi.join("Plugins"))
                     } else {
                         native.root.parent().map(std::path::Path::to_path_buf)
@@ -2845,7 +3140,7 @@ mod tests {
                                 .unwrap(),
                         );
                     script = script
-                        .replace(bench::PLUGINS, shell.plugins.to_str().unwrap())
+                        .replace(&unit::EVO.plugins(), shell.plugins.to_str().unwrap())
                         .replace(
                             third_party::VAR_PLUGINS,
                             shell.root.with_extension("var-plugins").to_str().unwrap(),
@@ -2863,7 +3158,7 @@ mod tests {
                             shell.root.with_extension("var-nbtapp").to_str().unwrap(),
                         )
                         .replace(
-                            bench::CAPTURE,
+                            &bench::capture(&unit::EVO).unwrap(),
                             hmi_root.join("NbtCapture").to_str().unwrap(),
                         )
                         .replace(bench::ROOT, shell.root.to_str().unwrap())
@@ -2931,7 +3226,11 @@ mod tests {
                         .unwrap();
                     let nonce = path.strip_prefix("/tmp/nbt-manager-").unwrap();
                     assert!(nonce.len() == 32 && nonce.bytes().all(|b| b.is_ascii_hexdigit()));
-                    assert!(self.remounted, "uploaded before the remount");
+                    // The original NBT (13) has nothing to remount.
+                    assert!(
+                        self.remounted != (self.response == 13),
+                        "uploaded before the remount, or remounted on the original NBT"
+                    );
                     if command.ends_with("&& echo CREATED") {
                         assert!(bytes.is_empty());
                         self.install_path = Some(path.to_owned());
@@ -2963,13 +3262,13 @@ mod tests {
                 {
                     let path = self.install_path.as_ref().unwrap();
                     assert_eq!(command, format!("{path}/launcher --refresh-setup"));
-                    assert!(bytes.is_empty() && self.remounted);
+                    assert!(bytes.is_empty() && (self.remounted || self.response == 13));
                     let output = run_native(native, &command, &bytes);
                     send_output(session, channel, output)?;
                 } else if command.ends_with("--refresh-setup") {
                     let path = self.install_path.as_ref().unwrap();
                     assert_eq!(command, format!("{path}/launcher --refresh-setup"));
-                    assert!(bytes.is_empty() && self.remounted);
+                    assert!(bytes.is_empty() && (self.remounted || self.response == 13));
                     // 14: the iDrive entry replaced, the release's shim refused.
                     if self.response == 14 {
                         session.data(channel, b"REFRESHED plugin\n".to_vec())?;
@@ -3191,6 +3490,7 @@ mod tests {
                 Event::Note(_)
                 | Event::Detail(_)
                 | Event::Phase { .. }
+                | Event::Unit(_)
                 | Event::Coding(_)
                 | Event::ThirdParty(_) => {}
                 event => return event,
@@ -3214,12 +3514,12 @@ mod tests {
             bench::Action::RemoveAll,
             bench::Action::RestartIdrive,
         ] {
-            commands.push(bench::command(&action).unwrap());
+            commands.push(bench::command(&action, &unit::EVO).unwrap());
         }
-        commands.push(bench::REMOUNT.into());
-        commands.push(bench::TIGHTEN_PLUGINS.into());
+        commands.push(bench::remount(&unit::EVO).unwrap());
+        commands.push(bench::tighten_plugins(&unit::EVO));
         commands.push(bench::TIGHTEN_VAR_OPT.into());
-        commands.push(bench::REMOUNT_READ_ONLY.into());
+        commands.push(bench::remount_read_only(&unit::EVO).unwrap());
         commands.push(TARGET_PROBE.into());
         commands.push(third_party::INSPECT_COMMAND.into());
         let sample = third_party::Item {
@@ -3330,10 +3630,11 @@ mod tests {
         commands
             .send(Command::Execute {
                 request: Execution {
-                    command: bench::REMOUNT.into(),
+                    command: bench::remount(&unit::EVO).unwrap(),
                     inputs: vec![],
                     max_stdout: 64,
                     seconds: 5,
+                    platform: None,
                 },
                 reply,
             })
@@ -3407,6 +3708,7 @@ mod tests {
             assert!(matches!(next(&receive), Event::Target(true)));
             commands
                 .send(Command::Install {
+                    unit: &unit::EVO,
                     launcher: b"test-launcher",
                     release: b"test-release",
                     key: b"key",
@@ -3530,6 +3832,7 @@ mod tests {
             while !matches!(next(&receive), Event::Target(true)) {}
             commands
                 .send(Command::Install {
+                    unit: &unit::EVO,
                     launcher,
                     release: b"test-release",
                     key: b"key",
@@ -3578,6 +3881,7 @@ mod tests {
             assert!(matches!(next(&receive), Event::Target(true)));
             commands
                 .send(Command::Install {
+                    unit: &unit::EVO,
                     launcher: b"test-launcher",
                     release: b"test-release",
                     key: b"key",
@@ -3729,6 +4033,7 @@ mod tests {
         let sha256 = crate::release::hash_hex(&release);
         commands
             .send(Command::Install {
+                unit: &unit::EVO,
                 launcher: Box::leak(launcher.into_boxed_slice()),
                 release: Box::leak(release.into_boxed_slice()),
                 key: Box::leak(public.into_boxed_slice()),
@@ -3753,7 +4058,11 @@ mod tests {
             0o755
         );
         assert!(var_opt.join("manager/state/manager/activation").is_file());
-        assert!(var_opt.join("manager/manager/nbt-manager-launcher").is_file());
+        assert!(
+            var_opt
+                .join("manager/manager/nbt-manager-launcher")
+                .is_file()
+        );
         assert!(hmi.join("Plugins/NbtManager/NbtManager.manifest").is_file());
         // Read-only again after the install, as after boot.
         assert_eq!(
@@ -3798,6 +4107,7 @@ mod tests {
         assert_eq!(launcher2, launcher_bytes);
         commands
             .send(Command::Update {
+                unit: &unit::EVO,
                 launcher: Box::leak(launcher2.into_boxed_slice()),
                 sha256: crate::release::hash_hex(&release2),
                 release: Box::leak(release2.into_boxed_slice()),
@@ -3837,6 +4147,7 @@ mod tests {
         let release: &'static [u8] = b"verified test release";
         commands
             .send(Command::Update {
+                unit: &unit::EVO,
                 launcher: b"test-launcher",
                 release,
                 sha256: crate::release::hash_hex(release),
@@ -3874,6 +4185,7 @@ mod tests {
             let release: &'static [u8] = b"verified test release";
             commands
                 .send(Command::Update {
+                    unit: &unit::EVO,
                     launcher: b"test-launcher",
                     release,
                     sha256: crate::release::hash_hex(release),
@@ -3917,6 +4229,7 @@ mod tests {
         assert!(matches!(next(&receive), Event::Target(true)));
         commands
             .send(Command::Update {
+                unit: &unit::EVO,
                 launcher: b"test-launcher",
                 release: v2_release,
                 sha256: crate::release::hash_hex(v2_release),
@@ -3942,6 +4255,7 @@ mod tests {
         let said = known_error(
             b"/etc/profile[28]: bind: cannot bind, not a tty\n\
               nbt-manager-launcher: managed root must be an owned, private directory\n",
+            None,
         );
         assert_eq!(
             said.as_deref(),
@@ -4000,36 +4314,180 @@ mod tests {
         }
     }
 
+    /// The original NBT (13): recognised, an NBT Evo release refused before
+    /// anything is sent, its own installed without a remount, the display test.
     #[test]
-    fn original_nbt_stops_with_a_note() {
+    fn original_nbt_takes_its_own_release_without_a_remount() {
         let port = serve(13);
         let (send, receive) = mpsc::channel();
         let commands = start(settings(port, "test-secret"), send);
-        let mut note = None;
+        let mut notes = Vec::new();
+        let mut unit = None;
         loop {
             match receive.recv_timeout(Duration::from_secs(15)).unwrap() {
-                Event::Note(text) if text.contains("original NBT") => note = Some(text),
-                Event::Message(text) if text.contains("original NBT") => {
-                    assert_eq!(
-                        text,
-                        "This head unit is an original NBT, not an NBT Evo. Installation remains unavailable."
-                    );
+                Event::Note(text) => notes.push(text),
+                Event::Unit(read) => unit = Some(read),
+                Event::Target(target) => {
+                    assert!(target);
                     break;
                 }
-                Event::Target(_) | Event::Finished(_) => panic!("no original NBT message"),
+                Event::Finished(message) => panic!("{message}"),
                 _ => {}
             }
         }
-        let note = note.expect("the original NBT note");
+        assert_eq!(unit, Some(&unit::ORIGINAL_NBT));
         assert!(
-            note.starts_with(
-                "This head unit is an original NBT (software NBT_I13072A), not an NBT Evo."
-            ),
-            "{note}"
+            notes[0].starts_with("This head unit is an original NBT (software NBT_I13072A)."),
+            "{notes:?}"
         );
-        assert!(matches!(next(&receive), Event::Target(false)));
+        // Its coding cannot be read: its own hint, and no third-party check.
+        let wait_hint = |receive: &mpsc::Receiver<Event>, notes: &mut Vec<String>| loop {
+            if notes.iter().any(|note| note == coding::GUIDANCE_ORIGINAL) {
+                break;
+            }
+            if let Event::Note(text) = receive.recv_timeout(Duration::from_secs(15)).unwrap() {
+                notes.push(text);
+            }
+        };
+        wait_hint(&receive, &mut notes);
+        let install = |unit| Command::Install {
+            unit,
+            launcher: b"test-launcher",
+            release: b"test-release",
+            key: b"key",
+            sha256: crate::release::hash_hex(b"test-release"),
+            compatibility: "demo-1".into(),
+        };
+        let finished = |receive: &mpsc::Receiver<Event>| {
+            let mut notes = Vec::new();
+            let mut phases = Vec::new();
+            loop {
+                match receive.recv_timeout(Duration::from_secs(15)).unwrap() {
+                    Event::Note(text) => notes.push(text),
+                    Event::Phase { label, count, .. } => phases.push((label, count)),
+                    Event::InstallFinished(ok) => return (ok, notes, phases),
+                    Event::Finished(message) => panic!("{message}"),
+                    _ => {}
+                }
+            }
+        };
+        commands.send(install(&unit::EVO)).unwrap();
+        let (ok, notes, phases) = finished(&receive);
+        assert!(!ok && phases.is_empty());
+        assert_eq!(
+            notes,
+            [
+                "This NBT Manager release is for the NBT Evo, and this head unit is an original \
+              NBT: nothing was sent. Choose the original NBT's release, then try again."
+            ]
+        );
+        // The mock panics on a remount for 13.
+        commands.send(install(&unit::ORIGINAL_NBT)).unwrap();
+        let (ok, notes, phases) = finished(&receive);
+        assert!(ok, "{notes:?}");
+        assert_eq!(
+            phases,
+            [
+                ("Uploading the launcher".to_owned(), 3),
+                ("Installing the manager and iDrive plugin".to_owned(), 3),
+                ("Removing the staging folder".to_owned(), 3),
+            ]
+        );
+        commands
+            .send(Command::Bench {
+                action: bench::Action::DisplayTest,
+                test_app: None,
+            })
+            .unwrap();
+        let mut lines = Vec::new();
+        let (ok, message) = loop {
+            match receive.recv_timeout(Duration::from_secs(15)).unwrap() {
+                Event::Note(text) => lines.push(text),
+                Event::BenchFinished { ok, message } => break (ok, message),
+                Event::Finished(message) => panic!("{message}"),
+                _ => {}
+            }
+        };
+        assert!(ok, "{message}");
+        assert_eq!(
+            lines,
+            [
+                "Display test: DISPLAY wal ok",
+                "Display test: DISPLAY gradient 2 s",
+                "Display test: DISPLAY OK"
+            ]
+        );
+        // No capture shim on the original NBT.
+        commands
+            .send(Command::Bench {
+                action: bench::Action::Shim(true),
+                test_app: None,
+            })
+            .unwrap();
+        assert!(matches!(
+            next(&receive),
+            Event::BenchFinished { ok: false, message } if message == "This tool is not available on the original NBT."
+        ));
         commands.send(Command::Disconnect).unwrap();
         assert!(matches!(next(&receive), Event::Finished(_)));
+    }
+
+    /// The phone's actions: a release for the other unit is refused before
+    /// anything is sent.
+    #[test]
+    fn phone_commands_carry_only_the_head_units_release() {
+        let port = serve(13);
+        let (send, receive) = mpsc::channel();
+        let commands = start_actions(settings(port, "test-secret"), send);
+        let mut unit = None;
+        loop {
+            match next_with_unit(&receive) {
+                Event::Unit(read) => unit = Some(read),
+                Event::Target(target) => {
+                    assert!(target);
+                    break;
+                }
+                Event::Finished(message) => panic!("{message}"),
+                _ => {}
+            }
+        }
+        assert_eq!(unit, Some(&unit::ORIGINAL_NBT));
+        let execute = |platform| {
+            let (reply, result) = oneshot::channel();
+            commands
+                .send(Command::Execute {
+                    request: Execution {
+                        command: "cat > /dev/null && echo READY".into(),
+                        inputs: vec![b"launcher".as_slice().into()],
+                        max_stdout: 64,
+                        seconds: 5,
+                        platform,
+                    },
+                    reply,
+                })
+                .unwrap();
+            result.blocking_recv().unwrap()
+        };
+        assert_eq!(
+            execute(Some(unit::EVO.platform)).err().as_deref(),
+            Some(WRONG_PLATFORM)
+        );
+        commands.send(Command::Disconnect).unwrap();
+        assert!(matches!(next(&receive), Event::Finished(_)));
+    }
+
+    /// `next`, keeping the head unit's event.
+    fn next_with_unit(receive: &mpsc::Receiver<Event>) -> Event {
+        loop {
+            match receive.recv_timeout(Duration::from_secs(15)).unwrap() {
+                Event::Note(_)
+                | Event::Detail(_)
+                | Event::Phase { .. }
+                | Event::Coding(_)
+                | Event::ThirdParty(_) => {}
+                event => return event,
+            }
+        }
     }
 
     #[cfg(unix)]
@@ -4753,7 +5211,7 @@ done
         let (ok, message, report) = run(bench::Action::CollectAll);
         assert!(ok, "{message}");
         let report = String::from_utf8_lossy(&report.unwrap()).into_owned();
-        for section in crate::collect::sections() {
+        for section in crate::collect::sections(&unit::EVO) {
             assert!(
                 report.contains(&format!("===== {} =====", section.name)),
                 "{report}"
@@ -4974,6 +5432,7 @@ done
             let sha = crate::release::hash_hex(b"test-release");
             install(
                 &link,
+                &unit::EVO,
                 b"test-launcher",
                 b"test-release",
                 b"key",
@@ -5046,6 +5505,7 @@ done
             let sha = crate::release::hash_hex(b"test-release");
             install(
                 &link,
+                &unit::EVO,
                 b"test-launcher",
                 b"test-release",
                 b"key",
@@ -5095,6 +5555,7 @@ done
         assert!(saw_hop_note);
         commands
             .send(Command::Install {
+                unit: &unit::EVO,
                 launcher: b"test-launcher",
                 release: b"test-release",
                 key: b"key",

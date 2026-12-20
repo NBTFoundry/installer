@@ -89,6 +89,23 @@ mod test_writes {
 pub const GUIDANCE: &str = "Code module HU_NBT with BimmerCode (expert mode) or E-Sys: \
      REMOTE_HMI, A4A and A4A_REMOTE_APPS to aktiv, then restart the head unit.";
 
+/// The original NBT's iDrive shows plugin apps when HU_NBT has A4A_REMOTE_APPS
+/// or REMOTE_HMI on, or TERMINAL_UI coded (manager `docs/original-nbt.md`,
+/// "Loader"). The installer cannot read its coding yet: this says what to check.
+pub const GUIDANCE_ORIGINAL: &str = "On the original NBT, iDrive shows App Manager only when \
+     module HU_NBT is coded for apps: A4A_REMOTE_APPS or REMOTE_HMI set to aktiv, or \
+     TERMINAL_UI coded. Check it with BimmerCode (expert mode) or E-Sys, then restart the head \
+     unit.";
+
+/// What an owner of `unit` does when the head unit is not coded for apps.
+pub fn guidance(unit: &crate::unit::Profile) -> &'static str {
+    if unit == &crate::unit::EVO {
+        GUIDANCE
+    } else {
+        GUIDANCE_ORIGINAL
+    }
+}
+
 /// What an owner does when the installer's Code for apps ran on the head unit
 /// before ([`Status::changed`]). Shown on every Connect until the owner presses
 /// Coding checked, which deletes the backup ([`drop_backup_command`]).

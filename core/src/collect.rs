@@ -7,8 +7,9 @@
 //! limit and timeout; a section that fails is noted and the rest still run.
 //! Nothing here writes on the head unit.
 
-use crate::bench::{LOG_MAX, PLUGINS, ROOT, SYSTEM_LOG_MAX, VAR_OPT};
-use crate::third_party::{OPT_AA, VAR_AA, VAR_NBTAPP, VAR_PLUGINS};
+use crate::bench::{LOG_MAX, ROOT, SYSTEM_LOG_MAX, VAR_OPT};
+use crate::third_party::{OPT_AA, VAR_AA, VAR_NBTAPP};
+use crate::unit::Profile;
 
 /// 16 applications, two logs of 64 KiB each, and their name lines.
 const APP_LOGS_MAX: usize = 16 * 2 * 64 * 1024 + 16 * 1024;
@@ -29,11 +30,18 @@ fn section(name: &'static str, command: String, limit: usize, seconds: u64) -> S
     }
 }
 
-/// The sections, in report order.
-pub fn sections() -> Vec<Section> {
+/// The sections for `unit`, in report order.
+pub fn sections(unit: &Profile) -> Vec<Section> {
     let manager = format!("{ROOT}/manager");
     let state = format!("{ROOT}/state/manager");
-    vec![
+    let (hmi, plugins, other) = (unit.hmi_root, unit.plugins(), unit.other_plugins);
+    // How the HMI plugins section names iDrive's other plugin folder.
+    let scope = if other.starts_with("/var/") {
+        "var"
+    } else {
+        "ro"
+    };
+    let mut all = vec![
         section("system", "uname -a; mount".into(), 16 * 1024, 30),
         section(
             "debug log",
@@ -92,13 +100,13 @@ pub fn sections() -> Vec<Section> {
         section(
             "HMI plugins",
             format!(
-                "ls -ld /opt/hmi/ID5/data/ro {PLUGINS}; \
-                 if test -d {PLUGINS}; then ls -la {PLUGINS}/; fi; \
+                "ls -ld {hmi} {plugins}; \
+                 if test -d {plugins}; then ls -la {plugins}/; fi; \
                  for d in NbtManager .NbtManager.setup .NbtManager.old; do \
-                 if test -d {PLUGINS}/$d; then echo \"--- $d\"; \
-                 ls -la {PLUGINS}/$d/; fi; done; \
-                 if test -d {VAR_PLUGINS}; then echo \"--- var Plugins\"; \
-                 ls -la {VAR_PLUGINS}/; fi; \
+                 if test -d {plugins}/$d; then echo \"--- $d\"; \
+                 ls -la {plugins}/$d/; fi; done; \
+                 if test -d {other}; then echo \"--- {scope} Plugins\"; \
+                 ls -la {other}/; fi; \
                  for p in {OPT_AA} {VAR_AA} {VAR_NBTAPP}; do \
                  if test -e $p || test -L $p; then ls -ld $p; fi; done; exit 0"
             ),
@@ -106,7 +114,19 @@ pub fn sections() -> Vec<Section> {
             15,
         ),
         section("shared memory", "ls -l /dev/shmem".into(), 16 * 1024, 15),
-    ]
+    ];
+    // No capture shim on a unit without one.
+    all.retain(|section| unit.capture || section.name != "capture shim");
+    all
+}
+
+/// The last display test of the session (original NBT), as its own section.
+pub fn append_display_test(report: &mut Vec<u8>, lines: &[u8]) {
+    report.extend_from_slice(b"\n===== display test (last run this session) =====\n");
+    report.extend_from_slice(lines);
+    if !lines.ends_with(b"\n") {
+        report.push(b'\n');
+    }
 }
 
 /// What one section's command produced.
@@ -168,9 +188,35 @@ pub fn append(report: &mut Vec<u8>, section: &Section, result: Result<Output<'_>
 mod tests {
     use super::*;
 
+    use crate::unit::{EVO, ORIGINAL_NBT};
+
     #[test]
     fn sections_are_read_only_and_quoted_once() {
-        let all = sections();
+        for unit in [&EVO, &ORIGINAL_NBT] {
+            read_only_and_quoted_once(unit);
+        }
+        let original = sections(&ORIGINAL_NBT);
+        assert!(!original.iter().any(|s| s.name == "capture shim"));
+        let hmi = original.iter().find(|s| s.name == "HMI plugins").unwrap();
+        assert!(
+            hmi.command
+                .starts_with("ls -ld /var/opt/hmi/data/rw /var/opt/hmi/data/rw/Plugins;")
+                && hmi
+                    .command
+                    .contains("if test -d /opt/hmi/data/ro/Plugins; then echo \"--- ro Plugins\""),
+            "{}",
+            hmi.command
+        );
+        let mut report = Vec::new();
+        append_display_test(&mut report, b"DISPLAY OK");
+        assert_eq!(
+            report,
+            b"\n===== display test (last run this session) =====\nDISPLAY OK\n"
+        );
+    }
+
+    fn read_only_and_quoted_once(unit: &Profile) {
+        let all = sections(unit);
         assert!(all.len() >= 8);
         for s in &all {
             // ssh.rs quotes each command once for the login shell.
@@ -189,7 +235,7 @@ mod tests {
         assert!(audio.command.contains("LD_PRELOAD= $a -l &"));
         assert!(!audio.command.contains(" -b") && !audio.command.contains(" -r"));
         let hmi = all.iter().find(|s| s.name == "HMI plugins").unwrap();
-        assert!(hmi.command.contains(PLUGINS), "{}", hmi.command);
+        assert!(hmi.command.contains(&unit.plugins()), "{}", hmi.command);
         let files = all.iter().find(|s| s.name == "manager files").unwrap();
         assert!(files.command.contains(VAR_OPT), "{}", files.command);
         // Every application's log, the older file first, each named.
@@ -204,7 +250,7 @@ mod tests {
 
     #[test]
     fn a_report_names_each_section_and_its_outcome() {
-        let all = sections();
+        let all = sections(&EVO);
         let named = |name: &str| all.iter().find(|s| s.name == name).unwrap();
         let mut report = title(42);
         let output = |stdout, stderr, exit, truncated| Output {

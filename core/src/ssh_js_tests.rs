@@ -7,10 +7,10 @@ fn javascript_and_desktop_actions_agree_over_ssh() {
         let commands = start(settings(serve(response), "test-secret"), send);
         while !matches!(next(&receive), Event::Target(true)) {}
         let command = if operation == "install" {
-            Command::Install { launcher: b"test-launcher", release: b"test-release", key: b"key",
+            Command::Install { unit: &unit::EVO, launcher: b"test-launcher", release: b"test-release", key: b"key",
                 sha256: crate::release::hash_hex(b"test-release"), compatibility: "demo-1".into() }
         } else {
-            Command::Update { launcher: b"test-launcher", release: b"test-release",
+            Command::Update { unit: &unit::EVO, launcher: b"test-launcher", release: b"test-release",
                 sha256: crate::release::hash_hex(b"test-release") }
         };
         commands.send(command).unwrap();
@@ -126,7 +126,7 @@ fn run_javascript_ssh_events(
                 commands.send(Command::Execute { request: Execution {
                     command: request["command"].as_str().unwrap().into(), inputs,
                     max_stdout: request["limit"].as_u64().unwrap() as usize,
-                    seconds: request["seconds"].as_u64().unwrap(),
+                    seconds: request["seconds"].as_u64().unwrap(), platform: None,
                 }, reply }).unwrap();
                 match result.blocking_recv().unwrap() {
                     Ok(output) => json!({"stdout":String::from_utf8_lossy(&output.stdout),

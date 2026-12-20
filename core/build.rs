@@ -7,6 +7,9 @@ use std::{
 
 #[path = "src/release.rs"]
 mod release;
+#[allow(dead_code)]
+#[path = "src/unit.rs"]
+mod unit;
 
 fn copy_bounded(var: &str, destination: PathBuf, limit: u64) -> io::Result<()> {
     let Some(source) = env::var_os(var) else {
@@ -109,8 +112,12 @@ fn main() -> io::Result<()> {
             verified.launcher_size
         );
         println!(
-            "cargo:warning=Bundled manager {} sequence {} ({}, NBTRLS{})",
-            verified.version, verified.sequence, verified.compatibility, verified.format_version
+            "cargo:warning=Bundled manager {} sequence {} ({}, {}, NBTRLS{})",
+            verified.version,
+            verified.sequence,
+            verified.compatibility,
+            verified.unit.platform,
+            verified.format_version
         );
     }
     Ok(())

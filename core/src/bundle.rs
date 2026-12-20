@@ -4,7 +4,7 @@
 //! release supplied at run time (the download of a published installer or of
 //! the phone app), verified with the same key.
 
-use crate::{release, ssh};
+use crate::{release, ssh, unit};
 use std::{fs, io::Read, path::Path, sync::Mutex};
 
 /// The largest release read from a file: what `build.rs` accepts to embed.
@@ -19,11 +19,14 @@ pub struct Bundle {
     pub compatibility: String,
     pub version: String,
     pub sequence: u64,
+    /// The head unit it is for: Install and Update refuse any other.
+    pub unit: &'static unit::Profile,
 }
 
 impl Bundle {
     pub fn install(&self) -> ssh::Command {
         ssh::Command::Install {
+            unit: self.unit,
             launcher: self.launcher,
             release: self.release,
             key: self.key,
@@ -34,6 +37,7 @@ impl Bundle {
 
     pub fn update(&self) -> ssh::Command {
         ssh::Command::Update {
+            unit: self.unit,
             launcher: self.launcher,
             release: self.release,
             sha256: self.sha256.clone(),
@@ -73,7 +77,9 @@ pub fn snapshot(path: Option<&Path>) -> Option<Snapshot> {
     }
     let metadata = release::verify(&bytes, KEY, None).ok()?;
     if let Some(embedded) = load().0 {
-        if metadata.sequence < embedded.sequence || metadata.compatibility != embedded.compatibility
+        if metadata.sequence < embedded.sequence
+            || metadata.compatibility != embedded.compatibility
+            || metadata.unit != embedded.unit
         {
             return None;
         }
@@ -105,8 +111,8 @@ pub fn load() -> (Option<Bundle>, String) {
     match release::verify(RELEASE, KEY, None) {
         Ok(verified) => {
             let message = format!(
-                "Verified bundled release: {} (sequence {}, compatibility {}).",
-                verified.version, verified.sequence, verified.compatibility
+                "Verified bundled release: {} for the {} (sequence {}, compatibility {}).",
+                verified.version, verified.unit.name, verified.sequence, verified.compatibility
             );
             let sha256 = release::hash_hex(RELEASE);
             match bundle(RELEASE, KEY, verified, sha256) {
@@ -137,6 +143,7 @@ fn bundle(
         compatibility: verified.compatibility,
         version: verified.version,
         sequence: verified.sequence,
+        unit: verified.unit,
     })
 }
 
@@ -176,7 +183,8 @@ pub fn takes_files() -> bool {
 
 /// A manager release in a file, obtained after this installer was built: the
 /// phone app's download. `None` unless it verifies with the built-in key and,
-/// beside an embedded release, is for the same head units and not older.
+/// beside an embedded release, is for the same head units and not older. A
+/// release of either unit is taken: Install and Update check the unit.
 pub fn supplied_file(path: &Path) -> Option<Bundle> {
     if !takes_files() {
         return None;
@@ -192,19 +200,21 @@ pub fn supplied_file(path: &Path) -> Option<Bundle> {
         return None;
     }
     match embedded {
-        Some(e) => supplied(data, KEY, e.sequence, Some(&e.compatibility)),
+        Some(e) => supplied(data, KEY, e.sequence, Some((&e.compatibility, e.unit))),
         None => supplied(data, KEY, 0, None),
     }
 }
 
+/// `embedded`: the compatibility and unit of a release built in, which a
+/// supplied one must share.
 fn supplied(
     data: Vec<u8>,
     key: &'static [u8],
     oldest: u64,
-    compatibility: Option<&str>,
+    embedded: Option<(&str, &'static unit::Profile)>,
 ) -> Option<Bundle> {
-    let verified = release::verify(&data, key, compatibility).ok()?;
-    if verified.sequence < oldest {
+    let verified = release::verify(&data, key, embedded.map(|(compat, _)| compat)).ok()?;
+    if verified.sequence < oldest || embedded.is_some_and(|(_, unit)| unit != verified.unit) {
         return None;
     }
     let sha256 = release::hash_hex(&data);
@@ -236,10 +246,12 @@ mod tests {
 
     const PUBLIC: &[u8] = include_bytes!("../tests/fixtures/release/release.pub");
     const RELEASE_V1: &[u8] = include_bytes!("../tests/fixtures/release/release-v1.nbtr");
+    const RELEASE_X86: &[u8] = include_bytes!("../tests/fixtures/release/release-x86.nbtr");
+    const EVO: Option<(&str, &unit::Profile)> = Some(("demo-1", &unit::EVO));
 
     #[test]
     fn a_supplied_release_must_verify_and_not_go_back() {
-        let first = supplied(RELEASE_V1.to_vec(), PUBLIC, 1, Some("demo-1")).unwrap();
+        let first = supplied(RELEASE_V1.to_vec(), PUBLIC, 1, EVO).unwrap();
         assert_eq!((first.version.as_str(), first.sequence), ("v1", 1));
         assert_eq!(first.release, RELEASE_V1);
         assert_eq!(first.sha256, release::hash_hex(RELEASE_V1));
@@ -250,13 +262,31 @@ mod tests {
         assert!(std::ptr::eq(first.release, again.release));
 
         // Older than the embedded one, for other head units, or altered.
-        assert!(supplied(RELEASE_V1.to_vec(), PUBLIC, 2, Some("demo-1")).is_none());
-        assert!(supplied(RELEASE_V1.to_vec(), PUBLIC, 1, Some("other")).is_none());
+        assert!(supplied(RELEASE_V1.to_vec(), PUBLIC, 2, EVO).is_none());
+        assert!(supplied(RELEASE_V1.to_vec(), PUBLIC, 1, Some(("other", &unit::EVO))).is_none());
         let mut altered = RELEASE_V1.to_vec();
         *altered.last_mut().unwrap() ^= 1;
-        assert!(supplied(altered.clone(), PUBLIC, 1, Some("demo-1")).is_none());
+        assert!(supplied(altered.clone(), PUBLIC, 1, EVO).is_none());
         assert!(supplied(altered, PUBLIC, 0, None).is_none());
         assert!(supplied(Vec::new(), PUBLIC, 0, None).is_none());
+
+        // The other unit's release: taken alone, never beside an embedded one.
+        let x86 = supplied(RELEASE_X86.to_vec(), PUBLIC, 0, None).unwrap();
+        assert_eq!(x86.unit, &unit::ORIGINAL_NBT);
+        assert_eq!(first.unit, &unit::EVO);
+        assert!(
+            matches!(x86.install(), ssh::Command::Install { unit, .. } if unit == &unit::ORIGINAL_NBT)
+        );
+        assert!(supplied(RELEASE_X86.to_vec(), PUBLIC, 1, EVO).is_none());
+        assert!(
+            supplied(
+                RELEASE_X86.to_vec(),
+                PUBLIC,
+                1,
+                Some(("demo-1", &unit::ORIGINAL_NBT))
+            )
+            .is_some()
+        );
     }
 
     #[test]

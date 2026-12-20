@@ -27,8 +27,11 @@ pub enum InstallerEvent {
         bytes: u64,
     },
     Connected,
+    /// Whether NBT Manager can be installed here; `platform` names the head
+    /// unit (`qnx6.5-armv7le`, `qnx6.5-x86`), `None` when it was not read.
     Target {
         ok: bool,
+        platform: Option<String>,
     },
     Progress {
         sent: u64,
@@ -75,12 +78,15 @@ pub trait Listener: Send + Sync {
     fn on_event(&self, event: InstallerEvent);
 }
 
+/// `None` for an event the phone does not receive; `unit` keeps the head
+/// unit read before `Target`, which carries its platform.
 pub(super) fn convert(
     event: ssh::Event,
     pending: &Mutex<Option<oneshot::Sender<bool>>>,
-) -> InstallerEvent {
+    unit: &mut Option<&'static nbt_installer_core::unit::Profile>,
+) -> Option<InstallerEvent> {
     use ssh::Event as E;
-    match event {
+    Some(match event {
         E::Message(text) => InstallerEvent::Message { text: text.into() },
         E::ConfirmActivation {
             host,
@@ -104,7 +110,14 @@ pub(super) fn convert(
             bytes: bytes as u64,
         },
         E::Connected => InstallerEvent::Connected,
-        E::Target(ok) => InstallerEvent::Target { ok },
+        E::Unit(read) => {
+            *unit = Some(read);
+            return None;
+        }
+        E::Target(ok) => InstallerEvent::Target {
+            ok,
+            platform: unit.map(|unit| unit.platform.to_owned()),
+        },
         E::Progress { sent, total } => InstallerEvent::Progress {
             sent: sent as u64,
             total: total as u64,
@@ -129,5 +142,5 @@ pub(super) fn convert(
         E::Finished(text) => InstallerEvent::Finished {
             message: text.into(),
         },
-    }
+    })
 }
