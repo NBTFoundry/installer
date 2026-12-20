@@ -208,6 +208,7 @@ fn settings(connection: Connection) -> Result<ssh::Settings, InstallerError> {
         user,
         password: Zeroizing::new(connection.password),
         gateway,
+        unit: &nbt_installer_core::unit::EVO,
     })
 }
 

@@ -44,7 +44,12 @@ struct App {
     debug: bool,
     receiver: Option<mpsc::Receiver<ssh::Event>>,
     commands: Option<UnboundedSender<ssh::Command>>,
-    activation_confirmation: Option<(String, Option<String>, oneshot::Sender<bool>)>,
+    activation_confirmation: Option<(
+        String,
+        Option<String>,
+        ssh::ActivationMethod,
+        oneshot::Sender<bool>,
+    )>,
     connected: bool,
     target: bool,
     /// The head unit connected to, once read.
@@ -700,6 +705,7 @@ impl App {
             // Copy, not take: the field keeps the password for the next attempt.
             password: Zeroizing::new(self.password.as_str().to_owned()),
             gateway,
+            unit: self.unit,
         };
         let (send, receive) = mpsc::channel();
         self.commands = Some(ssh::start(settings, send));
@@ -726,8 +732,10 @@ impl App {
                 ssh::Event::ConfirmActivation {
                     host,
                     hint,
+                    method,
                     respond,
-                } => self.activation_confirmation = Some((host, hint, respond)),
+                } => self.activation_confirmation = Some((host, hint, method, respond)),
+                ssh::Event::Host(host) => self.host = host,
                 ssh::Event::Note(message) => self.log(message),
                 ssh::Event::Detail(message) => self.detail(message),
                 ssh::Event::Connected => {
@@ -1341,28 +1349,37 @@ impl eframe::App for App {
                     );
                 });
         });
-        if let Some((host, hint, _)) = &self.activation_confirmation {
+        if let Some((host, hint, method, _)) = &self.activation_confirmation {
             let mut accept = None;
             egui::Window::new("Enable SSH?")
                 .collapsible(false).resizable(false)
                 .show(ui.ctx(), |ui| {
-                    ui.label(format!("SSH did not answer at {host}; it is probably not enabled on the head unit yet."));
-                    // The address cannot be reached from this computer at all,
-                    // so enabling SSH would not help: say so before the choice.
+                    if *method == ssh::ActivationMethod::OriginalNbt {
+                        ui.label(format!("SSH did not answer at {host}. The installer can enable SSH on the original NBT through its diagnostic service."));
+                    } else {
+                        ui.label(format!("SSH did not answer at {host}; it is probably not enabled on the head unit yet."));
+                    }
+                    // The configured address cannot be reached from this
+                    // computer: say what to check before the choice.
                     if let Some(hint) = hint {
                         ui.add_space(4.0);
                         ui.label(RichText::new(hint).strong());
                         ui.add_space(4.0);
                     }
-                    ui.label("Enabling it finds the car's gateway on the cable, sends it diagnostic commands and relays its answers to the same online service as the Bavarian SSH Client:");
-                    ui.monospace(activation::SERVER);
+                    if *method == ssh::ActivationMethod::OriginalNbt {
+                        ui.label("Enabling it talks to the original NBT's diagnostic service on the car's network and runs a race in its signed diagnostic job to start SSH, telnet and qconn as root until the head unit restarts. It writes nothing to flash and contacts no online service.");
+                        ui.label("The signed diagnostic job it uses normally sets the head unit's SDARS transport mode to 0; if the race does not replace it in time, that setting may change.");
+                    } else {
+                        ui.label("Enabling it finds the car's gateway on the cable, sends it diagnostic commands and relays its answers to the same online service as the Bavarian SSH Client:");
+                        ui.monospace(activation::SERVER);
+                    }
                     ui.horizontal(|ui| {
                         if ui.button("Enable SSH").clicked() { accept = Some(true); }
                         if ui.button("Cancel").clicked() { accept = Some(false); }
                     });
                 });
             if let Some(accept) = accept
-                && let Some((_, _, respond)) = self.activation_confirmation.take()
+                && let Some((_, _, _, respond)) = self.activation_confirmation.take()
             {
                 let _ = respond.send(accept);
             }
@@ -2091,5 +2108,28 @@ mod tests {
             app.progress_text().1,
             "3.0 MB sent; waiting for the head unit…"
         );
+    }
+
+    #[test]
+    fn original_nbt_unlock_updates_the_address_and_prompt_method() {
+        let mut app = App::default();
+        let (send, receive) = mpsc::channel();
+        app.receiver = Some(receive);
+        let (respond, _answer) = oneshot::channel::<bool>();
+        send.send(ssh::Event::ConfirmActivation {
+            host: "169.254.199.119:22".into(),
+            hint: None,
+            method: ssh::ActivationMethod::OriginalNbt,
+            respond,
+        })
+        .unwrap();
+        send.send(ssh::Event::Host("169.254.199.99".into()))
+            .unwrap();
+        app.poll();
+        assert_eq!(app.host, "169.254.199.99");
+        assert!(matches!(
+            app.activation_confirmation.as_ref(),
+            Some((_, _, ssh::ActivationMethod::OriginalNbt, _))
+        ));
     }
 }

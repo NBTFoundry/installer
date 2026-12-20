@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Check the actual SSH endpoint after the one approved activation attempt.
+//! Check the actual SSH endpoint after an approved enable-SSH operation.
 use super::{
     Command, Event, Found, SEARCH_AFTER_ACTIVATION, Settings, connect_tcp, find_elsewhere,
 };
@@ -75,6 +75,35 @@ pub(super) async fn after_activation(
     Ok(Found::Discovered(found))
 }
 
+/// Connects at the address where the original-NBT diagnostic race just opened
+/// SSH (`settings.host`). The address answered on port 6801, so no network
+/// search is needed; retry briefly while sshd comes up.
+pub(super) async fn after_original_enable(
+    settings: &Settings,
+    events: &mpsc::Sender<Event>,
+    commands: &mut UnboundedReceiver<Command>,
+) -> Result<Found, &'static str> {
+    for i in 0..10 {
+        tokio::select! {
+            attempt = connect_tcp(&settings.host, settings.port) => if let Some(stream) = attempt {
+                return Ok(Found::Direct(stream));
+            },
+            _ = commands.recv() => return Err("Connection cancelled."),
+        }
+        if i + 1 < 10 {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {},
+                _ = commands.recv() => return Err("Connection cancelled."),
+            }
+        }
+    }
+    let _ = events.send(Event::Note(format!(
+        "SSH was enabled on the original NBT at {}, but port {} did not open.",
+        settings.host, settings.port
+    )));
+    Err("SSH was enabled on the original NBT, but its SSH port did not open.")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -90,6 +119,7 @@ mod tests {
             user: "root".into(),
             password: Zeroizing::new(String::new()),
             gateway: None,
+            unit: &crate::unit::EVO,
         };
         let (events, notes) = mpsc::channel();
         let (_send, mut commands) = tokio::sync::mpsc::unbounded_channel();
@@ -123,6 +153,7 @@ mod tests {
             user: "root".into(),
             password: Zeroizing::new(String::new()),
             gateway: None,
+            unit: &crate::unit::EVO,
         };
         let (events, _notes) = mpsc::channel();
         let (_send, mut commands) = tokio::sync::mpsc::unbounded_channel();
@@ -156,6 +187,7 @@ mod tests {
             user: "root".into(),
             password: Zeroizing::new(String::new()),
             gateway: None,
+            unit: &crate::unit::EVO,
         };
         let (events, _notes) = mpsc::channel();
         let (send, mut commands) = tokio::sync::mpsc::unbounded_channel();
@@ -184,6 +216,7 @@ mod tests {
             user: "root".into(),
             password: Zeroizing::new(String::new()),
             gateway: None,
+            unit: &crate::unit::EVO,
         };
         let (events, _notes) = mpsc::channel();
         let (_send, mut commands) = tokio::sync::mpsc::unbounded_channel();
@@ -204,5 +237,26 @@ mod tests {
             result,
             Err("Activation did not complete and SSH did not become reachable.")
         ));
+    }
+
+    #[tokio::test]
+    async fn original_enable_connects_at_the_address_that_answered() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let settings = Settings {
+            host: "127.0.0.1".into(),
+            port,
+            user: "root".into(),
+            password: Zeroizing::new(String::new()),
+            gateway: None,
+            unit: &crate::unit::ORIGINAL_NBT,
+        };
+        let (events, _notes) = mpsc::channel();
+        let (_send, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        let connected = after_original_enable(&settings, &events, &mut commands)
+            .await
+            .expect("SSH listener accepts");
+        assert!(matches!(connected, Found::Direct(_)));
+        assert!(listener.accept().await.is_ok());
     }
 }

@@ -8,7 +8,9 @@ mod transport;
 pub use transport::Output;
 use transport::{Counted, Link, execute, execute_streaming, printable};
 
-use crate::{activation, bench, coding, discovery, pair, screen, sweep, third_party, unit};
+use crate::{
+    activation, bench, coding, discovery, original_ssh, pair, screen, sweep, third_party, unit,
+};
 use rand::TryRng;
 use russh::{
     ChannelMsg, Preferred, client,
@@ -32,15 +34,29 @@ use tokio::{
 };
 use zeroize::Zeroizing;
 
+/// How SSH can be enabled on the head unit before SSH answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActivationMethod {
+    /// NBT Evo: relay through the vehicle gateway to the online service.
+    Service,
+    /// Original NBT: the diagnostic-service race on port 6801.
+    OriginalNbt,
+}
+
 pub enum Event {
     Message(&'static str),
     /// SSH did not answer at `host`; ask whether to enable it. `hint` says
-    /// why the address is unreachable from this computer, when it is.
+    /// why the address is unreachable from this computer, when it is. `method`
+    /// chooses what the confirmation describes and what runs on approval.
     ConfirmActivation {
         host: String,
         hint: Option<String>,
+        method: ActivationMethod,
         respond: oneshot::Sender<bool>,
     },
+    /// The SSH address changed, so the window and Open SSH terminal follow
+    /// where the installer actually connected.
+    Host(String),
     /// A message with run-time detail (activation service status, errors).
     Note(String),
     /// Diagnostic detail (commands, exit status, error text, host key),
@@ -182,6 +198,9 @@ pub struct Settings {
     pub password: Zeroizing<String>,
     /// The vehicle gateway for enabling SSH; `None` searches the cable.
     pub gateway: Option<std::net::Ipv4Addr>,
+    /// The head unit chosen in the window. Before SSH answers only this says
+    /// whether enabling SSH targets an NBT Evo or the original NBT.
+    pub unit: &'static unit::Profile,
 }
 
 pub fn valid_host(host: &str) -> bool {
@@ -274,11 +293,10 @@ pub const DIAGNOSTIC_ADAPTER: &str =
     "This Wi-Fi adapter relays diagnostics only; the head unit cannot be reached through it.";
 
 /// How long the search keeps looking after SSH was enabled, and how often.
-/// After Enable SSH failed: the activation service is proven on NBT Evo only.
-pub const ACTIVATION_ORIGINAL_NBT: &str = "Enabling SSH is known to work on NBT Evo head units; \
-     whether it works on the original NBT is not known. An original NBT whose SSH another tool \
-     already switched on needs no activation: check the address under Connection settings, then \
-     press Connect.";
+/// After Enable SSH failed: the online service is proven on NBT Evo only.
+pub const ACTIVATION_ORIGINAL_NBT: &str = "Enabling SSH through the online service is known to \
+     work on NBT Evo head units only. For an original NBT, choose Original NBT as the head unit \
+     and press Connect: the installer can enable SSH on it over the car's network.";
 
 const SEARCH_AFTER_ACTIVATION: Duration = Duration::from_secs(60);
 const SEARCH_INTERVAL: Duration = Duration::from_secs(2);
@@ -338,6 +356,20 @@ fn unreachable_address(host: &str) -> Option<String> {
              adapter's own network, so add a second fixed address under Advanced, for example \
              192.168.16.50 with mask 255.255.255.0."
     ))
+}
+
+fn activation_hint(method: ActivationMethod, host: &str) -> Option<String> {
+    let reason = unreachable_address(host)?;
+    Some(match method {
+        ActivationMethod::Service => reason,
+        ActivationMethod::OriginalNbt => format!(
+            "{host} is a link-local address and this computer has none. On a Wi-Fi ENET adapter \
+             the installer searches the car's network for the original NBT's diagnostic service \
+             and switches to the head unit's address. On the ENET cable, give this computer a \
+             fixed 169.254.1.10 / 255.255.0.0 address or enter 169.254.199.99 under Connection \
+             settings."
+        ),
+    })
 }
 
 /* NBT Evo's HMI processor has /opt/hmi/ID5 (or /fs/sda0), its hu-jacinto
@@ -2552,7 +2584,12 @@ async fn run<const ACTIONS: bool>(
                     return DIAGNOSTIC_ADAPTER;
                 }
             }
-            let hint = unreachable_address(&settings.host);
+            let method = if settings.unit == &unit::ORIGINAL_NBT {
+                ActivationMethod::OriginalNbt
+            } else {
+                ActivationMethod::Service
+            };
+            let hint = activation_hint(method, &settings.host);
             if let Some(text) = &hint {
                 let _ = events.send(Event::Note(text.clone()));
             }
@@ -2561,6 +2598,7 @@ async fn run<const ACTIONS: bool>(
                 .send(Event::ConfirmActivation {
                     host: format!("{}:{}", settings.host, settings.port),
                     hint,
+                    method,
                     respond: send,
                 })
                 .is_err()
@@ -2574,69 +2612,135 @@ async fn run<const ACTIONS: bool>(
             if !approved {
                 return "SSH did not answer; enabling it was declined.";
             }
-            // Activation talks to the vehicle gateway, found by HSFZ discovery
-            // as the working BMW SSH client does; it is not the SSH address.
+            // Enabling SSH takes three more steps after the connect attempt:
+            // prepare the head unit's diagnostic service or gateway, enable
+            // SSH, then open the SSH connection.
             (base, count) = (3, 6);
-            // A gateway address typed under Connection settings skips the
-            // search: after a Wi-Fi ENET adapter, the car can keep an address
-            // the search does not reach. Reuse a gateway found seconds ago too.
-            let found = if let Some(ip) = settings.gateway {
-                phase(
-                    1,
-                    count,
-                    "Using the gateway address from Connection settings",
-                );
-                Ok(ip)
-            } else if let [ip] = discovered_gateways.as_slice() {
-                phase(1, count, "Using the vehicle gateway found on the network");
-                Ok(*ip)
-            } else {
-                phase(1, count, "Searching for the vehicle gateway");
-                let _ = events.send(Event::Message("Searching for the vehicle gateway…"));
-                tokio::select! {
-                    result = tokio::task::spawn_blocking(activation::find_gateway) => {
-                        result.unwrap_or_else(|_| Err("Gateway search failed.".into()))
-                    }
-                    _ = commands.recv() => return "Connection cancelled.",
+            if method == ActivationMethod::OriginalNbt {
+                phase(1, count, "Finding the head unit's diagnostic service");
+                let mut gateways = discovered_gateways.clone();
+                if let Some(gateway) = settings.gateway
+                    && !gateways.contains(&gateway)
+                {
+                    gateways.push(gateway);
                 }
-            };
-            let ip = match found {
-                Ok(ip) => ip,
-                Err(error) => {
-                    let _ = events.send(Event::Note(error));
-                    let _ = events.send(Event::Note(ACTIVATION_ORIGINAL_NBT.into()));
+                let target = tokio::select! {
+                    result = original_ssh::find_target(&settings.host, &gateways) => result,
+                    _ = commands.recv() => return "Connection cancelled.",
+                };
+                let target = match target {
+                    Ok(target) => target,
+                    Err(error) => {
+                        let _ = events.send(Event::Note(error));
+                        return "Enabling SSH failed.";
+                    }
+                };
+                let _ = events.send(Event::Detail(format!(
+                    "Original NBT diagnostic service at {}:{}.",
+                    target.ip,
+                    original_ssh::DIAG_PORT
+                )));
+                let result = if target.ssh_open {
+                    let _ = events.send(Event::Note(format!(
+                        "SSH already answers at {}; connecting…",
+                        target.ip
+                    )));
+                    Ok(())
+                } else {
+                    phase(2, count, "Enabling SSH on the original NBT");
+                    let _ = events.send(Event::Note(format!(
+                        "Enabling SSH on the original NBT through its diagnostic service at {}…",
+                        target.ip
+                    )));
+                    tokio::select! {
+                        result = original_ssh::enable_ssh(target.ip) => result,
+                        _ = commands.recv() => return "Connection cancelled.",
+                    }
+                };
+                if let Err(error) = result {
+                    let _ = events.send(Event::Note(format!(
+                        "Enabling SSH on the original NBT did not complete: {error}"
+                    )));
                     return "Enabling SSH failed.";
                 }
-            };
-            let _ = events.send(Event::Note(format!(
-                "Vehicle gateway {ip}; enabling SSH through {}…",
-                activation::SERVER
-            )));
-            phase(2, count, "Enabling SSH");
-            let notes = events.clone();
-            let result = tokio::select! {
-                result = activation::run(std::net::SocketAddr::from((ip, 6801)), move |text| {
-                    let _ = notes.send(Event::Note(text));
-                }) => result,
-                _ = commands.recv() => return "Connection cancelled.",
-            };
-            phase(base, count, "Opening the SSH connection");
-            match reconnect::after_activation(
-                result.map_err(|error| error.to_string()),
-                &mut settings,
-                &events,
-                &mut commands,
-                ip,
-                direct,
-            )
-            .await
-            {
-                Ok(found) => found,
-                Err(error) => {
-                    if error != "Connection cancelled." {
-                        let _ = events.send(Event::Note(ACTIVATION_ORIGINAL_NBT.into()));
+                if !target.ssh_open {
+                    let _ = events.send(Event::Note(
+                        "SSH enabled on the original NBT; SSH, telnet and qconn stay on until the \
+                         head unit restarts."
+                            .into(),
+                    ));
+                }
+                settings.host = target.ip.to_string();
+                let _ = events.send(Event::Host(settings.host.clone()));
+                phase(base, count, "Opening the SSH connection");
+                match reconnect::after_original_enable(&settings, &events, &mut commands).await {
+                    Ok(found) => found,
+                    Err(error) => return error,
+                }
+            } else {
+                // Activation talks to the vehicle gateway, found by HSFZ discovery
+                // as the working BMW SSH client does; it is not the SSH address.
+                // A gateway address typed under Connection settings skips the
+                // search: after a Wi-Fi ENET adapter, the car can keep an address
+                // the search does not reach. Reuse a gateway found seconds ago too.
+                let found = if let Some(ip) = settings.gateway {
+                    phase(
+                        1,
+                        count,
+                        "Using the gateway address from Connection settings",
+                    );
+                    Ok(ip)
+                } else if let [ip] = discovered_gateways.as_slice() {
+                    phase(1, count, "Using the vehicle gateway found on the network");
+                    Ok(*ip)
+                } else {
+                    phase(1, count, "Searching for the vehicle gateway");
+                    let _ = events.send(Event::Message("Searching for the vehicle gateway…"));
+                    tokio::select! {
+                        result = tokio::task::spawn_blocking(activation::find_gateway) => {
+                            result.unwrap_or_else(|_| Err("Gateway search failed.".into()))
+                        }
+                        _ = commands.recv() => return "Connection cancelled.",
                     }
-                    return error;
+                };
+                let ip = match found {
+                    Ok(ip) => ip,
+                    Err(error) => {
+                        let _ = events.send(Event::Note(error));
+                        let _ = events.send(Event::Note(ACTIVATION_ORIGINAL_NBT.into()));
+                        return "Enabling SSH failed.";
+                    }
+                };
+                let _ = events.send(Event::Note(format!(
+                    "Vehicle gateway {ip}; enabling SSH through {}…",
+                    activation::SERVER
+                )));
+                phase(2, count, "Enabling SSH");
+                let notes = events.clone();
+                let result = tokio::select! {
+                    result = activation::run(std::net::SocketAddr::from((ip, 6801)), move |text| {
+                        let _ = notes.send(Event::Note(text));
+                    }) => result,
+                    _ = commands.recv() => return "Connection cancelled.",
+                };
+                phase(base, count, "Opening the SSH connection");
+                match reconnect::after_activation(
+                    result.map_err(|error| error.to_string()),
+                    &mut settings,
+                    &events,
+                    &mut commands,
+                    ip,
+                    direct,
+                )
+                .await
+                {
+                    Ok(found) => found,
+                    Err(error) => {
+                        if error != "Connection cancelled." {
+                            let _ = events.send(Event::Note(ACTIVATION_ORIGINAL_NBT.into()));
+                        }
+                        return error;
+                    }
                 }
             }
         }
@@ -3803,6 +3907,7 @@ mod tests {
             user: "root".into(),
             password: Zeroizing::new(password.into()),
             gateway: None,
+            unit: &unit::EVO,
         }
     }
 
@@ -4600,11 +4705,45 @@ mod tests {
                 Event::ConfirmActivation {
                     host,
                     hint,
+                    method,
                     respond,
                 } => {
                     assert_eq!(host, format!("127.0.0.1:{port}"));
                     // A routable address: reachable by ordinary routing, so no advice.
                     assert_eq!(hint, None);
+                    assert_eq!(method, ActivationMethod::Service);
+                    respond.send(false).unwrap();
+                    break;
+                }
+                _ => panic!("expected activation confirmation"),
+            }
+        }
+        assert!(matches!(
+            next(&receive),
+            Event::Finished("SSH did not answer; enabling it was declined.")
+        ));
+    }
+
+    #[test]
+    fn original_nbt_activation_confirmation_uses_the_network_unlock() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let mut settings = settings(port, "test-secret");
+        settings.unit = &unit::ORIGINAL_NBT;
+        let (send, receive) = mpsc::channel();
+        let _commands = start(settings, send);
+        loop {
+            match next(&receive) {
+                Event::Message(_) => {}
+                Event::ConfirmActivation {
+                    host,
+                    method,
+                    respond,
+                    ..
+                } => {
+                    assert_eq!(host, format!("127.0.0.1:{port}"));
+                    assert_eq!(method, ActivationMethod::OriginalNbt);
                     respond.send(false).unwrap();
                     break;
                 }

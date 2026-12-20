@@ -92,10 +92,12 @@ pub(super) fn convert(
             host,
             hint,
             respond,
+            ..
         } => {
             *pending.lock().unwrap_or_else(|p| p.into_inner()) = Some(respond);
             InstallerEvent::ConfirmActivation { host, hint }
         }
+        E::Host(_) => return None,
         E::Note(text) => InstallerEvent::Note { text },
         E::Detail(text) => InstallerEvent::Detail { text },
         E::Phase {

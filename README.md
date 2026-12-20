@@ -50,7 +50,7 @@ NBT are trademarks of BMW AG; QNX is a trademark of BlackBerry Limited.
 ```mermaid
 flowchart LR
   A["Connect<br/>SSH to the head unit"] -->|refused or unreachable| B["Find the vehicle gateway<br/>(HSFZ discovery)"]
-  B --> C["Enable SSH<br/>(activation relay, after the user agrees)"]
+  B --> C["Enable SSH, after the user agrees<br/>NBT Evo: activation relay<br/>original NBT: diagnostic-service unlock"]
   C --> A
   A -->|uname -s = QNX| D["Install or Update"]
   D --> E["Upload the release's launcher<br/>to a private /tmp folder"]
@@ -203,6 +203,14 @@ A build of one unit on the other's processor, or anything else, is refused
 before any change. An NBT Evo without Wi-Fi Direct
 (`/opt/conn/bin/wifidir_app`; the early software family) gets a note: the phone
 app cannot connect to NBT Manager there.
+
+For a first install on an original NBT whose SSH is still off, choose **Original
+NBT** as the head unit before Connect: the Enable SSH window then uses the
+original NBT network unlock ([Enabling SSH](#enabling-ssh)), finds the head unit
+on `169.254.199.99` (ENET cable) or its network address, switches the connection
+address to it, and connects. The built-in `169.254.199.119` is the NBT Evo's
+address; if SSH is already on, the head-unit search finds the original NBT's
+address without the unlock.
 
 ### Pair a phone
 
@@ -376,19 +384,45 @@ a failure shows what led there. While ticked, the log is also written to
 ## Enabling SSH
 
 When the SSH connection cannot be opened (refused, unreachable or timed out), the
-installer asks whether to enable SSH:
+installer asks whether to enable SSH. Which method it offers depends on the head
+unit chosen in the **Head unit** selector (for an original NBT, choose
+**Original NBT** before Connect):
 
-1. It finds the vehicle gateway by HSFZ discovery (UDP 6811 broadcast). The
-   gateway is a different module from the head unit.
-2. It relays between the gateway's port 6801 and the activation service
-   (`wss://pretzel.bavarian-aa.uk:8443`), showing the service's status messages.
-   It sends diagnostic commands to the vehicle; it does not record vehicle
-   messages.
-3. It connects again.
+- **NBT Evo**:
+  1. It finds the vehicle gateway by HSFZ discovery (UDP 6811 broadcast). The
+     gateway is a different module from the head unit.
+  2. It relays between the gateway's port 6801 and the activation service
+     (`wss://pretzel.bavarian-aa.uk:8443`), showing the service's status messages.
+     It sends diagnostic commands to the vehicle; it does not record vehicle
+     messages.
+  3. It connects again.
 
-Enabling SSH is proven on NBT Evo only. When it fails, the installer says that
-an original NBT whose SSH another tool already switched on needs no activation:
-check the address, then Connect.
+- **Original NBT** (`core/src/original_ssh.rs`): no online service is contacted.
+  The original NBT's diagnostic service (`NbtDiagHuHighApp`) has a race between
+  checking the signature of `/dev/shmem/tunneling` and running that file through
+  its root shell (CVE-2018-9322). On approval the installer:
+  1. Looks for the original NBT diagnostic service on TCP/6801: the configured
+     address, its fixed `169.254.199.99` (ENET cable) and `192.168.0.1` (USB
+     Ethernet) addresses, and addresses on networks a vehicle gateway answered
+     on. A read-only `FDEE 35` (READ_FILE) probe confirms it.
+  2. If SSH already answers at that address, uses it without changing anything.
+     Otherwise it runs BMW's signed `STEUERN_FIX_SDARS_TRANSPORTMODE_OFF` job
+     while a second diagnostic connection rewrites `/dev/shmem/tunneling`
+     (`34`/`36`/`37` against `34`): the signature checks the in-memory copy, the
+     root shell runs the rewritten file. The payload starts the stock
+     `/bin/inetd` (SSH on 22, telnet on 23) and `/bin/qconn` on 8000.
+  3. Updates the address to the diagnostic target and connects.
+
+  The unlock opens SSH/telnet/qconn as root until the head unit restarts. It
+  writes nothing to flash; `/dev/shmem/tunneling`, `temp.scr` and `output.txt`
+  disappear on restart. If the race misses, the signed diagnostic job runs
+  normally and may set the head unit's `SDARS_TRANSPORT_MODE` to `0`. The
+  original NBT's final release (`NBT_O16255A`) still has this diagnostic path.
+  The phone app still uses the online-service path only.
+
+When the online service fails, the installer says that it is known to work on
+NBT Evo only and that an original NBT must be selected as the head unit and
+connected again.
 
 Service messages the installer does not know (tag 0x84 since 2026-11) are
 skipped; an error that follows names their tag and size, never their content.

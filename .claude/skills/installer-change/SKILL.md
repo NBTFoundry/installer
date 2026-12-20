@@ -41,6 +41,15 @@ Rules:
   older installers: say so to the user before adding one.
 - **Never reboot the head unit on its own**, never log passwords, never
   remove anything outside NBT Manager's own folders.
+- **Enabling SSH** (`core/src/ssh.rs`): the head unit chosen in the window
+  selects the method. NBT Evo uses the vehicle-gateway activation relay;
+  original NBT uses the network diagnostic-service race in
+  `core/src/original_ssh.rs` (CVE-2018-9322, `31 01 FD EE 34..38` on port
+  6801) with the embedded BMW-signed SDARS job. It opens inetd/telnet/qconn as
+  root until restart, writes nothing persistent, and may let the signed job
+  set `SDARS_TRANSPORT_MODE=0` if the race misses. The confirmation text
+  differs by method; never use the NBT Evo relay for an original NBT or run
+  the diagnostic race without the user's confirmation.
 - **Pairing** (`core/src/ssh_pair.rs`): `--pair-phone`'s `QR` line holds the
   car's Wi-Fi key. Keep none of its output (`max_stdout` 0), send the code
   only as `pair::Step::Code` to the window, never in a note, detail, report

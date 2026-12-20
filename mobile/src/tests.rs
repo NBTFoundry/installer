@@ -106,6 +106,7 @@ fn a_refused_activation_answer_reaches_the_session() {
         ssh::Event::ConfirmActivation {
             host: "h:22".into(),
             hint: None,
+            method: ssh::ActivationMethod::Service,
             respond,
         },
         &pending,
