@@ -52,7 +52,9 @@ Rules:
   sshd/telnetd with the root password and leaving qconn/srm/debug off. It is
   persistent, supports NBT Evo 007.xxx only (not 001_05x), restarts the head
   unit, and is not offered on the phone. Never write it without that separate
-  confirmation.
+  confirmation and its acknowledgement checkbox; `validate_container` re-checks
+  the embedded SHA-256, target path and package layout before any connection is
+  opened.
   Original NBT uses the network diagnostic-service race in
   `core/src/original_ssh.rs` (CVE-2018-9322, `31 01 FD EE 34..38` on port
   6801) with the embedded BMW-signed SDARS job. It opens inetd/telnet/qconn as

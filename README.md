@@ -411,9 +411,14 @@ unit chosen in the **Head unit** selector (for an original NBT, choose
      telnetd on 23 as root with the head unit's root password; `qconn`, `srm`
      and the debug package stay off. It supports the NBT Evo **007.xxx**
      family (`007_001_016` / `030` / `039` / `049` / `051`); **do not use it on
-     a 001_05x unit**. It is a persistent flash write (an interrupted write can
-     leave the unit unable to boot), so the window warns before it starts. A
-     stock `starter.cfg` revert is available in `core/src/evo_ssh.rs`
+     a 001_05x unit**, and it replaces the whole `starter.cfg`, so any earlier
+     edit there (including NBT Manager's capture-shim `EnvFile`) is lost; use
+     it on a stock 007.xxx unit. It is a persistent flash write (an interrupted
+     write can leave the unit unable to boot), so the window requires ticking an
+     explicit acknowledgement before **Unlock offline** becomes clickable.
+     Before opening the gateway connection the installer re-checks the embedded
+     container's SHA-256, target path and package layout (and refuses anything
+     else). A stock `starter.cfg` revert is available in `core/src/evo_ssh.rs`
      (`restore_stock`), not yet as a window action. The phone app still uses
      the online-service path only.
 

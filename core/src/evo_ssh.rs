@@ -22,7 +22,6 @@
 
 use crate::{net, ssh::Event};
 use num_bigint::BigUint;
-#[cfg(test)]
 use sha2::{Digest as _, Sha256};
 use std::{
     net::{Ipv4Addr, SocketAddr},
@@ -39,9 +38,7 @@ use tokio::{
 
 pub const DIAG_PORT: u16 = 6801;
 const TARGET: &str = "/fs/sda0/opt/sys/etc/starter.cfg";
-#[cfg(test)]
 const STOCK_SHA256: &str = "0444ff5623507dfe4294afa4b41105740ceb1ded6a464dded096f299506362e6";
-#[cfg(test)]
 const INETD_SHA256: &str = "bc00ac0153513ac098cdee0cc15655328af0d64e770576a0bc27cb8d2ffc888b";
 
 const STOCK_CONTAINER: &[u8] = include_bytes!("../assets/evo/stock_starter.container");
@@ -152,9 +149,86 @@ fn hex(bytes: &[u8]) -> String {
     text
 }
 
-#[cfg(test)]
 fn sha256_hex(data: &[u8]) -> String {
     hex(&Sha256::digest(data))
+}
+
+fn container_target(image: &[u8]) -> Option<String> {
+    let marker = b"TargetPath=";
+    let start = image.windows(marker.len()).position(|w| w == marker)? + marker.len();
+    let rest = &image[start..];
+    let end = rest
+        .iter()
+        .position(|byte| *byte == b';' || *byte == 0)
+        .unwrap_or(rest.len());
+    let target_path = std::str::from_utf8(&rest[..end]).ok()?;
+    let rest = &rest[end..];
+    let name_marker = b"Name=";
+    let name_start = rest
+        .windows(name_marker.len())
+        .position(|w| w == name_marker)?
+        + name_marker.len();
+    let rest = &rest[name_start..];
+    let name_end = rest
+        .iter()
+        .position(|byte| *byte == b';')
+        .unwrap_or(rest.len());
+    let name = std::str::from_utf8(&rest[..name_end]).ok()?;
+    Some(format!("{target_path}{name}"))
+}
+
+fn package_block<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
+    let marker = format!("<Name>{name}</Name>");
+    let at = xml.find(&marker)?;
+    let start = xml[..at].rfind("<Package>")?;
+    let end = xml[at..].find("</Package>")? + at + "</Package>".len();
+    Some(&xml[start..end])
+}
+
+fn starter_xml(image: &[u8]) -> Option<&str> {
+    let start = image.windows(5).position(|w| w == b"<?xml")?;
+    std::str::from_utf8(&image[start..]).ok()
+}
+
+fn validate_container(
+    image: &[u8],
+    expected_sha256: &str,
+    expect_inetd_only: bool,
+) -> Result<(), String> {
+    if sha256_hex(image) != expected_sha256 {
+        return Err("embedded starter.cfg container checksum mismatch; refusing to write".into());
+    }
+    if container_target(image).as_deref() != Some(TARGET) {
+        return Err(
+            "starter.cfg container does not target the live starter.cfg; refusing to write".into(),
+        );
+    }
+    let xml = starter_xml(image).ok_or("starter.cfg container has no XML payload")?;
+    let debug =
+        package_block(xml, "OPT_DEBUG").ok_or("starter.cfg container has no OPT_DEBUG package")?;
+    let onoff = package_block(xml, "ONOFF").ok_or("starter.cfg container has no ONOFF package")?;
+    if !debug.contains("<RequestState>STOP</RequestState>")
+        || !onoff.contains("<RequestState>RUN</RequestState>")
+    {
+        return Err(
+            "starter.cfg container has unexpected package states; refusing to write".into(),
+        );
+    }
+    let has = |block: &str, process: &str| {
+        block.contains(&format!("<HostsProcess>{process}</HostsProcess>"))
+    };
+    if expect_inetd_only {
+        if has(debug, "91") || has(debug, "92") || !has(onoff, "91") || !has(onoff, "92") {
+            return Err(
+                "starter.cfg container is not the inetd-only variant; refusing to write".into(),
+            );
+        }
+    } else if !has(debug, "91") || !has(debug, "92") || has(onoff, "91") || has(onoff, "92") {
+        return Err(
+            "stock starter.cfg container is not the stock layout; refusing to write".into(),
+        );
+    }
+    Ok(())
 }
 
 fn hsfz_frame(target: u8, uds: &[u8]) -> Vec<u8> {
@@ -934,12 +1008,14 @@ async fn read_vin(client: &mut Client, events: &mpsc::Sender<Event>) -> Option<S
 /// `starter.cfg` container with the L3 flash bootloader, then restarting it.
 /// The write is persistent; the unit takes about a minute to come back.
 pub async fn enable_ssh(ip: Ipv4Addr, events: &mpsc::Sender<Event>) -> Result<(), String> {
+    validate_container(INETD_CONTAINER, INETD_SHA256, true)?;
     flash_at(ip, DIAG_PORT, INETD_CONTAINER, "SSH", events).await
 }
 
 /// Writes the byte-exact stock `starter.cfg` back, closing the inetd-only
 /// services on the next restart.
 pub async fn restore_stock(ip: Ipv4Addr, events: &mpsc::Sender<Event>) -> Result<(), String> {
+    validate_container(STOCK_CONTAINER, STOCK_SHA256, false)?;
     flash_at(
         ip,
         DIAG_PORT,
@@ -987,43 +1063,6 @@ async fn flash_at(
 mod tests {
     use super::*;
 
-    fn container_target(image: &[u8]) -> Option<String> {
-        let marker = b"TargetPath=";
-        let start = image.windows(marker.len()).position(|w| w == marker)? + marker.len();
-        let rest = &image[start..];
-        let end = rest
-            .iter()
-            .position(|byte| *byte == b';' || *byte == 0)
-            .unwrap_or(rest.len());
-        let target_path = std::str::from_utf8(&rest[..end]).ok()?;
-        let rest = &rest[end..];
-        let name_marker = b"Name=";
-        let name_start = rest
-            .windows(name_marker.len())
-            .position(|w| w == name_marker)?
-            + name_marker.len();
-        let rest = &rest[name_start..];
-        let name_end = rest
-            .iter()
-            .position(|byte| *byte == b';')
-            .unwrap_or(rest.len());
-        let name = std::str::from_utf8(&rest[..name_end]).ok()?;
-        Some(format!("{target_path}{name}"))
-    }
-
-    fn package_block<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
-        let marker = format!("<Name>{name}</Name>");
-        let at = xml.find(&marker)?;
-        let start = xml[..at].rfind("<Package>")?;
-        let end = xml[at..].find("</Package>")? + at + "</Package>".len();
-        Some(&xml[start..end])
-    }
-
-    fn starter_xml(image: &[u8]) -> Option<&str> {
-        let start = image.windows(5).position(|w| w == b"<?xml")?;
-        std::str::from_utf8(&image[start..]).ok()
-    }
-
     #[test]
     fn containers_are_the_expected_l3_live_direct_files() {
         assert_eq!(sha256_hex(STOCK_CONTAINER), STOCK_SHA256);
@@ -1039,6 +1078,17 @@ mod tests {
         assert!(onoff.contains("<RequestState>RUN</RequestState>"));
         assert!(onoff.contains("<HostsProcess>91</HostsProcess>"));
         assert!(onoff.contains("<HostsProcess>92</HostsProcess>"));
+    }
+
+    #[test]
+    fn corrupted_or_wrong_role_containers_are_refused() {
+        assert!(validate_container(INETD_CONTAINER, INETD_SHA256, true).is_ok());
+        assert!(validate_container(STOCK_CONTAINER, STOCK_SHA256, false).is_ok());
+        assert!(validate_container(INETD_CONTAINER, INETD_SHA256, false).is_err());
+        assert!(validate_container(STOCK_CONTAINER, STOCK_SHA256, true).is_err());
+        let mut corrupted = INETD_CONTAINER.to_vec();
+        corrupted[100] ^= 1;
+        assert!(validate_container(&corrupted, INETD_SHA256, true).is_err());
     }
 
     #[test]

@@ -50,6 +50,8 @@ struct App {
         ssh::ActivationMethod,
         oneshot::Sender<bool>,
     )>,
+    /// The offline-flash risk acknowledgement, reset for every prompt.
+    offline_ack: bool,
     connected: bool,
     target: bool,
     /// The head unit connected to, once read.
@@ -147,6 +149,7 @@ impl Default for App {
             receiver: None,
             commands: None,
             activation_confirmation: None,
+            offline_ack: false,
             connected: false,
             target: false,
             car: None,
@@ -734,7 +737,12 @@ impl App {
                     hint,
                     method,
                     respond,
-                } => self.activation_confirmation = Some((host, hint, method, respond)),
+                } => {
+                    if method == ssh::ActivationMethod::EvoOffline {
+                        self.offline_ack = false;
+                    }
+                    self.activation_confirmation = Some((host, hint, method, respond));
+                }
                 ssh::Event::Host(host) => self.host = host,
                 ssh::Event::Note(message) => self.log(message),
                 ssh::Event::Detail(message) => self.detail(message),
@@ -1349,9 +1357,14 @@ impl eframe::App for App {
                     );
                 });
         });
-        if let Some((host, hint, method, _)) = &self.activation_confirmation {
+        if let Some((host, hint, method, respond)) = self.activation_confirmation.take() {
             let mut accept = None;
-            let title = if *method == ssh::ActivationMethod::EvoOffline {
+            let mut ack = if method == ssh::ActivationMethod::EvoOffline {
+                self.offline_ack
+            } else {
+                false
+            };
+            let title = if method == ssh::ActivationMethod::EvoOffline {
                 "Offline unlock?"
             } else {
                 "Enable SSH?"
@@ -1359,7 +1372,7 @@ impl eframe::App for App {
             egui::Window::new(title)
                 .collapsible(false).resizable(false)
                 .show(ui.ctx(), |ui| {
-                    match *method {
+                    match method {
                         ssh::ActivationMethod::OriginalNbt => {
                             ui.label(format!("SSH did not answer at {host}. The installer can enable SSH on the original NBT through its diagnostic service."));
                         }
@@ -1372,12 +1385,12 @@ impl eframe::App for App {
                     }
                     // The configured address cannot be reached from this
                     // computer: say what to check before the choice.
-                    if let Some(hint) = hint {
+                    if let Some(hint) = &hint {
                         ui.add_space(4.0);
                         ui.label(RichText::new(hint).strong());
                         ui.add_space(4.0);
                     }
-                    match *method {
+                    match method {
                         ssh::ActivationMethod::OriginalNbt => {
                             ui.label("Enabling it talks to the original NBT's diagnostic service on the car's network and runs a race in its signed diagnostic job to start SSH, telnet and qconn as root until the head unit restarts. It writes nothing to flash and contacts no online service.");
                             ui.label("The signed diagnostic job it uses normally sets the head unit's SDARS transport mode to 0; if the race does not replace it in time, that setting may change.");
@@ -1393,18 +1406,23 @@ impl eframe::App for App {
                         }
                     }
                     ui.horizontal(|ui| {
-                        let button = match *method {
-                            ssh::ActivationMethod::EvoOffline => "Unlock offline",
-                            _ => "Enable SSH",
-                        };
-                        if ui.button(button).clicked() { accept = Some(true); }
+                        if method == ssh::ActivationMethod::EvoOffline {
+                            ui.checkbox(&mut ack, "I understand this replaces starter.cfg with the stock 007.xxx inetd layout and an interrupted write can brick the head unit");
+                            if ui.add_enabled(ack, egui::Button::new("Unlock offline")).clicked() {
+                                accept = Some(true);
+                            }
+                        } else if ui.button("Enable SSH").clicked() {
+                            accept = Some(true);
+                        }
                         if ui.button("Cancel").clicked() { accept = Some(false); }
                     });
                 });
-            if let Some(accept) = accept
-                && let Some((_, _, _, respond)) = self.activation_confirmation.take()
-            {
+            if let Some(accept) = accept {
+                self.offline_ack = false;
                 let _ = respond.send(accept);
+            } else {
+                self.offline_ack = ack;
+                self.activation_confirmation = Some((host, hint, method, respond));
             }
         }
         // Shown when the install or update that asked for it has finished.
