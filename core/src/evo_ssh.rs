@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Offline SSH unlock for the NBT Evo (007.xxx firmware).
+//! Offline SSH unlock for the NBT EVO (007.xxx firmware).
 //!
 //! This is the fallback for when the online activation service cannot be
 //! reached. It uses the head unit's own flash bootloader instead:
@@ -17,7 +17,7 @@
 //! telnetd on 23 as root, with the head unit's root password. `qconn`,
 //! `qnxcommd`, `srm` and the debug package stay off.
 //!
-//! This is a persistent flash write. It supports the NBT Evo 007.xxx family
+//! This is a persistent flash write. It supports the NBT EVO 007.xxx family
 //! (`007_001_016`, `030`, `039`, `049`, `051`); do not use it on 001_05x.
 
 use crate::{net, ssh::Event};
@@ -1004,7 +1004,7 @@ async fn read_vin(client: &mut Client, events: &mpsc::Sender<Event>) -> Option<S
     Some(vin)
 }
 
-/// Enables stock SSH/telnet on an NBT Evo 007.xxx unit by writing the inetd
+/// Enables stock SSH/telnet on an NBT EVO 007.xxx unit by writing the inetd
 /// `starter.cfg` container with the L3 flash bootloader, then restarting it.
 /// The write is persistent; the unit takes about a minute to come back.
 pub async fn enable_ssh(ip: Ipv4Addr, events: &mpsc::Sender<Event>) -> Result<(), String> {

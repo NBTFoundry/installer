@@ -6,7 +6,7 @@ return {
   create(host, emit) {
     const c = context(host, emit);
     return {
-      // `platform`: the target event's (hosts from the original NBT's on); none means NBT Evo.
+      // `platform`: the target event's (hosts from the NBT's on); none means NBT EVO.
       async connected(platform) {
         c.unit = unitOf(platform);
         c.display = null; c.displayPicture = false; c.displaySeen = false;

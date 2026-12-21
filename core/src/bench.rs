@@ -23,7 +23,7 @@ pub const ROOT: &str = "/var/opt/nbt-manager";
 /// NBT Manager keeps apart from ROOT (manager docs/files-bridge.md).
 pub const FILES_ROOT: &str = "/mnt/share/nbt-manager";
 /// Makes the iDrive plugin folder writable where it is mounted read-only at
-/// boot (NBT Evo), run on the processor SSH lands on: QNX 6.5 `mount -u`
+/// boot (NBT EVO), run on the processor SSH lands on: QNX 6.5 `mount -u`
 /// (remount) with `-w` (read/write). Install and removal run it first, every
 /// time; remounting an already writable partition changes nothing. `None`: the
 /// unit's plugin folder is always writable.
@@ -98,18 +98,18 @@ pub enum Action {
     /// Turns the automatic shim on again (after it failed or was turned off),
     /// or off.
     Shim(bool),
-    /// Original NBT: the installed launcher's display probe
+    /// NBT: the installed launcher's display probe
     /// (`--display-probe`), its lines shown as they come and kept for
     /// Collect everything.
     DisplayTest,
-    /// Original NBT, after a display test that found a usable window
+    /// NBT, after a display test that found a usable window
     /// configuration and the user's go: a red window shown on the car screen,
     /// then a moving gradient, about 10 s (`--window --show`).
     DisplayPicture,
     /// What the user saw of the test picture, kept with the display test for
     /// Collect everything. Nothing runs on the head unit.
     DisplaySeen(Seen),
-    /// Original NBT: reads or switches whether NBT Manager uses the car
+    /// NBT: reads or switches whether NBT Manager uses the car
     /// screen (screen.rs); the launcher prints the state that holds after.
     CarScreen(crate::screen::Request),
     /// One read-only report of what a car run needs (collect.rs): the logs
@@ -477,7 +477,7 @@ mod tests {
             tighten_plugins(&EVO),
             "if test ! -L /opt/hmi/ID5/data/ro/Plugins && test -d /opt/hmi/ID5/data/ro/Plugins; then chmod 755 /opt/hmi/ID5/data/ro/Plugins; fi; echo OK"
         );
-        // The original NBT: a writable plugin folder, no capture shim.
+        // The NBT: a writable plugin folder, no capture shim.
         assert!(remount(&ORIGINAL_NBT).is_none() && remount_read_only(&ORIGINAL_NBT).is_none());
         assert!(capture(&ORIGINAL_NBT).is_none());
         assert_eq!(
@@ -488,7 +488,7 @@ mod tests {
             assert!(command(&action, &ORIGINAL_NBT).is_none());
             assert!(command(&action, &EVO).is_some());
         }
-        // The display test is the original NBT's.
+        // The display test is the NBT's.
         assert!(command(&Action::DisplayTest, &EVO).is_none());
         let display = command(&Action::DisplayTest, &ORIGINAL_NBT).unwrap();
         assert_eq!(
@@ -534,7 +534,7 @@ mod tests {
         for action in [Action::LogOn, Action::FetchLog, Action::RestartIdrive] {
             assert_eq!(command(&action, &EVO), command(&action, &ORIGINAL_NBT));
         }
-        // third_party.rs inspects NBT Evo's folders.
+        // third_party.rs inspects NBT EVO's folders.
         assert_eq!(crate::third_party::RO_PLUGINS, EVO.plugins());
         assert_eq!(crate::third_party::VAR_PLUGINS, EVO.other_plugins);
     }

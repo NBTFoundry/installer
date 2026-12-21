@@ -12,7 +12,7 @@ function displayUsable(stdout) {
   const windows = configs && / window=(\d+)(?: |$)/.exec(configs);
   return !!windows && Number(windows[1]) > 0 && lines.includes('RESULT OK');
 }
-// The car screen setting (original NBT), as core/src/screen.rs: each verb prints the state that
+// The car screen setting (NBT), as core/src/screen.rs: each verb prints the state that
 // holds after it, one line; the change applies from the manager's next start.
 const SCREEN_VERBS = { screenStatus: '--display-status', screenOn: '--display-enable', screenOff: '--display-disable', screenRetry: '--display-retry' };
 const SCREEN_DONE = {
@@ -62,7 +62,7 @@ async function carScreen(c, command, name, connecting = false) {
     : 'The car screen setting was not read; the details have the head unit\'s answer.');
   throw failure();
 }
-// The car screen setting after Connect (original NBT): read only.
+// The car screen setting after Connect (NBT): read only.
 async function checkScreen(c) {
   const command = toolCommands(c.unit).screenStatus;
   if (!command) return;
@@ -104,7 +104,7 @@ async function runTool(c, name, text) {
   if (name === 'codeForApps' || name === 'restoreCoding') return changeCoding(c, name === 'restoreCoding');
   if (name === 'codingChecked') return codingChecked(c);
   if (name === 'collectAll') return collect(c);
-  // The test application is an NBT Evo program; third-party plugins are known on NBT Evo only.
+  // The test application is an NBT EVO program; third-party plugins are known on NBT EVO only.
   if (unit !== EVO && ['provisionTestApp', 'removeThirdParty', 'cleanThirdParty'].includes(name)) {
     c.note(`This tool is not available on the ${unit.name}.`);
     throw failure();
@@ -152,7 +152,7 @@ async function runTool(c, name, text) {
     }
   }
 }
-// The display test (original NBT): its lines go to the log, and its whole output to the session's
+// The display test (NBT): its lines go to the log, and its whole output to the session's
 // Collect everything. The read-only run starts the record afresh and, when it finds a usable window
 // configuration, emits {type:'display', next:'picture'}: the host may offer the test picture
 // (displayPicture), after the user's go. The picture adds its run and, once it made a window, emits

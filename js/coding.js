@@ -5,8 +5,8 @@
 // car run proves a write that survives a restart (manager docs/bench-checklist.md 12b).
 const CODING_WRITES = false;
 const CODING_GUIDANCE = 'Code module HU_NBT with BimmerCode (expert mode) or E-Sys: REMOTE_HMI, A4A and A4A_REMOTE_APPS to aktiv, then restart the head unit.';
-// core/src/coding.rs `GUIDANCE_ORIGINAL`: the original NBT's coding is not read.
-const CODING_GUIDANCE_ORIGINAL = 'On the original NBT, iDrive shows App Manager only when module HU_NBT is coded for apps: A4A_REMOTE_APPS or REMOTE_HMI set to aktiv, or TERMINAL_UI coded. Check it with BimmerCode (expert mode) or E-Sys, then restart the head unit.';
+// core/src/coding.rs `GUIDANCE_ORIGINAL`: the NBT's coding is not read.
+const CODING_GUIDANCE_ORIGINAL = 'On the NBT, iDrive shows App Manager only when module HU_NBT is coded for apps: A4A_REMOTE_APPS or REMOTE_HMI set to aktiv, or TERMINAL_UI coded. Check it with BimmerCode (expert mode) or E-Sys, then restart the head unit.';
 const CODING_CHECK = 'Code for apps changed this head unit\'s coding earlier: on a car that left the coding faulty after a restart. Check module HU_NBT with BimmerCode or E-Sys; BimmerCode\'s recovery repairs faulty coding.';
 const CODING_FIELDS = ['REMOTE_HMI', 'A4A', 'A4A_REMOTE_APPS'];
 const CODING_FOLDER = '/var/opt/nbt-manager-coding';
@@ -34,7 +34,7 @@ async function readCoding(c) {
 }
 async function checkCoding(c) {
   if (c.unit !== EVO) {
-    // Read with NBT Evo's coding shell only: elsewhere the hint, unless iDrive loaded the plugin.
+    // Read with NBT EVO's coding shell only: elsewhere the hint, unless iDrive loaded the plugin.
     c.emit({ ...UNKNOWN_CODING });
     let loaded = false;
     try { const r = await c.execute(`${LAUNCHER} --plugin-status`, '', '', 64, 30); loaded = completed(r) && r.stdout.trim() === 'loaded'; }

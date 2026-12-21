@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Pairing a phone with NBT Manager from the installer (original NBT, whose
+//! Pairing a phone with NBT Manager from the installer (NBT, whose
 //! car screen may not be used): the installed launcher's `--pair-phone` shows
 //! what the car screen's Pair a phone would, line by line, and
 //! `--pair-phone-answer`, a second command, answers in the owner's place
@@ -32,8 +32,8 @@ impl Method {
     }
 }
 
-/// Whether `unit` pairs a phone from the installer: the original NBT, whose
-/// car screen may not be used (the NBT Evo pairs on the car screen).
+/// Whether `unit` pairs a phone from the installer: the NBT, whose
+/// car screen may not be used (the NBT EVO pairs on the car screen).
 pub fn available(unit: &crate::unit::Profile) -> bool {
     !unit.capture
 }

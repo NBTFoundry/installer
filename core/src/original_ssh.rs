@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Enable SSH on the original NBT over its own diagnostic service.
+//! Enable SSH on the NBT over its own diagnostic service.
 //!
-//! The original NBT's `/opt/sys/bin/NbtDiagHuHighApp` implements
+//! The NBT's `/opt/sys/bin/NbtDiagHuHighApp` implements
 //! `DiagTunnelingJobS` (UDS RoutineControl `31 01 FD EE <stage>`):
 //!
 //! - `0x34` overwrites `/dev/shmem/tunneling`,
@@ -18,7 +18,7 @@
 //!
 //! The signed job is BMW's `STEUERN_FIX_SDARS_TRANSPORTMODE_OFF` from the NBT
 //! diagnostic database. The embedded 341-byte script and 132-byte signature
-//! verify against the original NBT's 1024-bit RSA public key (`e = 3`). If the
+//! verify against the NBT's 1024-bit RSA public key (`e = 3`). If the
 //! race misses, the signed job may set `SDARS_TRANSPORT_MODE` to `0`.
 
 use crate::{net, sweep};
@@ -32,16 +32,16 @@ use tokio::{
     task::JoinSet,
 };
 
-/// The diagnostic service on the original NBT's `sta0`/`en5` interfaces.
+/// The diagnostic service on the NBT's `sta0`/`en5` interfaces.
 pub const DIAG_PORT: u16 = 6801;
 /// SSH's port after the unlock.
 pub const SSH_PORT: u16 = 22;
 /// HSFZ/UDS tester and head unit addresses used by the diagnostic jobs.
 pub const TESTER: u8 = 0xF4;
 pub const TARGET: u8 = 0x63;
-/// The original NBT's link-local address on the ENET cable (`sta0`).
+/// The NBT's link-local address on the ENET cable (`sta0`).
 pub const ENET_ADDRESS: Ipv4Addr = Ipv4Addr::new(169, 254, 199, 99);
-/// The original NBT's fixed address on a USB Ethernet adapter (`en5`).
+/// The NBT's fixed address on a USB Ethernet adapter (`en5`).
 pub const USB_ADDRESS: Ipv4Addr = Ipv4Addr::new(192, 168, 0, 1);
 
 const ROUTINE: u16 = 0xFDEE;
@@ -223,7 +223,7 @@ async fn probe_candidate(ip: Ipv4Addr, diag_port: u16, ssh_port: u16) -> Result<
         .ok_or_else(|| format!("{ip}:{diag_port} closed the diagnostic connection"))?;
     if !is_original_nbt_response(&response) {
         return Err(format!(
-            "{ip}:{diag_port} did not answer as the original NBT diagnostic service"
+            "{ip}:{diag_port} did not answer as the NBT diagnostic service"
         ));
     }
     Ok(Target {
@@ -272,15 +272,15 @@ async fn find_target_at(
         }
     }
     Err(
-        "No original NBT diagnostic service answered. Check the ENET cable or Wi-Fi adapter and \
-         the ignition; the original NBT answers at 169.254.199.99 on the ENET cable. Set that \
+        "No NBT diagnostic service answered. Check the ENET cable or Wi-Fi adapter and \
+         the ignition; the NBT answers at 169.254.199.99 on the ENET cable. Set that \
          address, or the address a Wi-Fi adapter gave the head unit, under Connection settings. \
          Nothing was changed."
             .into(),
     )
 }
 
-/// Finds the original NBT's diagnostic service on port 6801: the configured
+/// Finds the NBT's diagnostic service on port 6801: the configured
 /// address, its fixed ENET/USB-Ethernet addresses, and addresses on networks a
 /// vehicle gateway answered on. The probe is read-only (`FDEE 35`, READ_FILE).
 pub async fn find_target(host_hint: &str, gateways: &[Ipv4Addr]) -> Result<Target, String> {
@@ -369,7 +369,7 @@ async fn enable_ssh_at(
         if Instant::now() >= deadline {
             workers.abort_all();
             return Err(format!(
-                "The original NBT diagnostic service did not open SSH within {} seconds.",
+                "The NBT diagnostic service did not open SSH within {} seconds.",
                 timeout.as_secs()
             ));
         }

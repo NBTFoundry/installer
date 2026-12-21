@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Pairing a phone from the installer (original NBT, pair.rs): the launcher's
+//! Pairing a phone from the installer (NBT, pair.rs): the launcher's
 //! `--pair-phone` runs on one channel until its `RESULT`, while the answer to
 //! a phone's request and the stop each run as a command of their own on
 //! another. Its output is never kept, logged or put in an error text: the

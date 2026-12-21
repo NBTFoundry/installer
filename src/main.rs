@@ -108,9 +108,9 @@ struct App {
     /// The display test's next question (the test picture, then what was
     /// seen), asked once its run has finished.
     display_next: Option<bench::DisplayNext>,
-    /// The Pair a phone window (original NBT), open until closed.
+    /// The Pair a phone window (NBT), open until closed.
     pairing: Option<pairing::View>,
-    /// Whether NBT Manager uses the car screen (original NBT), as last read.
+    /// Whether NBT Manager uses the car screen (NBT), as last read.
     car_screen: Option<screen::State>,
     /// With the debug log on, every line is also written here.
     log_file: Option<std::fs::File>,
@@ -1297,7 +1297,7 @@ impl eframe::App for App {
                     ui.horizontal_wrapped(|ui| {
                         if ui
                             .add_enabled(self.test_app.is_some() && car == &unit::EVO, egui::Button::new("Install test application v1"))
-                            .on_disabled_hover_text("This installer was built without a test application, or the head unit is not an NBT Evo (the test application is an NBT Evo program).")
+                            .on_disabled_hover_text("This installer was built without a test application, or the head unit is not an NBT EVO (the test application is an NBT EVO program).")
                             .clicked()
                         {
                             self.bench(bench::Action::ProvisionTestApp);
@@ -1374,7 +1374,7 @@ impl eframe::App for App {
                 .show(ui.ctx(), |ui| {
                     match method {
                         ssh::ActivationMethod::OriginalNbt => {
-                            ui.label(format!("SSH did not answer at {host}. The installer can enable SSH on the original NBT through its diagnostic service."));
+                            ui.label(format!("SSH did not answer at {host}. The installer can enable SSH on the NBT through its diagnostic service."));
                         }
                         ssh::ActivationMethod::EvoOffline => {
                             ui.label(format!("SSH did not answer at {host}, and the online activation service did not enable it. The installer can unlock the head unit offline by writing a modified starter.cfg to its flash memory and restarting it."));
@@ -1392,12 +1392,12 @@ impl eframe::App for App {
                     }
                     match method {
                         ssh::ActivationMethod::OriginalNbt => {
-                            ui.label("Enabling it talks to the original NBT's diagnostic service on the car's network and runs a race in its signed diagnostic job to start SSH, telnet and qconn as root until the head unit restarts. It writes nothing to flash and contacts no online service.");
+                            ui.label("Enabling it talks to the NBT's diagnostic service on the car's network and runs a race in its signed diagnostic job to start SSH, telnet and qconn as root until the head unit restarts. It writes nothing to flash and contacts no online service.");
                             ui.label("The signed diagnostic job it uses normally sets the head unit's SDARS transport mode to 0; if the race does not replace it in time, that setting may change.");
                         }
                         ssh::ActivationMethod::EvoOffline => {
                             ui.label("It keeps the debug package stopped and moves only devc-pty and inetd into the normal boot package, so the head unit's stock SSH and telnet start with its root password (qconn stays off).");
-                            ui.label(RichText::new("For NBT Evo 007.xxx firmware only — do not use on 001_05x. The starter.cfg write is persistent; an interrupted write can leave the head unit unable to boot. Park the car with a charger connected and do not disconnect during the write. The head unit restarts afterwards.").strong());
+                            ui.label(RichText::new("For NBT EVO 007.xxx firmware only — do not use on 001_05x. The starter.cfg write is persistent; an interrupted write can leave the head unit unable to boot. Park the car with a charger connected and do not disconnect during the write. The head unit restarts afterwards.").strong());
                         }
                         ssh::ActivationMethod::Service => {
                             ui.label("Enabling it finds the car's gateway on the cable, sends it diagnostic commands and relays its answers to the same online service as the Bavarian SSH Client:");
@@ -1758,9 +1758,9 @@ const RELEASES: &str = "releases";
 /// In the data folder: present when the user unticked Beta releases.
 const STABLE_ONLY: &str = "stable-only";
 /// In the data folder: the version the user chose instead of the newest, for
-/// NBT Evo; another unit's file ends with its tag (`version-x86`).
+/// NBT EVO; another unit's file ends with its tag (`version-x86`).
 const VERSION: &str = "version";
-/// In the data folder: the platform of the unit chosen, when not NBT Evo.
+/// In the data folder: the platform of the unit chosen, when not NBT EVO.
 const UNIT: &str = "unit";
 
 /// The data file of the version chosen for `unit`'s releases.
@@ -1973,7 +1973,7 @@ mod tests {
         let again = App::started(Some(folder.clone()), Some(folder.join("none")));
         assert_eq!(again.unit, &unit::ORIGINAL_NBT);
         assert_eq!(again.version.as_deref(), Some("0.49.0"));
-        // Connected to an NBT Evo: its releases again, and its version choice.
+        // Connected to an NBT EVO: its releases again, and its version choice.
         let (send, receive) = mpsc::channel();
         app.receiver = Some(receive);
         app.bundle = Some(release_for(&unit::ORIGINAL_NBT));
@@ -1987,7 +1987,7 @@ mod tests {
         assert!(!folder.join(UNIT).exists());
         assert!(
             app.log_text()
-                .contains("Install and Update send NBT Manager for the NBT Evo from now on."),
+                .contains("Install and Update send NBT Manager for the NBT EVO from now on."),
             "{}",
             app.log_text()
         );
@@ -2006,7 +2006,7 @@ mod tests {
         assert!(kit.unit == &unit::EVO && kit.bundle.is_some() && kit.fetching.is_none());
         assert!(
             kit.log_text()
-                .ends_with("for the original NBT, use the published installer.")
+                .ends_with("for the NBT, use the published installer.")
         );
         let _ = std::fs::remove_dir_all(&folder);
     }

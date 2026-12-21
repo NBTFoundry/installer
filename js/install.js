@@ -5,7 +5,7 @@ async function installManager(c, file, update) {
   const r = await c.host.prepareRelease(file);
   let path;
   let ownsFolder = false;
-  // NBT Evo's plugin folder is remounted writable around the write; the original NBT's is writable.
+  // NBT EVO's plugin folder is remounted writable around the write; the NBT's is writable.
   const steps = [];
   if (unit.partition) steps.push('Making the iDrive plugin folder writable');
   steps.push('Uploading the launcher', update ? 'Sending the update' : 'Installing NBT Manager',
@@ -13,7 +13,7 @@ async function installManager(c, file, update) {
   if (unit.partition) steps.push('Making the iDrive plugin folder read-only');
   const phase = (label, bytes = 0) => c.phase(steps.indexOf(label), steps.length, label, bytes);
   try {
-    // Hosts from the original NBT's on name the release's unit; the native side refuses it too.
+    // Hosts from the NBT's on name the release's unit; the native side refuses it too.
     const released = r.platform === undefined ? EVO : unitOf(r.platform);
     if (released !== unit) {
       c.note(`This NBT Manager release is for the ${released ? released.name : 'another head unit'}, and this head unit is an ${unit.name}: nothing was sent. Choose the ${unit.name}'s release, then try again.`);

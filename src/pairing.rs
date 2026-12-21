@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The Pair a phone window (original NBT, core pair.rs): the way the phone
+//! The Pair a phone window (NBT, core pair.rs): the way the phone
 //! reaches the head unit, then what NBT Manager's pairing shows while it runs
 //! (the Wi-Fi code as a QR code and as text, a phone's request with Yes and
 //! No), then how it ended. The Wi-Fi code holds the car's Wi-Fi key: it stays

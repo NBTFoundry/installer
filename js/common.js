@@ -7,13 +7,13 @@ const LAUNCHER = MANAGER + '/nbt-manager-launcher';
 // folder whose Plugins holds NBT Manager's plugin, its other plugin folder, the partition remounted
 // writable around a plugin write (none: always writable), and the capture shim.
 const UNITS = {
-  'qnx6.5-armv7le': { name: 'NBT Evo', hmi: '/opt/hmi/ID5/data/ro', otherPlugins: '/var/opt/hmi/data/ID5/Plugins',
+  'qnx6.5-armv7le': { name: 'NBT EVO', hmi: '/opt/hmi/ID5/data/ro', otherPlugins: '/var/opt/hmi/data/ID5/Plugins',
     partition: '/net/hu-omap/fs/sda0', capture: true },
-  'qnx6.5-x86': { name: 'original NBT', hmi: '/var/opt/hmi/data/rw', otherPlugins: '/opt/hmi/data/ro/Plugins',
+  'qnx6.5-x86': { name: 'NBT', hmi: '/var/opt/hmi/data/rw', otherPlugins: '/opt/hmi/data/ro/Plugins',
     partition: null, capture: false },
 };
 const EVO = UNITS['qnx6.5-armv7le'];
-// The unit of the target event's `platform`; NBT Evo for a host that sends none (older ones run
+// The unit of the target event's `platform`; NBT EVO for a host that sends none (older ones run
 // only on it), null for one this core does not know.
 function unitOf(platform) {
   if (platform === undefined || platform === null) return EVO;
@@ -26,7 +26,7 @@ function tightenPlugins(unit) {
   const p = pluginsOf(unit);
   return `if test ! -L ${p} && test -d ${p}; then chmod 755 ${p}; fi; echo OK`;
 }
-// Third-party plugins are known on NBT Evo only (third_party.js).
+// Third-party plugins are known on NBT EVO only (third_party.js).
 const PLUGINS = pluginsOf(EVO);
 const VAR_PLUGINS = EVO.otherPlugins;
 const OPT_AA = '/opt/aa';

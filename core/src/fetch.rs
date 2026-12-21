@@ -6,7 +6,7 @@
 //! release of its own (a test kit) looks only when asked and takes only a
 //! newer one.
 //!
-//! Each head unit has its own releases: the catalog's `apps` are NBT Evo's
+//! Each head unit has its own releases: the catalog's `apps` are NBT EVO's
 //! (older installers and phones read only those), another unit's are under
 //! `platforms.<platform>.apps`, in the same shape. A request is for one unit,
 //! and its download is kept beside the other units' (the unit's tag in the
@@ -742,7 +742,7 @@ mod tests {
             .unwrap();
         assert_eq!((data.len(), last), (offer.size, offer.size));
         assert_eq!(release::hash_hex(&data), offer.sha256);
-        // The original NBT's, once the catalog lists them: their own files.
+        // The NBT's, once the catalog lists them: their own files.
         for offer in listed(&catalog, &unit::ORIGINAL_NBT, "nbt-evo-dev", true).unwrap() {
             assert!(offer.url.ends_with("-x86.nbtr"), "{}", offer.url);
         }

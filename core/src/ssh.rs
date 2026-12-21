@@ -38,12 +38,12 @@ use zeroize::Zeroizing;
 /// How SSH can be enabled on the head unit before SSH answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActivationMethod {
-    /// NBT Evo: relay through the vehicle gateway to the online service.
+    /// NBT EVO: relay through the vehicle gateway to the online service.
     Service,
-    /// NBT Evo offline fallback: flash the inetd-only starter.cfg through the
+    /// NBT EVO offline fallback: flash the inetd-only starter.cfg through the
     /// L3 bootloader when the activation service cannot be reached.
     EvoOffline,
-    /// Original NBT: the diagnostic-service race on port 6801.
+    /// NBT: the diagnostic-service race on port 6801.
     OriginalNbt,
 }
 
@@ -82,7 +82,7 @@ pub enum Event {
     /// The display test's next question for the user (offer the test
     /// picture, or ask what was seen); sent before its `BenchFinished`.
     Display(bench::DisplayNext),
-    /// Pairing a phone (original NBT, `Command::Pair`): what the pairing
+    /// Pairing a phone (NBT, `Command::Pair`): what the pairing
     /// window shows while it runs. The Wi-Fi code holds the car's Wi-Fi key:
     /// shown there, never logged.
     Pairing(pair::Step),
@@ -91,7 +91,7 @@ pub enum Event {
         ok: bool,
         message: String,
     },
-    /// Whether NBT Manager uses the car screen (original NBT), read after
+    /// Whether NBT Manager uses the car screen (NBT), read after
     /// Connect and after each Car screen tool.
     CarScreen(screen::State),
     Target(bool),
@@ -165,7 +165,7 @@ pub enum Command {
         action: bench::Action,
         test_app: Option<TestApp>,
     },
-    /// Pairs a phone (original NBT, pair.rs) until the launcher's `RESULT`,
+    /// Pairs a phone (NBT, pair.rs) until the launcher's `RESULT`,
     /// then `PairingFinished`. Meanwhile the session takes the answer, the
     /// stop and Disconnect, and refuses other operations.
     Pair {
@@ -203,7 +203,7 @@ pub struct Settings {
     /// The vehicle gateway for enabling SSH; `None` searches the cable.
     pub gateway: Option<std::net::Ipv4Addr>,
     /// The head unit chosen in the window. Before SSH answers only this says
-    /// whether enabling SSH targets an NBT Evo or the original NBT.
+    /// whether enabling SSH targets an NBT EVO or the NBT.
     pub unit: &'static unit::Profile,
 }
 
@@ -297,9 +297,9 @@ pub const DIAGNOSTIC_ADAPTER: &str =
     "This Wi-Fi adapter relays diagnostics only; the head unit cannot be reached through it.";
 
 /// How long the search keeps looking after SSH was enabled, and how often.
-/// After Enable SSH failed: the online service is proven on NBT Evo only.
+/// After Enable SSH failed: the online service is proven on NBT EVO only.
 pub const ACTIVATION_ORIGINAL_NBT: &str = "Enabling SSH through the online service is known to \
-     work on NBT Evo head units only. For an original NBT, choose Original NBT as the head unit \
+     work on NBT EVO head units only. For an NBT, choose NBT as the head unit \
      and press Connect: the installer can enable SSH on it over the car's network.";
 
 const SEARCH_AFTER_ACTIVATION: Duration = Duration::from_secs(60);
@@ -369,7 +369,7 @@ fn activation_hint(method: ActivationMethod, host: &str) -> Option<String> {
         ActivationMethod::EvoOffline => reason,
         ActivationMethod::OriginalNbt => format!(
             "{host} is a link-local address and this computer has none. On a Wi-Fi ENET adapter \
-             the installer searches the car's network for the original NBT's diagnostic service \
+             the installer searches the car's network for the NBT's diagnostic service \
              and switches to the head unit's address. On the ENET cable, give this computer a \
              fixed 169.254.1.10 / 255.255.0.0 address or enter 169.254.199.99 under Connection \
              settings."
@@ -377,8 +377,8 @@ fn activation_hint(method: ActivationMethod, host: &str) -> Option<String> {
     })
 }
 
-/* NBT Evo's HMI processor has /opt/hmi/ID5 (or /fs/sda0), its hu-jacinto
- * reaches it over Qnet; the original NBT's has /opt/hmi/data/ro/Plugins. */
+/* NBT EVO's HMI processor has /opt/hmi/ID5 (or /fs/sda0), its hu-jacinto
+ * reaches it over Qnet; the NBT's has /opt/hmi/data/ro/Plugins. */
 const TARGET_PROBE: &str = "uname -s && uname -n && if test -d /opt/hmi/ID5/data/ro/Plugins || test -d /fs/sda0/opt; then echo direct; elif test -d /net/hu-omap/opt/hmi/ID5/data/ro/Plugins || test -d /net/hu-omap/fs/sda0/opt; then echo hu-omap; elif test -d /opt/hmi/data/ro/Plugins; then echo direct; else echo other; fi";
 const TARGET_PROBE_MAX: usize = 256;
 const MAX_SSH_CANDIDATES: usize = 8;
@@ -735,7 +735,7 @@ async fn connect_candidates(
             }
             Probe::Unsupported if remaining > 0 => {
                 let _ = options.events.send(Event::Detail(format!(
-                    "{host} did not answer as an NBT Evo QNX host; checking remaining SSH addresses…"
+                    "{host} did not answer as an NBT EVO QNX host; checking remaining SSH addresses…"
                 )));
             }
             _ => {}
@@ -787,7 +787,7 @@ async fn read_unit(link: &Link, events: &mpsc::Sender<Event>) -> Option<&'static
     let Some(profile) = read.profile() else {
         let _ = events.send(Event::Note(format!(
             "This head unit ({}, {} processor) is not one NBT Manager runs on: it knows the NBT \
-             Evo and the original NBT. The installer stops here; nothing was changed.",
+             EVO and the NBT. The installer stops here; nothing was changed.",
             read.describe(),
             read.processor
         )));
@@ -800,7 +800,7 @@ async fn read_unit(link: &Link, events: &mpsc::Sender<Event>) -> Option<&'static
     )));
     if profile == &unit::ORIGINAL_NBT {
         let _ = events.send(Event::Note(format!(
-            "This head unit is an original NBT ({}). NBT Manager for the original NBT is a first \
+            "This head unit is an NBT ({}). NBT Manager for the NBT is a first \
              beta: install it only to test, and send Collect everything after a run.",
             read.describe()
         )));
@@ -825,7 +825,7 @@ async fn read_unit(link: &Link, events: &mpsc::Sender<Event>) -> Option<&'static
 /// never loads it. Best effort: errors only reach the details.
 async fn coding_check(link: &Link, unit: &'static unit::Profile, events: &mpsc::Sender<Event>) {
     if unit != &unit::EVO {
-        // The coding is read with NBT Evo's coding shell only: on the original
+        // The coding is read with NBT EVO's coding shell only: on the original
         // NBT, the hint, unless the plugin is known to load.
         let _ = events.send(Event::Coding(coding::Status::default()));
         if plugin_status(link, unit, events, true).await.as_deref() != Some("loaded") {
@@ -1038,7 +1038,7 @@ async fn run_remove_third_party(
             "Making the iDrive plugin folder writable",
             0,
         );
-        // Third-party plugins are inspected on NBT Evo only.
+        // Third-party plugins are inspected on NBT EVO only.
         if let Err(error) = make_writable(link, &unit::EVO, events).await {
             return (false, error);
         }
@@ -1402,7 +1402,7 @@ async fn drop_backup(link: &Link, events: &mpsc::Sender<Event>) -> bool {
 /// The launcher's known refusals, explained; the raw text is logged as well.
 /// Its reason is the last line: the login shell's profile can print first
 /// (`/etc/profile[28]: bind: cannot bind, not a tty` on the car).
-/// `unit`: the head unit, whose plugin folder a refusal names (NBT Evo's
+/// `unit`: the head unit, whose plugin folder a refusal names (NBT EVO's
 /// when not read).
 fn known_error(stderr: &[u8], unit: Option<&unit::Profile>) -> Option<String> {
     let unit = unit.unwrap_or(&unit::EVO);
@@ -1528,10 +1528,10 @@ fn nonce() -> Result<String, String> {
     Ok(random.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-/* NBT Evo's plugin folder is on a partition mounted read-only at boot;
+/* NBT EVO's plugin folder is on a partition mounted read-only at boot;
  * installing and removing write to it, so they remount it first, every time.
  * Whether it worked is checked by the launcher (install) and by the removal
- * command. The original NBT's is always writable: nothing to do. */
+ * command. The NBT's is always writable: nothing to do. */
 async fn make_writable(
     link: &Link,
     unit: &unit::Profile,
@@ -1959,7 +1959,7 @@ fn not_sent(error: &str) -> bool {
     .any(|prefix| error.starts_with(prefix))
 }
 
-/// The session's display test (original NBT), for Collect everything.
+/// The session's display test (NBT), for Collect everything.
 #[derive(Default)]
 struct DisplayRecord {
     /// Each run's command and output, and what the user saw.
@@ -2030,7 +2030,7 @@ async fn run_bench(
         action,
         bench::Action::RemoveThirdParty(_) | bench::Action::CleanThirdParty(_)
     );
-    // Third-party plugins are known on NBT Evo only (third_party.rs).
+    // Third-party plugins are known on NBT EVO only (third_party.rs).
     if third_party && unit != &unit::EVO {
         return (false, unavailable(unit));
     }
@@ -2060,7 +2060,7 @@ fn unavailable(unit: &unit::Profile) -> String {
 const DISPLAY_SECONDS: u64 = 300;
 const DISPLAY_MAX: usize = 256 * 1024;
 
-/* The installed launcher's display probe (original NBT): each line it prints
+/* The installed launcher's display probe (NBT): each line it prints
  * is shown as it comes; its whole output is kept for Collect everything. The
  * read-only run starts the record afresh and, when it finds a usable window
  * configuration, offers the test picture; the picture adds its run and asks
@@ -2175,7 +2175,7 @@ async fn run_display_test(
     }
 }
 
-/* Reads or switches the car screen setting (original NBT, screen.rs): the
+/* Reads or switches the car screen setting (NBT, screen.rs): the
  * launcher prints the state that holds afterwards, sent as `CarScreen`. */
 async fn run_car_screen(
     link: &Link,
@@ -2224,7 +2224,7 @@ async fn read_car_screen(
 
 /// Runs every collect.rs section in turn; one that fails is noted in the
 /// report and the others still run. The session's last display test follows
-/// them on the original NBT.
+/// them on the NBT.
 async fn run_collect(
     link: &Link,
     unit: &'static unit::Profile,
@@ -2281,7 +2281,7 @@ async fn run_bench_command(
     events: &mpsc::Sender<Event>,
 ) -> (bool, String) {
     let (command, inputs): (Option<String>, Vec<&[u8]>) = match (&action, &test_app) {
-        // The bundled test application is an NBT Evo program.
+        // The bundled test application is an NBT EVO program.
         (bench::Action::ProvisionTestApp, _) if unit != &unit::EVO => {
             return (false, unavailable(unit));
         }
@@ -2641,7 +2641,7 @@ async fn run<const ACTIONS: bool>(
                     }
                 };
                 let _ = events.send(Event::Detail(format!(
-                    "Original NBT diagnostic service at {}:{}.",
+                    "NBT diagnostic service at {}:{}.",
                     target.ip,
                     original_ssh::DIAG_PORT
                 )));
@@ -2652,9 +2652,9 @@ async fn run<const ACTIONS: bool>(
                     )));
                     Ok(())
                 } else {
-                    phase(2, count, "Enabling SSH on the original NBT");
+                    phase(2, count, "Enabling SSH on the NBT");
                     let _ = events.send(Event::Note(format!(
-                        "Enabling SSH on the original NBT through its diagnostic service at {}…",
+                        "Enabling SSH on the NBT through its diagnostic service at {}…",
                         target.ip
                     )));
                     tokio::select! {
@@ -2664,13 +2664,13 @@ async fn run<const ACTIONS: bool>(
                 };
                 if let Err(error) = result {
                     let _ = events.send(Event::Note(format!(
-                        "Enabling SSH on the original NBT did not complete: {error}"
+                        "Enabling SSH on the NBT did not complete: {error}"
                     )));
                     return "Enabling SSH failed.";
                 }
                 if !target.ssh_open {
                     let _ = events.send(Event::Note(
-                        "SSH enabled on the original NBT; SSH, telnet and qconn stay on until the \
+                        "SSH enabled on the NBT; SSH, telnet and qconn stay on until the \
                          head unit restarts."
                             .into(),
                     ));
@@ -2774,8 +2774,8 @@ async fn run<const ACTIONS: bool>(
                         // The online attempt was steps 1-2; offline is step 3 of
                         // seven, followed by opening SSH, login and the probe.
                         (base, count) = (4, 7);
-                        phase(3, count, "Unlocking the NBT Evo offline");
-                        let _ = events.send(Event::Message("Unlocking the NBT Evo offline…"));
+                        phase(3, count, "Unlocking the NBT EVO offline");
+                        let _ = events.send(Event::Message("Unlocking the NBT EVO offline…"));
                         let _ = events.send(Event::Note(format!(
                             "Writing the inetd-only starter.cfg through the flash bootloader at {ip}; \
                              this is a persistent flash write and the head unit will restart."
@@ -2919,7 +2919,7 @@ async fn run<const ACTIONS: bool>(
     {
         // Installed-but-not-loaded means the head unit is not coded for apps.
         coding_check(&link, unit, &events).await;
-        // Whether the manager uses the car screen (original NBT), read-only.
+        // Whether the manager uses the car screen (NBT), read-only.
         if let Some(command) =
             bench::command(&bench::Action::CarScreen(screen::Request::Status), unit)
         {
@@ -3192,7 +3192,7 @@ mod tests {
         legacy_gex: bool,
         /// The remount command ran.
         remounted: bool,
-        /// The car screen was turned off (original NBT, 13).
+        /// The car screen was turned off (NBT, 13).
         screen_off: bool,
         /// The pairing under way takes its answer or stop here.
         pairing: Option<async_mpsc::UnboundedSender<&'static str>>,
@@ -3314,7 +3314,7 @@ mod tests {
                 return Ok(());
             }
             // The head unit's processor and build (unit.rs); response 13 is
-            // an original NBT.
+            // an NBT.
             if command == unit::COMMAND.as_bytes() {
                 session.channel_success(channel)?;
                 session.data(
@@ -3397,7 +3397,7 @@ mod tests {
                 session.channel_failure(channel)?;
                 return Ok(());
             }
-            // The launcher's car screen switch (original NBT, 13).
+            // The launcher's car screen switch (NBT, 13).
             if self.response == 13
                 && command.windows(10).any(|part| part == b"--display-")
                 && !command.windows(15).any(|part| part == b"--display-probe")
@@ -3426,7 +3426,7 @@ mod tests {
                 session.close(channel)?;
                 return Ok(());
             }
-            // The launcher's pairing (original NBT, 13): Wi-Fi shows its code
+            // The launcher's pairing (NBT, 13): Wi-Fi shows its code
             // and a phone's request, then ends as the answer or the stop
             // (`stop`) says; USB finds its cable busy.
             if self.response == 13 && command.windows(13).any(|part| part == b"--pair-phone ") {
@@ -3494,7 +3494,7 @@ mod tests {
                 session.close(channel)?;
                 return Ok(());
             }
-            // Collect everything's read-only sections (original NBT, 13): no output.
+            // Collect everything's read-only sections (NBT, 13): no output.
             if self.response == 13
                 && crate::collect::sections(&unit::ORIGINAL_NBT)
                     .iter()
@@ -3506,7 +3506,7 @@ mod tests {
                 session.close(channel)?;
                 return Ok(());
             }
-            // The installed launcher's display probe (original NBT, 13).
+            // The installed launcher's display probe (NBT, 13).
             if command.windows(15).any(|part| part == b"--display-probe") {
                 let picture =
                     bench::command(&bench::Action::DisplayPicture, &unit::ORIGINAL_NBT).unwrap();
@@ -3726,10 +3726,10 @@ mod tests {
                         .unwrap();
                     let nonce = path.strip_prefix("/tmp/nbt-manager-").unwrap();
                     assert!(nonce.len() == 32 && nonce.bytes().all(|b| b.is_ascii_hexdigit()));
-                    // The original NBT (13) has nothing to remount.
+                    // The NBT (13) has nothing to remount.
                     assert!(
                         self.remounted != (self.response == 13),
-                        "uploaded before the remount, or remounted on the original NBT"
+                        "uploaded before the remount, or remounted on the NBT"
                     );
                     if command.ends_with("&& echo CREATED") {
                         assert!(bytes.is_empty());
@@ -4889,7 +4889,7 @@ mod tests {
         }
     }
 
-    /// The original NBT (13): recognised, an NBT Evo release refused before
+    /// The NBT (13): recognised, an NBT EVO release refused before
     /// anything is sent, its own installed without a remount, the display test.
     #[test]
     fn original_nbt_takes_its_own_release_without_a_remount() {
@@ -4912,7 +4912,7 @@ mod tests {
         }
         assert_eq!(unit, Some(&unit::ORIGINAL_NBT));
         assert!(
-            notes[0].starts_with("This head unit is an original NBT (software NBT_I13072A)."),
+            notes[0].starts_with("This head unit is an NBT (software NBT_I13072A)."),
             "{notes:?}"
         );
         // Its coding cannot be read: its own hint, and no third-party check.
@@ -4965,8 +4965,8 @@ mod tests {
         assert_eq!(
             notes,
             [
-                "This NBT Manager release is for the NBT Evo, and this head unit is an original \
-              NBT: nothing was sent. Choose the original NBT's release, then try again."
+                "This NBT Manager release is for the NBT EVO, and this head unit is an \
+              NBT: nothing was sent. Choose the NBT's release, then try again."
             ]
         );
         // The mock panics on a remount for 13.
@@ -5182,7 +5182,7 @@ mod tests {
                 _ => {}
             }
         }
-        // No capture shim on the original NBT, nor the NBT Evo test application.
+        // No capture shim on the NBT, nor the NBT EVO test application.
         for action in [bench::Action::Shim(true), bench::Action::ProvisionTestApp] {
             commands
                 .send(Command::Bench {
@@ -5192,7 +5192,7 @@ mod tests {
                 .unwrap();
             assert!(matches!(
                 next(&receive),
-                Event::BenchFinished { ok: false, message } if message == "This tool is not available on the original NBT."
+                Event::BenchFinished { ok: false, message } if message == "This tool is not available on the NBT."
             ));
         }
         commands.send(Command::Disconnect).unwrap();

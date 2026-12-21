@@ -420,12 +420,12 @@ test('the core lists the units core/src/unit.rs knows, with the same folders', a
     assert.equal(report.kind, 'collection');
   }
 });
-test('the original NBT: no coding read, the hint unless the plugin loads, no third-party inspection', async () => {
+test('the NBT: no coding read, the hint unless the plugin loads, no third-party inspection', async () => {
   const f = fixture(() => '');
   await f.actions.connected(X86);
   assert.deepEqual(f.events.find(e => e.type === 'coding'),
     { type: 'coding', known: false, coded: false, codable: false, restorable: false, changed: false, dismissible: false });
-  assert(f.events.some(e => e.type === 'message' && e.text.startsWith('On the original NBT, iDrive shows App Manager only when')));
+  assert(f.events.some(e => e.type === 'message' && e.text.startsWith('On the NBT, iDrive shows App Manager only when')));
   // The coding hint's plugin status, then the car screen setting (no answer here: nothing said).
   assert.deepEqual(f.calls.map(c => c.command), ['/var/opt/nbt-manager/manager/nbt-manager-launcher --plugin-status',
     'test -x /var/opt/nbt-manager/manager/nbt-manager-launcher || exit 4; /var/opt/nbt-manager/manager/nbt-manager-launcher --display-status']);
@@ -441,7 +441,7 @@ test('the original NBT: no coding read, the hint unless the plugin loads, no thi
   assert.equal(unknown.calls.length, 0);
   assert.deepEqual(unknown.events.at(-1), { type: 'installFinished', ok: false });
 });
-test('the original NBT\'s car screen: read after Connect, switched, each state emitted, a restart offered', async () => {
+test('the NBT\'s car screen: read after Connect, switched, each state emitted, a restart offered', async () => {
   const launcher = '/var/opt/nbt-manager/manager/nbt-manager-launcher';
   const verb = v => `test -x ${launcher} || exit 4; ${launcher} ${v}`;
   let off = false;
@@ -488,7 +488,7 @@ test('the original NBT\'s car screen: read after Connect, switched, each state e
       assert.deepEqual(g.events.at(-2), { type: 'carScreen', ...expected });
     }
   }
-  // NBT Evo has none: refused, nothing sent.
+  // NBT EVO has none: refused, nothing sent.
   const evo = fixture();
   await evo.actions.connected('qnx6.5-armv7le');
   const before = evo.calls.length;
@@ -497,7 +497,7 @@ test('the original NBT\'s car screen: read after Connect, switched, each state e
   assert.equal(evo.calls.length, before);
   assert(!evo.calls.some(c => c.command && c.command.includes('--display-')));
 });
-test('the original NBT installs and updates into its writable plugin folder, without a remount', async () => {
+test('the NBT installs and updates into its writable plugin folder, without a remount', async () => {
   for (const update of [false, true]) {
     const f = fixture(original(c => c.includes('--stage-update') ? 'PENDING\n' : c.includes('--refresh-setup') ? 'REFRESHED plugin\n' : installAnswer(c)));
     f.host.release = X86;
@@ -527,7 +527,7 @@ test('a release for the other unit is refused before anything is sent', async ()
     assert(f.events.some(e => e.type === 'message' && /nothing was sent/.test(e.text)), car);
   }
 });
-test('the original NBT\'s tools: display test, its test picture and what was seen, kept for Collect everything', async () => {
+test('the NBT\'s tools: display test, its test picture and what was seen, kept for Collect everything', async () => {
   const probe = 'DISPLAY_PROBE 1 window=0 show=0 id=4752 gradient=0 timeout=10\r\nKD init 0\nCONFIGS 4 window=2 lock=2\nRESULT OK\n';
   const shown = 'DISPLAY_PROBE 1 window=1 show=1 id=4752 gradient=5 timeout=10\nWINDOW 4752 config=3 size=1280x480 surface=1280x480\nRESULT OK\n';
   const launcher = '/var/opt/nbt-manager/manager/nbt-manager-launcher';
@@ -579,7 +579,7 @@ test('the original NBT\'s tools: display test, its test picture and what was see
     await f.actions.tool(tool, 'x');
     assert.equal(f.events.at(-1).ok, false, tool);
     assert.equal(f.calls.length, before, tool);
-    assert.equal(f.events.filter(e => e.type === 'message').at(-1).text, 'This tool is not available on the original NBT.');
+    assert.equal(f.events.filter(e => e.type === 'message').at(-1).text, 'This tool is not available on the NBT.');
   }
   // A launcher without the verb, libraries missing, no launcher.
   for (const [result, text] of [[{ exit: 2 }, 'has no display test yet'], [{ exit: 2, stdout: 'RESULT UNAVAILABLE libKD.so absent\n' }, 'graphics libraries'], [{ exit: 3, stdout: 'RESULT TIMEOUT eglInitialize\n' }, 'never returned'], [{ exit: 4 }, 'not installed']]) {
@@ -589,12 +589,12 @@ test('the original NBT\'s tools: display test, its test picture and what was see
     assert.equal(g.events.at(-1).ok, false);
     assert(g.events.filter(e => e.type === 'message').at(-1).text.includes(text), text);
   }
-  // NBT Evo has no display test; its Collect everything no display section.
+  // NBT EVO has no display test; its Collect everything no display section.
   const evo = fixture(() => 'OK\n');
   for (const [tool, text] of [['displayTest', null], ['displayPicture', null], ['displaySeen', 'yes']]) {
     await evo.actions.tool(tool, text);
     assert.equal(evo.events.at(-1).ok, false, tool);
-    assert.equal(evo.events.filter(e => e.type === 'message').at(-1).text, 'This tool is not available on the NBT Evo.');
+    assert.equal(evo.events.filter(e => e.type === 'message').at(-1).text, 'This tool is not available on the NBT EVO.');
   }
   assert.equal(evo.calls.length, 0);
 });

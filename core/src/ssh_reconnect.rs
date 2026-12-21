@@ -77,7 +77,7 @@ pub(super) async fn after_activation(
     Ok(Found::Discovered(found))
 }
 
-/// Waits for the NBT Evo to restart after the offline starter.cfg flash: the
+/// Waits for the NBT EVO to restart after the offline starter.cfg flash: the
 /// write only takes effect after the reboot, which takes about a minute.
 pub(super) async fn after_evo_unlock(
     settings: &Settings,
@@ -127,7 +127,7 @@ pub(super) async fn after_evo_unlock(
     Ok(Found::Discovered(found))
 }
 
-/// Connects at the address where the original-NBT diagnostic race just opened
+/// Connects at the address where the NBT diagnostic race just opened
 /// SSH (`settings.host`). The address answered on port 6801, so no network
 /// search is needed; retry briefly while sshd comes up.
 pub(super) async fn after_original_enable(
@@ -150,10 +150,10 @@ pub(super) async fn after_original_enable(
         }
     }
     let _ = events.send(Event::Note(format!(
-        "SSH was enabled on the original NBT at {}, but port {} did not open.",
+        "SSH was enabled on the NBT at {}, but port {} did not open.",
         settings.host, settings.port
     )));
-    Err("SSH was enabled on the original NBT, but its SSH port did not open.")
+    Err("SSH was enabled on the NBT, but its SSH port did not open.")
 }
 
 #[cfg(test)]

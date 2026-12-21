@@ -416,7 +416,7 @@ mod tests {
     const RELEASE_V3: &[u8] = include_bytes!("../tests/fixtures/release/release-v3.nbtr");
     /* NBTRLS4: v3's components, each one zstd frame. */
     const RELEASE_V4: &[u8] = include_bytes!("../tests/fixtures/release/release-v4.nbtr");
-    /* v4 for the original NBT: platform qnx6.5-x86, EM_386 programs. */
+    /* v4 for the NBT: platform qnx6.5-x86, EM_386 programs. */
     const RELEASE_X86: &[u8] = include_bytes!("../tests/fixtures/release/release-x86.nbtr");
     /* v1 with one manifest field broken and a valid signature: a sequence
      * with a leading zero, malformed or out-of-order bridge lines, a path in

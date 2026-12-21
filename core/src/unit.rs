@@ -16,7 +16,7 @@
 /// What differs between the head units, one entry each.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Profile {
-    /// For people, in a sentence: "NBT Evo", "original NBT".
+    /// For people, in a sentence: "NBT EVO", "NBT".
     pub name: &'static str,
     /// `platform=` of its releases.
     pub platform: &'static str,
@@ -36,7 +36,7 @@ pub struct Profile {
     /// The capture shim (iDrive's `starter.cfg`) exists on this unit.
     pub capture: bool,
     /// Before `.nbtr` in its release files' names (`nbt-manager-0.49.0-x86.nbtr`),
-    /// and after the installer's own files for it; empty for NBT Evo.
+    /// and after the installer's own files for it; empty for NBT EVO.
     pub tag: &'static str,
 }
 
@@ -46,7 +46,7 @@ impl Profile {
         format!("{}/Plugins", self.hmi_root)
     }
 
-    /// The name at the start of a sentence: "Original NBT".
+    /// The name at the start of a sentence: "NBT".
     pub fn title(&self) -> String {
         let mut name = self.name.to_owned();
         if let Some(first) = name.get_mut(..1) {
@@ -56,9 +56,9 @@ impl Profile {
     }
 }
 
-/// BMW NBT Evo (iDrive 6), ARMv7: the plugin partition is read-only at boot.
+/// BMW NBT EVO (iDrive 6), ARMv7: the plugin partition is read-only at boot.
 pub static EVO: Profile = Profile {
-    name: "NBT Evo",
+    name: "NBT EVO",
     platform: "qnx6.5-armv7le",
     elf_machine: 40,
     processor: "arm",
@@ -70,10 +70,10 @@ pub static EVO: Profile = Profile {
     tag: "",
 };
 
-/// The original NBT (HU_NBT), Intel Atom: iDrive scans BMW's read-only
+/// The NBT (HU_NBT), Intel Atom: iDrive scans BMW's read-only
 /// `/opt/hmi/data/ro/Plugins`, then this writable folder's `Plugins`.
 pub static ORIGINAL_NBT: Profile = Profile {
-    name: "original NBT",
+    name: "NBT",
     platform: "qnx6.5-x86",
     elf_machine: 3,
     processor: "x86",
@@ -85,7 +85,7 @@ pub static ORIGINAL_NBT: Profile = Profile {
     tag: "-x86",
 };
 
-/// Every unit, NBT Evo first.
+/// Every unit, NBT EVO first.
 pub static PROFILES: [&Profile; 2] = [&EVO, &ORIGINAL_NBT];
 
 /// The unit whose releases carry `platform=`.
@@ -94,7 +94,7 @@ pub fn by_platform(platform: &str) -> Option<&'static Profile> {
 }
 
 /// The unit a release file's name is for: the one whose tag ends it (before
-/// `.nbtr` and a `-beta` marker), else NBT Evo, whose names carry none.
+/// `.nbtr` and a `-beta` marker), else NBT EVO, whose names carry none.
 pub fn by_file_name(name: &str) -> &'static Profile {
     let stem = name.strip_suffix(".nbtr").unwrap_or(name);
     let stem = stem.strip_suffix("-beta").unwrap_or(stem);
@@ -114,7 +114,7 @@ const WIFI_DIRECT: &str = "wifi-direct";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unit {
-    /// `uname -p`: `armle` on an NBT Evo, `x86` on an original NBT.
+    /// `uname -p`: `armle` on an NBT EVO, `x86` on an NBT.
     pub processor: String,
     /// The build (`NBTevo_Y21432J`), when the file was there and well formed.
     pub build: Option<String>,
@@ -263,7 +263,7 @@ mod tests {
         assert_eq!(by_platform("qnx6.6-armv7le"), None);
         assert_eq!(EVO.plugins(), "/opt/hmi/ID5/data/ro/Plugins");
         assert_eq!(ORIGINAL_NBT.plugins(), "/var/opt/hmi/data/rw/Plugins");
-        assert_eq!(ORIGINAL_NBT.title(), "Original NBT");
+        assert_eq!(ORIGINAL_NBT.title(), "NBT");
         for (name, unit) in [
             ("nbt-manager-0.49.0.nbtr", &EVO),
             ("nbt-manager-0.49.0-beta.nbtr", &EVO),

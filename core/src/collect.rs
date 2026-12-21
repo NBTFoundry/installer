@@ -123,7 +123,7 @@ pub fn sections(unit: &Profile) -> Vec<Section> {
         ),
     ];
     // No capture shim on a unit without one; the car screen switch is the
-    // original NBT's.
+    // NBT's.
     all.retain(|section| match section.name {
         "capture shim" => unit.capture,
         "car screen" => !unit.capture,
@@ -132,7 +132,7 @@ pub fn sections(unit: &Profile) -> Vec<Section> {
     all
 }
 
-/// The last display test of the session (original NBT), as its own section.
+/// The last display test of the session (NBT), as its own section.
 pub fn append_display_test(report: &mut Vec<u8>, lines: &[u8]) {
     report.extend_from_slice(b"\n===== display test (last run this session) =====\n");
     report.extend_from_slice(lines);

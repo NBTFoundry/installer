@@ -20,12 +20,12 @@
        alt="The installer's window: connection settings, Connect, Install and Update, test tools and the log">
 </p>
 
-Installs, updates and removes NBT Manager on a BMW NBT Evo (iDrive 6) or original
+Installs, updates and removes NBT Manager on a BMW NBT EVO (iDrive 6) or
 NBT head unit over SSH, from a computer on the car's ENET cable or a Wi-Fi ENET adapter. A Rust
 desktop application (egui) and the installer core it shares with the NBT Manager
 phone app.
 
-**Supported head units:** BMW NBT Evo (iDrive 6); the original NBT (x86) in a
+**Supported head units:** BMW NBT EVO (iDrive 6); the NBT (x86) in a
 first beta.
 
 Part of [NBTFoundry](https://github.com/NBTFoundry):
@@ -50,7 +50,7 @@ NBT are trademarks of BMW AG; QNX is a trademark of BlackBerry Limited.
 ```mermaid
 flowchart LR
   A["Connect<br/>SSH to the head unit"] -->|refused or unreachable| B["Find the vehicle gateway<br/>(HSFZ discovery)"]
-  B --> C["Enable SSH, after the user agrees<br/>NBT Evo: activation relay, offline flash fallback<br/>original NBT: diagnostic-service unlock"]
+  B --> C["Enable SSH, after the user agrees<br/>NBT EVO: activation relay, offline flash fallback<br/>NBT: diagnostic-service unlock"]
   C --> A
   A -->|uname -s = QNX| D["Install or Update"]
   D --> E["Upload the release's launcher<br/>to a private /tmp folder"]
@@ -80,7 +80,7 @@ The workspace has three crates:
 
 | Crate | Path | Contents |
 | --- | --- | --- |
-| `nbt-installer-core` | `core/` | Everything but the window: the SSH session with Install, Update and the test tools, gateway discovery, the activation relay, the offline NBT Evo flash unlock, the head-unit search, and the release and test application a test kit embeds at build time (`core/build.rs`, `core/src/bundle.rs`). Feature `fetch` (`core/src/fetch.rs`, the desktop installer only): looking up and downloading the release from the online catalog. Every socket is opened through `core/src/net.rs`. |
+| `nbt-installer-core` | `core/` | Everything but the window: the SSH session with Install, Update and the test tools, gateway discovery, the activation relay, the offline NBT EVO flash unlock, the head-unit search, and the release and test application a test kit embeds at build time (`core/build.rs`, `core/src/bundle.rs`). Feature `fetch` (`core/src/fetch.rs`, the desktop installer only): looking up and downloading the release from the online catalog. Every socket is opened through `core/src/net.rs`. |
 | `nbt-manager-installer` | `.` | The egui window and the terminal launcher. |
 | `nbt-installer-mobile` (library `nbt_installer`) | `mobile/` | The core for the phone app through UniFFI: a transport `Session` with a `Listener`, `confirm_activation`, `execute` and `disconnect`; verified release handles and generic coding parsing. JS supplies the actions. |
 
@@ -140,9 +140,9 @@ download runs.
   GitHub releases, checked against the catalog's size and SHA-256, into its
   data folder: one file, replaced by the next download, used offline at the
   next start.
-- **Head unit** (NBT Evo by default, kept for the next start) chooses whose
-  releases are downloaded: NBT Evo's `nbt-manager-<version>.nbtr` (catalog
-  `apps`) or the original NBT's `nbt-manager-<version>-x86.nbtr` (catalog
+- **Head unit** (NBT EVO by default, kept for the next start) chooses whose
+  releases are downloaded: NBT EVO's `nbt-manager-<version>.nbtr` (catalog
+  `apps`) or the NBT's `nbt-manager-<version>-x86.nbtr` (catalog
   `platforms["qnx6.5-x86"].apps`). Connect switches to the unit it finds. Each
   unit keeps its own download and version choice. A release for another unit
   is never sent.
@@ -159,7 +159,7 @@ download runs.
 Each is used only when it verifies with the built-in key (beside a kit's
 embedded release: for the same head unit and not older).
 
-Install takes five steps on NBT Evo, the same every time:
+Install takes five steps on NBT EVO, the same every time:
 
 1. Make the iDrive plugin partition writable: `mount -uw /net/hu-omap/fs/sda0`
    (it is mounted read-only at boot).
@@ -172,10 +172,10 @@ Install takes five steps on NBT Evo, the same every time:
    (`mount -ur /net/hu-omap/fs/sda0`). If that fails the installer says so; the
    partition is read-only again after the next reboot either way.
 
-On the original NBT the plugin folder (`/var/opt/hmi/data/rw/Plugins`) is
+On the NBT the plugin folder (`/var/opt/hmi/data/rw/Plugins`) is
 always writable: steps 1 and 5 are left out.
 
-Update takes six on NBT Evo (four on the original NBT): the same remount, upload and clean-up around two runs of the
+Update takes six on NBT EVO (four on the NBT): the same remount, upload and clean-up around two runs of the
 uploaded launcher, `--stage-update <bytes> <sha256>` (the release on stdin,
 expects `PENDING`) and `--refresh-setup` (replaces the installed launcher and the
 iDrive plugin; `REFRESHED` or `REFRESHED plugin`). The installed launcher is never
@@ -186,13 +186,15 @@ A failure leaves the connection usable, so Install can be retried at once. After
 an install, or an update that replaced the iDrive plugin, the installer offers to
 restart the head unit; the application never reboots it on its own.
 
-## Original NBT
+<a id="original-nbt"></a>
+
+## NBT
 
 A first beta. On every Connect the installer reads the processor (`uname -p`)
 and the software build (`/opt/sys/etc/nbt_version.txt`), and picks the unit's
 profile (`core/src/unit.rs`, one entry per unit):
 
-| | NBT Evo | Original NBT |
+| | NBT EVO | NBT |
 | --- | --- | --- |
 | Processor, builds | `arm…`, `NBTevo_…` | `x86`, `NBT_…` |
 | Release | `platform=qnx6.5-armv7le` | `platform=qnx6.5-x86` |
@@ -200,21 +202,21 @@ profile (`core/src/unit.rs`, one entry per unit):
 | Capture shim | yes | no |
 
 A build of one unit on the other's processor, or anything else, is refused
-before any change. An NBT Evo without Wi-Fi Direct
+before any change. An NBT EVO without Wi-Fi Direct
 (`/opt/conn/bin/wifidir_app`; the early software family) gets a note: the phone
 app cannot connect to NBT Manager there.
 
-For a first install on an original NBT whose SSH is still off, choose **Original
-NBT** as the head unit before Connect: the Enable SSH window then uses the
-original NBT network unlock ([Enabling SSH](#enabling-ssh)), finds the head unit
+For a first install on an NBT whose SSH is still off, choose
+**NBT** as the head unit before Connect: the Enable SSH window then uses the
+NBT network unlock ([Enabling SSH](#enabling-ssh)), finds the head unit
 on `169.254.199.99` (ENET cable) or its network address, switches the connection
-address to it, and connects. The built-in `169.254.199.119` is the NBT Evo's
-address; if SSH is already on, the head-unit search finds the original NBT's
+address to it, and connects. The built-in `169.254.199.119` is the NBT EVO's
+address; if SSH is already on, the head-unit search finds the NBT's
 address without the unlock.
 
 ### Pair a phone
 
-On the original NBT, **Pair a phone…** (next to Update) pairs without the car
+On the NBT, **Pair a phone…** (next to Update) pairs without the car
 screen (`core/src/pair.rs`, `core/src/ssh_pair.rs`, `src/pairing.rs`):
 
 - Wi-Fi (iDrive's Wi-Fi access point on) or USB cable (Android).
@@ -233,7 +235,7 @@ screen (`core/src/pair.rs`, `core/src/ssh_pair.rs`, `src/pairing.rs`):
 
 ### Car screen
 
-Test tools, original NBT: whether NBT Manager uses the car screen, read after
+Test tools, NBT: whether NBT Manager uses the car screen, read after
 Connect (`--display-status`) and kept in Collect everything. **Turn off**
 (`--display-disable`, wins over everything), **Turn on** (`--display-enable`),
 **Try again** after a failure (`--display-retry`; off stays off). A change
@@ -271,7 +273,7 @@ BimmerCode (expert mode) or E-Sys, then restart the head unit.
   the phone alike. It runs while writes are off. The phone shows it with a
   core that sends `dismissible` in its `coding` event (`codingChecked` tool).
 
-**On the original NBT** the coding is not read (no NBT Evo coding shell).
+**On the NBT** the coding is not read (no NBT EVO coding shell).
 Unless the installed launcher's `--plugin-status` says `loaded`, Connect gives
 the hint: HU_NBT `A4A_REMOTE_APPS` or `REMOTE_HMI` set to `aktiv`, or
 `TERMINAL_UI` coded.
@@ -289,7 +291,7 @@ when a car run proves a write that survives a restart (manager
   `sloginfo`, each application's log (`state/<app>/output.log.1` and
   `output.log`), `audioconn -l`, `pidin arg`, the process manager's overview, the
   capture shim's state and files, `ls -lR` of the manager's folders and
-  `/dev/shmem`, and on the original NBT the car screen setting. A section that fails or times out is noted and the others still
+  `/dev/shmem`, and on the NBT the car screen setting. A section that fails or times out is noted and the others still
   run (`core/src/collect.rs`). Read a report before sharing it: the system log can
   hold phone names and Bluetooth or Wi-Fi addresses, and `pidin arg` the head
   unit's MAC address.
@@ -297,10 +299,10 @@ when a car run proves a write that survives a restart (manager
   it off and delete it.
 - **System log:** runs `sloginfo` on the head unit and saves it as
   `slog-<time>.log`. Works with or without NBT Manager installed.
-- **Install test application v1** (NBT Evo): provisions the application `test`
+- **Install test application v1** (NBT EVO): provisions the application `test`
   from the embedded signed package through the launcher's `--provision-app`. The
   head unit verifies it and refuses to replace an existing application.
-- **Display test** (original NBT): runs the installed launcher's
+- **Display test** (NBT): runs the installed launcher's
   `--display-probe` (read-only, no window; manager `docs/original-nbt.md`) and
   shows each line in the log. Exit 1: a step failed; 2: the display libraries
   are absent; 3: a call never returned (restart the head unit). A launcher
@@ -310,9 +312,9 @@ when a car run proves a write that survives a restart (manager
   restarts): `--window --show --hold 3 --gradient 5`, red then a moving
   gradient, about 10 s. Then it asks what was seen (Yes, Only red, No).
   Collect everything adds the session's runs and the answer.
-- **Car screen** (original NBT): its state, with Turn off, Turn on or Try
+- **Car screen** (NBT): its state, with Turn off, Turn on or Try
   again ([Car screen](#car-screen)).
-- **Shim on / Shim off** (NBT Evo): the capture shim.
+- **Shim on / Shim off** (NBT EVO): the capture shim.
 - **Controller settings:** edit and write `manager/controller.conf` (prefilled
   with the documented defaults, `core/assets/controller.conf.example`), or remove
   it.
@@ -385,10 +387,10 @@ a failure shows what led there. While ticked, the log is also written to
 
 When the SSH connection cannot be opened (refused, unreachable or timed out), the
 installer asks whether to enable SSH. Which method it offers depends on the head
-unit chosen in the **Head unit** selector (for an original NBT, choose
-**Original NBT** before Connect):
+unit chosen in the **Head unit** selector (for an NBT, choose
+**NBT** before Connect):
 
-- **NBT Evo**:
+- **NBT EVO**:
   1. It finds the vehicle gateway by HSFZ discovery (UDP 6811 broadcast). The
      gateway is a different module from the head unit.
   2. It relays between the gateway's port 6801 and the activation service
@@ -409,7 +411,7 @@ unit chosen in the **Head unit** selector (for an original NBT, choose
      `OPT_DEBUG` stays `STOP`, while only `devc-pty` and `inetd` move into the
      normal `ONOFF` package. Stock `/etc/inetd.conf` then starts sshd on 22 and
      telnetd on 23 as root with the head unit's root password; `qconn`, `srm`
-     and the debug package stay off. It supports the NBT Evo **007.xxx**
+     and the debug package stay off. It supports the NBT EVO **007.xxx**
      family (`007_001_016` / `030` / `039` / `049` / `051`); **do not use it on
      a 001_05x unit**, and it replaces the whole `starter.cfg`, so any earlier
      edit there (including NBT Manager's capture-shim `EnvFile`) is lost; use
@@ -422,11 +424,11 @@ unit chosen in the **Head unit** selector (for an original NBT, choose
      (`restore_stock`), not yet as a window action. The phone app still uses
      the online-service path only.
 
-- **Original NBT** (`core/src/original_ssh.rs`): no online service is contacted.
-  The original NBT's diagnostic service (`NbtDiagHuHighApp`) has a race between
+- **NBT** (`core/src/original_ssh.rs`): no online service is contacted.
+  The NBT's diagnostic service (`NbtDiagHuHighApp`) has a race between
   checking the signature of `/dev/shmem/tunneling` and running that file through
   its root shell (CVE-2018-9322). On approval the installer:
-  1. Looks for the original NBT diagnostic service on TCP/6801: the configured
+  1. Looks for the NBT diagnostic service on TCP/6801: the configured
      address, its fixed `169.254.199.99` (ENET cable) and `192.168.0.1` (USB
      Ethernet) addresses, and addresses on networks a vehicle gateway answered
      on. A read-only `FDEE 35` (READ_FILE) probe confirms it.
@@ -442,13 +444,13 @@ unit chosen in the **Head unit** selector (for an original NBT, choose
   writes nothing to flash; `/dev/shmem/tunneling`, `temp.scr` and `output.txt`
   disappear on restart. If the race misses, the signed diagnostic job runs
   normally and may set the head unit's `SDARS_TRANSPORT_MODE` to `0`. The
-  original NBT's final release (`NBT_O16255A`) still has this diagnostic path.
+  NBT's final release (`NBT_O16255A`) still has this diagnostic path.
   The phone app still uses the online-service path only.
 
-When the online service fails on an NBT Evo, the installer offers the offline
+When the online service fails on an NBT EVO, the installer offers the offline
 flash unlock above; declining it leaves SSH off. On the phone the offline
 unlock is not offered yet, and the installer says the online service is known
-to work on NBT Evo only and that an original NBT must be selected as the head
+to work on NBT EVO only and that an NBT must be selected as the head
 unit and connected again.
 
 Service messages the installer does not know (tag 0x84 since 2026-11) are
@@ -551,7 +553,7 @@ JavaScript package built from `js/` and attached to full installer releases.
 See [the implementation plan](docs/downloadable-core-plan.md) for the interface
 and rollout requirements. `program.platforms` lists the units a core installs
 on; the host passes the target event's platform to `connected(platform)` (none:
-NBT Evo). On the original NBT, `connected` reads the car screen setting and the
+NBT EVO). On the NBT, `connected` reads the car screen setting and the
 tools `screenStatus`, `screenOn`, `screenOff` and `screenRetry` change it; each
 emits `{type: 'carScreen', state: 'on'|'off'|'trying'|'failed', version?,
 reason?, text}`, a change also `restartNeeded`. `js/actions.test.mjs` checks the core's units against

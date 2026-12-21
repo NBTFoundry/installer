@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Whether NBT Manager uses the car screen (original NBT): on by default,
+//! Whether NBT Manager uses the car screen (NBT): on by default,
 //! switched off by the owner, or left off by the manager after a failure.
 //! The installed launcher's `--display-status`, `--display-enable`,
 //! `--display-disable` and `--display-retry` each print the state that holds
