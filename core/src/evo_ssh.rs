@@ -1,0 +1,1235 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Offline SSH unlock for the NBT Evo (007.xxx firmware).
+//!
+//! This is the fallback for when the online activation service cannot be
+//! reached. It uses the head unit's own flash bootloader instead:
+//!
+//! - enter the bootloader (`10 03`, `31 01 0F0C 03`, `31 01 1003 01`,
+//!   `10 02`),
+//! - authenticate with BMW's 1024-bit L3 RSA key (`27 11`/`27 12`),
+//! - write a no-signature WOODOO file-copy container with SWDL
+//!   (`31 01 FF00`, `34`, `36`, `37`, `31 01 0202`),
+//! - restart the head unit.
+//!
+//! The container is our inetd-only `starter.cfg`: `OPT_DEBUG` stays `STOP`,
+//! while `devc-pty` (91) and `inetd` (92) move into the normal `ONOFF` run
+//! package. After the restart stock `/etc/inetd.conf` starts sshd on 22 and
+//! telnetd on 23 as root, with the head unit's root password. `qconn`,
+//! `qnxcommd`, `srm` and the debug package stay off.
+//!
+//! This is a persistent flash write. It supports the NBT Evo 007.xxx family
+//! (`007_001_016`, `030`, `039`, `049`, `051`); do not use it on 001_05x.
+
+use crate::{net, ssh::Event};
+use num_bigint::BigUint;
+#[cfg(test)]
+use sha2::{Digest as _, Sha256};
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    sync::{Arc, mpsc},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::tcp::{OwnedReadHalf, OwnedWriteHalf},
+    sync::Mutex,
+    task::JoinHandle,
+    time::{Instant, sleep, timeout},
+};
+
+pub const DIAG_PORT: u16 = 6801;
+const TARGET: &str = "/fs/sda0/opt/sys/etc/starter.cfg";
+#[cfg(test)]
+const STOCK_SHA256: &str = "0444ff5623507dfe4294afa4b41105740ceb1ded6a464dded096f299506362e6";
+#[cfg(test)]
+const INETD_SHA256: &str = "bc00ac0153513ac098cdee0cc15655328af0d64e770576a0bc27cb8d2ffc888b";
+
+const STOCK_CONTAINER: &[u8] = include_bytes!("../assets/evo/stock_starter.container");
+const INETD_CONTAINER: &[u8] = include_bytes!("../assets/evo/inetd_starter.container");
+
+const TESTER: u8 = 0xf4;
+const ADDR_HU: u8 = 0x63;
+const ADDR_FUNC: u8 = 0xdf;
+const MAX_HSFZ_PAYLOAD: usize = 16 * 1024 * 1024;
+const MAX_BLOCKSIZE: usize = 65521;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(6);
+const RECV_TOTAL_MAX: Duration = Duration::from_secs(120);
+const TP_PERIOD: Duration = Duration::from_secs(1);
+
+const SID_ROUTINE: u8 = 0x31;
+const RID_ERASE: u16 = 0xff00;
+const RID_CHECKMEM: u16 = 0x0202;
+const ERASE_METHOD_IE: u8 = 0x02;
+const CHECK_METHOD_ICV: u8 = 0x12;
+const ERASE_ACTIVATION: u8 = 0x06;
+const ALFI: u8 = 0x44;
+const SID_RD: u8 = 0x34;
+const SID_TD: u8 = 0x36;
+const SID_TX: u8 = 0x37;
+const SID_SECACCESS: u8 = 0x27;
+const SA_REQSEED: u8 = 0x11;
+const SA_SENDKEY: u8 = 0x12;
+const SID_WDBI: u8 = 0x2e;
+const DID_FINGERPRINT: u16 = 0xf15a;
+
+const EXT_SESSION: &[u8] = &[0x10, 0x03];
+const PROG_SESSION: &[u8] = &[0x10, 0x02];
+const HARD_RESET: &[u8] = &[0x11, 0x01];
+const ENERGY_ON: &[u8] = &[0x31, 0x01, 0x0f, 0x0c, 0x03];
+const ENERGY_OFF: &[u8] = &[0x31, 0x01, 0x0f, 0x0c, 0x00];
+const DTC_OFF: &[u8] = &[0x85, 0x02];
+const DTC_ON: &[u8] = &[0x85, 0x01];
+// ISO 14229 disableRxAndTx. Do not use 28 01 01: it only disables TX.
+const COMM_QUIET: &[u8] = &[0x28, 0x03, 0x01];
+const COMM_NORMAL: &[u8] = &[0x28, 0x00, 0x01];
+const EXT_SET_01: &[u8] = &[0x31, 0x01, 0x10, 0x03, 0x01];
+const EXT_SET_OFF: &[u8] = &[0x31, 0x01, 0x10, 0x03, 0x00];
+const ACT_APP_MODE: &[u8] = &[0x31, 0x01, 0x10, 0x0f];
+const READ_ENERGY: &[u8] = &[0x22, 0x10, 0x0a];
+const READ_EXTMODE: &[u8] = &[0x22, 0x10, 0x0e];
+const READ_FTIMING: &[u8] = &[0x22, 0x25, 0x04];
+const READ_RASS: &[u8] = &[0x22, 0xf1, 0x00];
+const READ_ADS: &[u8] = &[0x22, 0xf1, 0x86];
+const READ_VIN: &[u8] = &[0x22, 0xf1, 0x90];
+const CHECK_PROG_DEPS: &[u8] = &[0x31, 0x01, 0xff, 0x01];
+
+// BMW BTLD 00001FFD L3 key (RSA-1024, e = 3), the same public material
+// Xayanix/nbt-evo-ssh-unlocker uses. Its public modulus is in NBTCarHU.
+const L3_N_HEX: &str = "a7377db232dc7d2075623164169f63f483757727b62a3a55d302aef645995ff227de0736bdb43bbc7135a9d015a8824c4b44e7eb71453bf11f65b9f7befc89413f21e6061dbd4811cdd6284f2bcf1ebdd9651d0582990bdc68c940bbf912280f0f9a8072744c6d47ebcdb0d6d404381fb6372c891392f134bb454610a117abbb";
+const L3_D_HEX: &str = "6f7a53cc21e8536af8ec20ed646a42a3024e4f6fcec6d18e8cac74a42e663ff6c53eaf79d3cd7d284b791be00e7056dd87834547a0d8d2a0bf9926a529fdb0d51627f63d4eb279e1faa034f18db8378355c67afc978f7a1df64aad89710426301f144b6bf29c0c5c8ae1d5bc87b134910bc9f2621fa01dc7ee5b2163971909bb";
+const L3_E: u32 = 3;
+const L3_MODLEN: usize = 128;
+#[cfg(test)]
+const L3_N_SHA256: &str = "9b0bf6376db090278ff7ff84acb63b191ba9da183226531b8e8b8fd241c714af";
+
+fn note(events: &mpsc::Sender<Event>, text: impl Into<String>) {
+    let _ = events.send(Event::Note(text.into()));
+}
+
+fn detail(events: &mpsc::Sender<Event>, text: impl Into<String>) {
+    let _ = events.send(Event::Detail(text.into()));
+}
+
+fn invalid(message: impl Into<String>) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, message.into())
+}
+
+fn is_neg(response: &[u8]) -> bool {
+    response.first() == Some(&0x7f)
+}
+
+fn nrc(response: &[u8]) -> u8 {
+    response.get(2).copied().unwrap_or(0)
+}
+
+fn nrc_name(code: u8) -> &'static str {
+    match code {
+        0x11 => "serviceNotSupported",
+        0x12 => "subFunctionNotSupported",
+        0x13 => "incorrectMessageLengthOrInvalidFormat",
+        0x21 => "busyRepeatRequest",
+        0x22 => "conditionsNotCorrect",
+        0x24 => "requestSequenceError",
+        0x31 => "requestOutOfRange",
+        0x33 => "securityAccessDenied",
+        0x35 => "invalidKey",
+        0x36 => "exceedNumberOfAttempts",
+        0x37 => "requiredTimeDelayNotExpired",
+        0x73 => "wrongBlockSequenceCounter",
+        0x78 => "responsePending",
+        0x7e => "subFuncNotSupportedInActiveSession",
+        0x7f => "serviceNotSupportedInActiveSession",
+        _ => "?",
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        text.push_str(&format!("{byte:02x}"));
+    }
+    text
+}
+
+#[cfg(test)]
+fn sha256_hex(data: &[u8]) -> String {
+    hex(&Sha256::digest(data))
+}
+
+fn hsfz_frame(target: u8, uds: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(8 + uds.len());
+    frame.extend_from_slice(&((uds.len() + 2) as u32).to_be_bytes());
+    frame.extend_from_slice(&1u16.to_be_bytes());
+    frame.push(TESTER);
+    frame.push(target);
+    frame.extend_from_slice(uds);
+    frame
+}
+
+fn md5_input(seed: &[u8], user_id: &[u8], controller: &[u8]) -> Vec<u8> {
+    let mut block = Vec::with_capacity(user_id.len() + controller.len() + seed.len());
+    block.extend_from_slice(user_id);
+    block.extend_from_slice(controller);
+    block.extend_from_slice(seed);
+    block
+}
+
+fn l3_n() -> BigUint {
+    BigUint::parse_bytes(L3_N_HEX.as_bytes(), 16).expect("valid L3 modulus")
+}
+
+fn l3_d() -> BigUint {
+    BigUint::parse_bytes(L3_D_HEX.as_bytes(), 16).expect("valid L3 exponent")
+}
+
+fn sign_block(block: &[u8]) -> Result<Vec<u8>, String> {
+    let digest = md5::compute(block);
+    let d = BigUint::from_bytes_le(&digest.0);
+    let s = d.modpow(&l3_d(), &l3_n());
+    let mut signature = s.to_bytes_le();
+    if signature.len() > L3_MODLEN {
+        return Err("L3 signature does not fit in 128 bytes".into());
+    }
+    signature.resize(L3_MODLEN, 0);
+    let check = BigUint::from_bytes_le(&signature).modpow(&BigUint::from(L3_E), &l3_n());
+    if check != d || (d.bits() + 31) / 32 != 4 {
+        return Err("L3 SendKey self-verify failed".into());
+    }
+    Ok(signature)
+}
+
+fn sendkey_wire(signature: &[u8]) -> Result<Vec<u8>, String> {
+    if signature.len() != L3_MODLEN {
+        return Err("expected a 128-byte L3 signature".into());
+    }
+    let mut out = Vec::with_capacity(4 + L3_MODLEN);
+    out.extend_from_slice(&0x20u32.to_be_bytes());
+    for word in signature.chunks(4) {
+        out.extend(word.iter().rev());
+    }
+    Ok(out)
+}
+
+fn parse_block_length(response: &[u8]) -> usize {
+    if response.first() != Some(&0x74) || response.len() < 3 {
+        return 0x400;
+    }
+    let nbytes = ((response[1] >> 4) & 0x0f) as usize;
+    if nbytes == 0 || response.len() < 2 + nbytes {
+        return 0x400;
+    }
+    let mut max_block = 0usize;
+    for byte in &response[2..2 + nbytes] {
+        max_block = (max_block << 8) | usize::from(*byte);
+    }
+    if max_block > 2 {
+        (max_block - 2).clamp(1, MAX_BLOCKSIZE)
+    } else {
+        0x400
+    }
+}
+
+fn request_download(address: u32, size: usize) -> Vec<u8> {
+    let mut out = vec![SID_RD, 0x00, ALFI];
+    out.extend_from_slice(&address.to_be_bytes());
+    out.extend_from_slice(&(size as u32).to_be_bytes());
+    out
+}
+
+fn erase_memory(lbn: u32) -> Vec<u8> {
+    let mut out = vec![
+        SID_ROUTINE,
+        0x01,
+        (RID_ERASE >> 8) as u8,
+        RID_ERASE as u8,
+        ERASE_METHOD_IE,
+        ALFI,
+    ];
+    out.extend_from_slice(&lbn.to_be_bytes());
+    out.push(ERASE_ACTIVATION);
+    out
+}
+
+fn check_memory(lbn: u32) -> Vec<u8> {
+    let mut out = vec![
+        SID_ROUTINE,
+        0x01,
+        (RID_CHECKMEM >> 8) as u8,
+        RID_CHECKMEM as u8,
+        CHECK_METHOD_ICV,
+        ALFI,
+    ];
+    out.extend_from_slice(&lbn.to_be_bytes());
+    out.extend_from_slice(&[0x00, 0x00]);
+    out
+}
+
+fn fingerprint(value: &[u8]) -> Vec<u8> {
+    let mut out = vec![
+        SID_WDBI,
+        (DID_FINGERPRINT >> 8) as u8,
+        DID_FINGERPRINT as u8,
+    ];
+    out.extend_from_slice(value);
+    out
+}
+
+struct Connection {
+    reader: OwnedReadHalf,
+    writer: Arc<Mutex<OwnedWriteHalf>>,
+}
+
+struct Client {
+    host: Ipv4Addr,
+    port: u16,
+    connection: Option<Connection>,
+    tp: Option<JoinHandle<()>>,
+}
+
+impl Client {
+    async fn connect(host: Ipv4Addr, port: u16) -> Result<Self, String> {
+        let target = SocketAddr::from((host, port));
+        let stream = timeout(CONNECT_TIMEOUT, net::car_tcp(target))
+            .await
+            .map_err(|_| format!("no answer at {target}"))?
+            .map_err(|error| format!("{target}: {error}"))?;
+        let _ = stream.set_nodelay(true);
+        let (reader, writer) = stream.into_split();
+        Ok(Self {
+            host,
+            port,
+            connection: Some(Connection {
+                reader,
+                writer: Arc::new(Mutex::new(writer)),
+            }),
+            tp: None,
+        })
+    }
+
+    async fn reopen(&mut self) -> Result<(), String> {
+        self.stop_tp();
+        self.connection = None;
+        let fresh = Self::connect(self.host, self.port).await?;
+        self.connection = fresh.connection;
+        Ok(())
+    }
+
+    fn stop_tp(&mut self) {
+        if let Some(task) = self.tp.take() {
+            task.abort();
+        }
+    }
+
+    fn writer(&self) -> Result<Arc<Mutex<OwnedWriteHalf>>, String> {
+        self.connection
+            .as_ref()
+            .map(|connection| Arc::clone(&connection.writer))
+            .ok_or_else(|| "not connected to the head unit".to_owned())
+    }
+
+    fn reader_mut(&mut self) -> Result<&mut OwnedReadHalf, String> {
+        self.connection
+            .as_mut()
+            .map(|connection| &mut connection.reader)
+            .ok_or_else(|| "not connected to the head unit".to_owned())
+    }
+
+    async fn send(&self, target: u8, uds: &[u8]) -> std::io::Result<()> {
+        let frame = hsfz_frame(target, uds);
+        let writer = self.writer().map_err(|message| invalid(message))?;
+        timeout(WRITE_TIMEOUT, async {
+            let mut guard = writer.lock().await;
+            guard.write_all(&frame).await
+        })
+        .await
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "sending to the head unit timed out",
+            )
+        })?
+    }
+
+    async fn read_frame(&mut self) -> std::io::Result<(u16, Vec<u8>)> {
+        let reader = self.reader_mut().map_err(|message| invalid(message))?;
+        let mut header = [0u8; 6];
+        reader.read_exact(&mut header).await?;
+        let length = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
+        if !(2..=MAX_HSFZ_PAYLOAD).contains(&length) {
+            return Err(invalid("invalid HSFZ frame length"));
+        }
+        let mut payload = vec![0u8; length];
+        reader.read_exact(&mut payload).await?;
+        let control = u16::from_be_bytes(header[4..6].try_into().unwrap());
+        Ok((control, payload))
+    }
+
+    async fn recv_response(&mut self) -> std::io::Result<Vec<u8>> {
+        let start = Instant::now();
+        let hard = start + RECV_TOTAL_MAX;
+        let mut window = start + Duration::from_secs(2);
+        loop {
+            let now = Instant::now();
+            let cap = window.min(hard);
+            if now >= cap {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "no HSFZ response (P2 window expired)",
+                ));
+            }
+            let (control, payload) = match timeout(cap - now, self.read_frame()).await {
+                Ok(Ok(frame)) => frame,
+                Ok(Err(error)) => return Err(error),
+                Err(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "no HSFZ response (socket timeout)",
+                    ));
+                }
+            };
+            if payload.len() < 2 {
+                return Err(invalid("malformed HSFZ frame"));
+            }
+            let uds = &payload[2..];
+            if control == 0x0002 || uds.is_empty() || uds[0] == 0x7e {
+                continue;
+            }
+            if uds.len() >= 3 && uds[0] == 0x7f && uds[2] == 0x78 {
+                window = (Instant::now() + Duration::from_millis(6500)).min(hard);
+                continue;
+            }
+            return Ok(uds.to_vec());
+        }
+    }
+
+    async fn request(&mut self, target: u8, uds: &[u8]) -> std::io::Result<Vec<u8>> {
+        self.send(target, uds).await?;
+        self.recv_response().await
+    }
+
+    fn start_tp(&mut self) {
+        if self.tp.is_some() {
+            return;
+        }
+        let Ok(writer) = self.writer() else {
+            return;
+        };
+        let frame = hsfz_frame(ADDR_FUNC, &[0x3e, 0x80]);
+        let task = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(TP_PERIOD);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let mut guard = writer.lock().await;
+                if guard.write_all(&frame).await.is_err() {
+                    break;
+                }
+            }
+        });
+        self.tp = Some(task);
+    }
+
+    async fn shutdown(&mut self) {
+        self.stop_tp();
+        self.connection = None;
+    }
+
+    async fn close(&mut self) {
+        self.stop_tp();
+        if let Some(connection) = self.connection.take() {
+            let mut writer = connection.writer.lock().await;
+            let _ = writer.shutdown().await;
+        }
+    }
+}
+
+async fn tx(
+    client: &mut Client,
+    uds: &[u8],
+    label: &str,
+    expect_positive: bool,
+    events: &mpsc::Sender<Event>,
+) -> (Option<Vec<u8>>, bool) {
+    match client.request(ADDR_HU, uds).await {
+        Ok(response) => {
+            if is_neg(&response) {
+                let code = nrc(&response);
+                detail(
+                    events,
+                    format!(
+                        "Offline unlock: {label} -> NRC 0x{code:02X} {}",
+                        nrc_name(code)
+                    ),
+                );
+                (Some(response), !expect_positive)
+            } else {
+                let preview = &response[..response.len().min(12)];
+                detail(
+                    events,
+                    format!("Offline unlock: {label} -> {}", hex(preview)),
+                );
+                (Some(response), true)
+            }
+        }
+        Err(error) => {
+            detail(events, format!("Offline unlock: {label} -> ERR {error}"));
+            (None, false)
+        }
+    }
+}
+
+fn positive(response: &Option<Vec<u8>>) -> bool {
+    response.as_ref().is_some_and(|response| !is_neg(response))
+}
+
+fn value(response: &Option<Vec<u8>>) -> Option<u8> {
+    response
+        .as_ref()
+        .filter(|response| response.first() == Some(&0x62))
+        .and_then(|response| response.last().copied())
+}
+
+fn state(response: &Option<Vec<u8>>) -> Option<u8> {
+    response
+        .as_ref()
+        .filter(|response| response.first() == Some(&0x62) && response.len() >= 4)
+        .map(|response| response[3])
+}
+
+async fn enter_progmode(
+    client: &mut Client,
+    reset_timeout: Duration,
+    events: &mpsc::Sender<Event>,
+) -> Result<(), String> {
+    detail(
+        events,
+        "Offline unlock: entering extended session and flash timing",
+    );
+    tx(client, EXT_SESSION, "10 03 ExtendedSession", true, events).await;
+    tx(client, READ_FTIMING, "22 2504 FlashTiming", true, events).await;
+
+    if !positive(
+        &tx(
+            client,
+            ENERGY_ON,
+            "31 01 0F0C 03 ActivateFlash",
+            true,
+            events,
+        )
+        .await
+        .0,
+    ) {
+        return Err("the head unit refused the flash mode (31 01 0F0C 03)".into());
+    }
+    let energy = tx(client, READ_ENERGY, "22 100A EnergyMode", true, events)
+        .await
+        .0;
+    if matches!(value(&energy), None | Some(0x00)) {
+        return Err("the head unit did not enter flash mode".into());
+    }
+
+    tx(client, DTC_OFF, "85 02 ControlDTCSetting off", true, events).await;
+    tx(
+        client,
+        COMM_QUIET,
+        "28 03 01 CommControl quiet",
+        true,
+        events,
+    )
+    .await;
+    tx(client, READ_RASS, "22 F100 sub-state", true, events).await;
+
+    let ext = tx(client, EXT_SET_01, "31 01 1003 01 SetExtMode", true, events)
+        .await
+        .0;
+    if !positive(&ext) {
+        return Err("the head unit refused the extended mode (31 01 1003 01)".into());
+    }
+    tx(client, READ_EXTMODE, "22 100E ExtendedMode", true, events).await;
+
+    tx(client, EXT_SESSION, "10 03", true, events).await;
+    tx(client, READ_FTIMING, "22 2504 FlashTiming", true, events).await;
+    let prog = tx(
+        client,
+        PROG_SESSION,
+        "10 02 ProgrammingSession",
+        true,
+        events,
+    )
+    .await
+    .0;
+    if prog
+        .as_ref()
+        .is_some_and(|response| is_neg(response) && nrc(response) == 0x22)
+    {
+        return Err(
+            "the head unit refused the programming session (10 02: conditions not correct)".into(),
+        );
+    }
+    note(events, "Head unit is restarting into its flash bootloader…");
+    detail(
+        events,
+        format!(
+            "Offline unlock: waiting up to {}s for the bootloader",
+            reset_timeout.as_secs()
+        ),
+    );
+    client.shutdown().await;
+
+    let start = Instant::now();
+    let mut last = None;
+    while start.elapsed() < reset_timeout {
+        sleep(Duration::from_secs(1)).await;
+        if client.reopen().await.is_err() {
+            continue;
+        }
+        let response = tx(client, READ_ADS, "22 F186 state", true, events).await.0;
+        if let Some(current) = state(&response) {
+            last = Some(current);
+            detail(
+                events,
+                format!("Offline unlock: head unit answered in session 0x{current:02X}"),
+            );
+            if current == 0x02 {
+                note(events, "Flash bootloader reached.");
+                return Ok(());
+            }
+        }
+    }
+    match last {
+        Some(current) => Err(format!(
+            "the head unit did not enter its flash bootloader (last session 0x{current:02X})"
+        )),
+        None => Err(format!(
+            "the head unit did not answer after entering the flash bootloader within {}s",
+            reset_timeout.as_secs()
+        )),
+    }
+}
+
+async fn l3_auth(
+    client: &mut Client,
+    controller: &[u8],
+    tester_id: &[u8],
+    events: &mpsc::Sender<Event>,
+) -> Result<(), String> {
+    detail(events, "Offline unlock: L3 SecurityAccess");
+    let mut seed_request = vec![SID_SECACCESS, SA_REQSEED];
+    seed_request.extend_from_slice(tester_id);
+    let (seed_response, ok) = tx(client, &seed_request, "27 11 RequestSeed", true, events).await;
+    if !ok {
+        return Err("the bootloader refused the seed request (27 11)".into());
+    }
+    let Some(seed_response) = seed_response.filter(|response| response.first() == Some(&0x67))
+    else {
+        return Err("the bootloader did not return a seed (27 11)".into());
+    };
+    if seed_response.len() <= 2 {
+        return Err("the bootloader returned an empty seed".into());
+    }
+    let seed = &seed_response[2..];
+    let block = md5_input(seed, tester_id, controller);
+    let signature = sign_block(&block)?;
+    let mut send_key = vec![SID_SECACCESS, SA_SENDKEY];
+    send_key.extend_from_slice(&sendkey_wire(&signature)?);
+    let (key_response, key_ok) = tx(client, &send_key, "27 12 SendKey", true, events).await;
+    if !key_ok
+        || !key_response
+            .as_ref()
+            .is_some_and(|response| response.first() == Some(&0x67))
+    {
+        return Err("the bootloader rejected the L3 key (27 12)".into());
+    }
+    detail(events, "Offline unlock: L3 authentication granted");
+    Ok(())
+}
+
+async fn transfer_block(
+    client: &mut Client,
+    sequence: u8,
+    chunk: &[u8],
+    events: &mpsc::Sender<Event>,
+) -> (bool, Option<String>) {
+    let mut frame = vec![SID_TD, sequence];
+    frame.extend_from_slice(chunk);
+    let mut last = String::from("?");
+    for attempt in 0..6 {
+        if let Err(error) = client.send(ADDR_HU, &frame).await {
+            last = format!("send error: {error}");
+            sleep(Duration::from_millis(400)).await;
+            continue;
+        }
+        let mut reads = 0;
+        loop {
+            reads += 1;
+            if reads > 32 {
+                last = "too many unexpected answers".into();
+                break;
+            }
+            match client.recv_response().await {
+                Ok(response) if response.first() == Some(&0x76) && response.len() >= 2 => {
+                    if response[1] == sequence {
+                        return (true, (attempt > 0).then(|| "resent".to_string()));
+                    }
+                    detail(
+                        events,
+                        format!("Offline unlock: stale transfer ack 76 {:02X}", response[1]),
+                    );
+                }
+                Ok(response) if is_neg(&response) => {
+                    let code = nrc(&response);
+                    if code == 0x73 {
+                        return (true, Some("0x73-advance".to_string()));
+                    }
+                    if code == 0x21 || code == 0x7f {
+                        last = format!("NRC 0x{code:02X} (resend)");
+                        sleep(Duration::from_millis(200)).await;
+                        break;
+                    }
+                    return (false, Some(format!("NRC 0x{code:02X} {}", nrc_name(code))));
+                }
+                Ok(response) => {
+                    detail(
+                        events,
+                        format!(
+                            "Offline unlock: unexpected transfer answer {}",
+                            hex(&response[..response.len().min(8)])
+                        ),
+                    );
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                    last = "timeout (P2 window)".into();
+                    sleep(Duration::from_millis(300)).await;
+                    break;
+                }
+                Err(error) => {
+                    last = format!("{error}");
+                    sleep(Duration::from_millis(400)).await;
+                    break;
+                }
+            }
+        }
+    }
+    (false, Some(last))
+}
+
+async fn apply_flash(
+    client: &mut Client,
+    image: &[u8],
+    events: &mpsc::Sender<Event>,
+) -> Result<(), String> {
+    enter_progmode(client, Duration::from_secs(50), events).await?;
+    l3_auth(client, &[0, 0, 0x1f, 0xfd], &[0, 0, 0, 0], events).await?;
+    client.start_tp();
+
+    detail(
+        events,
+        format!("Offline unlock: writing {} bytes", image.len()),
+    );
+    tx(
+        client,
+        &fingerprint(&[0u8; 13]),
+        "2E F15A fingerprint",
+        false,
+        events,
+    )
+    .await;
+    let (erase, erase_ok) = tx(
+        client,
+        &erase_memory(0),
+        "31 FF00 eraseMemory(IE)",
+        true,
+        events,
+    )
+    .await;
+    if !erase_ok || !positive(&erase) {
+        return Err("the bootloader refused to erase memory (31 FF00)".into());
+    }
+    let (download, download_ok) = tx(
+        client,
+        &request_download(0, image.len()),
+        "34 requestDownload",
+        true,
+        events,
+    )
+    .await;
+    if !download_ok {
+        return Err("the bootloader refused the download request (34)".into());
+    }
+    let block_size = download.as_deref().map(parse_block_length).unwrap_or(0x400);
+    let blocks = image.len().div_ceil(block_size);
+    detail(
+        events,
+        format!("Offline unlock: {blocks} blocks of up to {block_size} bytes"),
+    );
+
+    let mut sequence = 1u8;
+    let start = Instant::now();
+    let mut recovered = 0usize;
+    for (index, chunk) in image.chunks(block_size).enumerate() {
+        let (ok, note) = transfer_block(client, sequence, chunk, events).await;
+        if !ok {
+            return Err(format!(
+                "writing starter.cfg failed at block {}/{}: {}; the existing configuration is intact",
+                index + 1,
+                blocks,
+                note.unwrap_or_default()
+            ));
+        }
+        if note.is_some() {
+            recovered += 1;
+        }
+        if index % 50 == 0 || index + 1 == blocks {
+            detail(
+                events,
+                format!(
+                    "Offline unlock: block {}/{} ok ({:.0}s, {} recovered)",
+                    index + 1,
+                    blocks,
+                    start.elapsed().as_secs_f64(),
+                    recovered
+                ),
+            );
+        }
+        sequence = sequence.wrapping_add(1);
+    }
+
+    let (exit, exit_ok) = tx(client, &[SID_TX], "37 transferExit", true, events).await;
+    if !exit_ok || !positive(&exit) {
+        return Err("the bootloader refused to finish the transfer (37)".into());
+    }
+    let (check, check_ok) = tx(
+        client,
+        &check_memory(0),
+        "31 01 0202 checkMemory(ICV)",
+        true,
+        events,
+    )
+    .await;
+    if !check_ok || !positive(&check) {
+        detail(
+            events,
+            "Offline unlock: checkMemory did not confirm; finishing anyway",
+        );
+    }
+    tx(
+        client,
+        CHECK_PROG_DEPS,
+        "31 01 FF01 checkProgDeps",
+        false,
+        events,
+    )
+    .await;
+    Ok(())
+}
+
+async fn wait_for_app(
+    client: &mut Client,
+    timeout_secs: u64,
+    events: &mpsc::Sender<Event>,
+) -> bool {
+    client.shutdown().await;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(timeout_secs) {
+        sleep(Duration::from_secs(2)).await;
+        if client.reopen().await.is_err() {
+            continue;
+        }
+        let response = tx(client, READ_ADS, "22 F186 state", true, events).await.0;
+        if state(&response) == Some(0x01) {
+            detail(
+                events,
+                format!(
+                    "Offline unlock: head unit back in app after {:.0}s",
+                    start.elapsed().as_secs_f64()
+                ),
+            );
+            return true;
+        }
+    }
+    false
+}
+
+async fn teardown(client: &mut Client, events: &mpsc::Sender<Event>) -> bool {
+    detail(
+        events,
+        "Offline unlock: restoring the head unit to its normal app",
+    );
+    if client.reopen().await.is_ok() {
+        tx(client, ACT_APP_MODE, "31 01 100F ActAppMode", true, events).await;
+    }
+    let mut energy_ok = false;
+    let mut ext_ok = false;
+    let mut current = None;
+    for _ in 0..6 {
+        if client.reopen().await.is_err() {
+            sleep(Duration::from_secs(2)).await;
+            continue;
+        }
+        tx(client, EXT_SESSION, "10 03 ExtendedSession", true, events).await;
+        tx(client, ENERGY_OFF, "31 01 0F0C 00 EnergyOff", true, events).await;
+        energy_ok = value(
+            &tx(client, READ_ENERGY, "22 100A EnergyMode", true, events)
+                .await
+                .0,
+        ) == Some(0x00);
+        tx(
+            client,
+            EXT_SET_OFF,
+            "31 01 1003 00 ExtModeOff",
+            true,
+            events,
+        )
+        .await;
+        ext_ok = value(
+            &tx(client, READ_EXTMODE, "22 100E ExtendedMode", true, events)
+                .await
+                .0,
+        ) == Some(0x00);
+        current = state(&tx(client, READ_ADS, "22 F186 state", true, events).await.0);
+        if (energy_ok && ext_ok) || current == Some(0x01) {
+            break;
+        }
+        sleep(Duration::from_secs(2)).await;
+    }
+    tx(client, COMM_NORMAL, "28 00 01 CommNormal", true, events).await;
+    tx(client, DTC_ON, "85 01 DTC on", true, events).await;
+    if (energy_ok && ext_ok) || current == Some(0x01) {
+        tx(client, HARD_RESET, "11 01 reset -> clean app", true, events).await;
+        return true;
+    }
+    detail(
+        events,
+        "Offline unlock: flash mode did not read back clean; forcing a reset",
+    );
+    tx(
+        client,
+        HARD_RESET,
+        "11 01 reset (force exit flash mode)",
+        true,
+        events,
+    )
+    .await;
+    wait_for_app(client, 25, events).await
+}
+
+async fn read_vin(client: &mut Client, events: &mpsc::Sender<Event>) -> Option<String> {
+    let response = client.request(ADDR_HU, READ_VIN).await.ok()?;
+    if is_neg(&response) || response.len() < 4 {
+        return None;
+    }
+    let vin = String::from_utf8_lossy(&response[3..])
+        .trim_matches(|c: char| c == '\0' || c.is_whitespace())
+        .to_string();
+    if vin.is_empty() {
+        return None;
+    }
+    detail(events, format!("Offline unlock: VIN {vin}"));
+    Some(vin)
+}
+
+/// Enables stock SSH/telnet on an NBT Evo 007.xxx unit by writing the inetd
+/// `starter.cfg` container with the L3 flash bootloader, then restarting it.
+/// The write is persistent; the unit takes about a minute to come back.
+pub async fn enable_ssh(ip: Ipv4Addr, events: &mpsc::Sender<Event>) -> Result<(), String> {
+    flash_at(ip, DIAG_PORT, INETD_CONTAINER, "SSH", events).await
+}
+
+/// Writes the byte-exact stock `starter.cfg` back, closing the inetd-only
+/// services on the next restart.
+pub async fn restore_stock(ip: Ipv4Addr, events: &mpsc::Sender<Event>) -> Result<(), String> {
+    flash_at(
+        ip,
+        DIAG_PORT,
+        STOCK_CONTAINER,
+        "stock configuration",
+        events,
+    )
+    .await
+}
+
+async fn flash_at(
+    ip: Ipv4Addr,
+    port: u16,
+    image: &[u8],
+    what: &str,
+    events: &mpsc::Sender<Event>,
+) -> Result<(), String> {
+    let mut client = Client::connect(ip, port)
+        .await
+        .map_err(|error| format!("could not reach the vehicle gateway at {ip}:{port}: {error}"))?;
+    let _ = read_vin(&mut client, events).await;
+    let result = apply_flash(&mut client, image, events).await;
+    client.stop_tp();
+    let teardown_ok = teardown(&mut client, events).await;
+    client.close().await;
+    match result {
+        Ok(()) if teardown_ok => {
+            note(
+                events,
+                format!("Offline unlock: {what} written to {TARGET}; the head unit is restarting."),
+            );
+            Ok(())
+        }
+        Ok(()) => Err(format!(
+            "{what} was written, but the head unit did not confirm returning to its normal app; wait a minute and press Connect"
+        )),
+        Err(error) => {
+            let _ = teardown_ok;
+            Err(error)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn container_target(image: &[u8]) -> Option<String> {
+        let marker = b"TargetPath=";
+        let start = image.windows(marker.len()).position(|w| w == marker)? + marker.len();
+        let rest = &image[start..];
+        let end = rest
+            .iter()
+            .position(|byte| *byte == b';' || *byte == 0)
+            .unwrap_or(rest.len());
+        let target_path = std::str::from_utf8(&rest[..end]).ok()?;
+        let rest = &rest[end..];
+        let name_marker = b"Name=";
+        let name_start = rest
+            .windows(name_marker.len())
+            .position(|w| w == name_marker)?
+            + name_marker.len();
+        let rest = &rest[name_start..];
+        let name_end = rest
+            .iter()
+            .position(|byte| *byte == b';')
+            .unwrap_or(rest.len());
+        let name = std::str::from_utf8(&rest[..name_end]).ok()?;
+        Some(format!("{target_path}{name}"))
+    }
+
+    fn package_block<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
+        let marker = format!("<Name>{name}</Name>");
+        let at = xml.find(&marker)?;
+        let start = xml[..at].rfind("<Package>")?;
+        let end = xml[at..].find("</Package>")? + at + "</Package>".len();
+        Some(&xml[start..end])
+    }
+
+    fn starter_xml(image: &[u8]) -> Option<&str> {
+        let start = image.windows(5).position(|w| w == b"<?xml")?;
+        std::str::from_utf8(&image[start..]).ok()
+    }
+
+    #[test]
+    fn containers_are_the_expected_l3_live_direct_files() {
+        assert_eq!(sha256_hex(STOCK_CONTAINER), STOCK_SHA256);
+        assert_eq!(sha256_hex(INETD_CONTAINER), INETD_SHA256);
+        assert_eq!(container_target(STOCK_CONTAINER).as_deref(), Some(TARGET));
+        assert_eq!(container_target(INETD_CONTAINER).as_deref(), Some(TARGET));
+        let xml = starter_xml(INETD_CONTAINER).expect("inetd starter XML");
+        let debug = package_block(xml, "OPT_DEBUG").expect("OPT_DEBUG");
+        assert!(debug.contains("<RequestState>STOP</RequestState>"));
+        assert!(!debug.contains("<HostsProcess>91</HostsProcess>"));
+        assert!(!debug.contains("<HostsProcess>92</HostsProcess>"));
+        let onoff = package_block(xml, "ONOFF").expect("ONOFF");
+        assert!(onoff.contains("<RequestState>RUN</RequestState>"));
+        assert!(onoff.contains("<HostsProcess>91</HostsProcess>"));
+        assert!(onoff.contains("<HostsProcess>92</HostsProcess>"));
+    }
+
+    #[test]
+    fn l3_signature_self_verifies_for_4_and_8_byte_seeds() {
+        let modulus = l3_n().to_bytes_be();
+        let mut padded = vec![0u8; L3_MODLEN];
+        padded[L3_MODLEN - modulus.len()..].copy_from_slice(&modulus);
+        assert_eq!(sha256_hex(&padded), L3_N_SHA256);
+        for length in [4usize, 8] {
+            let seed: Vec<u8> = (0x10u8..0x10 + length as u8).collect();
+            let block = md5_input(&seed, &[0, 0, 0, 0], &[0, 0, 0x1f, 0xfd]);
+            let signature = sign_block(&block).expect("sign");
+            let wire = sendkey_wire(&signature).expect("wire");
+            let frame = [vec![SID_SECACCESS, SA_SENDKEY], wire].concat();
+            assert_eq!(frame.len(), 134);
+            assert!(frame.starts_with(&[0x27, 0x12, 0, 0, 0, 0x20]));
+        }
+    }
+
+    #[test]
+    fn hsfz_frames_and_block_length_are_bounded() {
+        let frame = hsfz_frame(ADDR_HU, &[0x10, 0x03]);
+        assert_eq!(&frame[..6], &[0, 0, 0, 4, 0, 1]);
+        assert_eq!(&frame[6..], &[TESTER, ADDR_HU, 0x10, 0x03]);
+        assert_eq!(
+            parse_block_length(&[0x74, 0x40, 0x00, 0x00, 0x10, 0x00]),
+            4094
+        );
+        assert_eq!(parse_block_length(&[0x74, 0x10, 0x00]), 0x400);
+        assert_eq!(parse_block_length(&[0x74]), 0x400);
+    }
+
+    struct MockState {
+        energy: u8,
+        extended: u8,
+        session: u8,
+        seed: [u8; 8],
+        received: Vec<u8>,
+    }
+
+    fn hsfz_reply(uds: &[u8]) -> Vec<u8> {
+        let mut frame = Vec::with_capacity(8 + uds.len());
+        frame.extend_from_slice(&((uds.len() + 2) as u32).to_be_bytes());
+        frame.extend_from_slice(&1u16.to_be_bytes());
+        frame.push(ADDR_HU);
+        frame.push(TESTER);
+        frame.extend_from_slice(uds);
+        frame
+    }
+
+    fn mock_response(uds: &[u8], state: &std::sync::Mutex<MockState>) -> Option<Vec<u8>> {
+        let mut state = state.lock().unwrap();
+        let reply = match uds {
+            [0x10, 0x03] => vec![0x50, 0x03],
+            [0x10, 0x02] => {
+                state.session = 0x02;
+                vec![0x50, 0x02]
+            }
+            [0x22, 0x25, 0x04] => vec![0x62, 0x25, 0x04, 0x00],
+            [0x31, 0x01, 0x0f, 0x0c, 0x03] => {
+                state.energy = 1;
+                vec![0x71, 0x01, 0x0f, 0x0c, 0x03]
+            }
+            [0x31, 0x01, 0x0f, 0x0c, 0x00] => {
+                state.energy = 0;
+                vec![0x71, 0x01, 0x0f, 0x0c, 0x00]
+            }
+            [0x22, 0x10, 0x0a] => vec![0x62, 0x10, 0x0a, state.energy],
+            [0x85, 0x02] => vec![0xc5, 0x02],
+            [0x28, 0x03, 0x01] => vec![0x68, 0x03, 0x01],
+            [0x22, 0xf1, 0x00] => vec![0x62, 0xf1, 0x00, 0x00],
+            [0x31, 0x01, 0x10, 0x03, 0x01] => {
+                state.extended = 1;
+                vec![0x71, 0x01, 0x10, 0x03, 0x01]
+            }
+            [0x31, 0x01, 0x10, 0x03, 0x00] => {
+                state.extended = 0;
+                vec![0x71, 0x01, 0x10, 0x03, 0x00]
+            }
+            [0x22, 0x10, 0x0e] => vec![0x62, 0x10, 0x0e, state.extended],
+            [0x31, 0x01, 0x10, 0x0f] => vec![0x71, 0x01, 0x10, 0x0f],
+            [0x22, 0xf1, 0x86] => vec![0x62, 0xf1, 0x86, state.session],
+            [0x22, 0xf1, 0x90] => {
+                let mut reply = vec![0x62, 0xf1, 0x90];
+                reply.extend_from_slice(b"WBAJM1102JB208722");
+                reply
+            }
+            [0x27, 0x11, ..] => {
+                state.seed = *b"SEED1234";
+                let mut reply = vec![0x67, 0x11];
+                reply.extend_from_slice(&state.seed);
+                reply
+            }
+            [0x27, 0x12, ..] if uds.len() == 134 && &uds[2..6] == &[0, 0, 0, 0x20] => {
+                let mut signature = Vec::with_capacity(L3_MODLEN);
+                for word in uds[6..].chunks(4) {
+                    signature.extend(word.iter().rev());
+                }
+                let value =
+                    BigUint::from_bytes_le(&signature).modpow(&BigUint::from(L3_E), &l3_n());
+                let mut digest = value.to_bytes_le();
+                digest.resize(16, 0);
+                let expected =
+                    md5::compute(md5_input(&state.seed, &[0, 0, 0, 0], &[0, 0, 0x1f, 0xfd]));
+                if digest == expected.0 {
+                    vec![0x67, 0x12]
+                } else {
+                    vec![0x7f, 0x27, 0x35]
+                }
+            }
+            [0x2e, 0xf1, 0x5a, ..] => vec![0x6e, 0xf1, 0x5a],
+            [0x31, 0x01, 0xff, 0x00, ..] => vec![0x71, 0x01, 0xff, 0x00],
+            [0x34, ..] => vec![0x74, 0x20, 0x10, 0x00],
+            [0x36, sequence, rest @ ..] if !rest.is_empty() => {
+                state.received.extend_from_slice(rest);
+                vec![0x76, *sequence]
+            }
+            [0x37] => vec![0x77],
+            [0x31, 0x01, 0x02, 0x02, ..] => vec![0x71, 0x01, 0x02, 0x02],
+            [0x31, 0x01, 0xff, 0x01] => vec![0x71, 0x01, 0xff, 0x01],
+            [0x28, 0x00, 0x01] => vec![0x68, 0x00, 0x01],
+            [0x85, 0x01] => vec![0xc5, 0x01],
+            [0x11, 0x01] => {
+                state.session = 0x01;
+                vec![0x51, 0x01]
+            }
+            _ => return None,
+        };
+        Some(reply)
+    }
+
+    #[tokio::test]
+    async fn mock_flash_writes_the_container_authenticates_and_restores_the_app() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = Arc::new(std::sync::Mutex::new(MockState {
+            energy: 0,
+            extended: 0,
+            session: 0x01,
+            seed: [0; 8],
+            received: Vec::new(),
+        }));
+        let server_state = Arc::clone(&state);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let state = Arc::clone(&server_state);
+                tokio::spawn(async move {
+                    loop {
+                        let mut header = [0u8; 6];
+                        if stream.read_exact(&mut header).await.is_err() {
+                            break;
+                        }
+                        let length = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
+                        let mut payload = vec![0u8; length];
+                        if stream.read_exact(&mut payload).await.is_err() {
+                            break;
+                        }
+                        if payload.len() < 2 {
+                            break;
+                        }
+                        let uds = &payload[2..];
+                        if uds.first() == Some(&0x3e) {
+                            continue;
+                        }
+                        if let Some(reply) = mock_response(uds, &state) {
+                            if stream.write_all(&hsfz_reply(&reply)).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let (events, notes) = mpsc::channel();
+        let result = flash_at(Ipv4Addr::LOCALHOST, port, INETD_CONTAINER, "SSH", &events).await;
+        server.abort();
+        assert!(result.is_ok(), "{result:?}");
+        let state = state.lock().unwrap();
+        assert_eq!(state.received, INETD_CONTAINER);
+        assert_eq!(state.session, 0x01);
+        assert_eq!(state.energy, 0);
+        assert_eq!(state.extended, 0);
+        assert!(
+            notes
+                .try_iter()
+                .any(|event| matches!(event, Event::Note(text) if text.contains("SSH written")))
+        );
+    }
+}

@@ -9,7 +9,8 @@ pub use transport::Output;
 use transport::{Counted, Link, execute, execute_streaming, printable};
 
 use crate::{
-    activation, bench, coding, discovery, original_ssh, pair, screen, sweep, third_party, unit,
+    activation, bench, coding, discovery, evo_ssh, net, original_ssh, pair, screen, sweep,
+    third_party, unit,
 };
 use rand::TryRng;
 use russh::{
@@ -39,6 +40,9 @@ use zeroize::Zeroizing;
 pub enum ActivationMethod {
     /// NBT Evo: relay through the vehicle gateway to the online service.
     Service,
+    /// NBT Evo offline fallback: flash the inetd-only starter.cfg through the
+    /// L3 bootloader when the activation service cannot be reached.
+    EvoOffline,
     /// Original NBT: the diagnostic-service race on port 6801.
     OriginalNbt,
 }
@@ -362,6 +366,7 @@ fn activation_hint(method: ActivationMethod, host: &str) -> Option<String> {
     let reason = unreachable_address(host)?;
     Some(match method {
         ActivationMethod::Service => reason,
+        ActivationMethod::EvoOffline => reason,
         ActivationMethod::OriginalNbt => format!(
             "{host} is a link-local address and this computer has none. On a Wi-Fi ENET adapter \
              the installer searches the car's network for the original NBT's diagnostic service \
@@ -2724,7 +2729,7 @@ async fn run<const ACTIONS: bool>(
                     _ = commands.recv() => return "Connection cancelled.",
                 };
                 phase(base, count, "Opening the SSH connection");
-                match reconnect::after_activation(
+                let online = reconnect::after_activation(
                     result.map_err(|error| error.to_string()),
                     &mut settings,
                     &events,
@@ -2732,14 +2737,84 @@ async fn run<const ACTIONS: bool>(
                     ip,
                     direct,
                 )
-                .await
-                {
+                .await;
+                match online {
                     Ok(found) => found,
+                    Err(error) if error == "Connection cancelled." => return error,
                     Err(error) => {
-                        if error != "Connection cancelled." {
+                        let _ = events.send(Event::Note(format!(
+                            "Online activation did not enable SSH ({error})."
+                        )));
+                        if net::is_phone() {
                             let _ = events.send(Event::Note(ACTIVATION_ORIGINAL_NBT.into()));
+                            return error;
                         }
-                        return error;
+                        let (send, receive) = oneshot::channel();
+                        if events
+                            .send(Event::ConfirmActivation {
+                                host: format!("{}:{}", settings.host, settings.port),
+                                hint: None,
+                                method: ActivationMethod::EvoOffline,
+                                respond: send,
+                            })
+                            .is_err()
+                        {
+                            return "Connection cancelled.";
+                        }
+                        let approved = tokio::select! {
+                            result = receive => result.unwrap_or(false),
+                            _ = commands.recv() => return "Connection cancelled.",
+                        };
+                        if !approved {
+                            let _ = events.send(Event::Note(
+                                "Offline unlock declined; SSH was not enabled.".into(),
+                            ));
+                            return error;
+                        }
+                        // The online attempt was steps 1-2; offline is step 3 of
+                        // seven, followed by opening SSH, login and the probe.
+                        (base, count) = (4, 7);
+                        phase(3, count, "Unlocking the NBT Evo offline");
+                        let _ = events.send(Event::Message("Unlocking the NBT Evo offline…"));
+                        let _ = events.send(Event::Note(format!(
+                            "Writing the inetd-only starter.cfg through the flash bootloader at {ip}; \
+                             this is a persistent flash write and the head unit will restart."
+                        )));
+                        let notes = events.clone();
+                        let offline = evo_ssh::enable_ssh(ip, &notes).await;
+                        match offline {
+                            Ok(()) => {
+                                let _ = events.send(Event::Note(
+                                    "Offline unlock written: stock SSH and telnet start with the head \
+                                     unit's root password (the debug package stays off). Waiting for \
+                                     the head unit to restart…"
+                                        .into(),
+                                ));
+                                phase(base, count, "Opening the SSH connection");
+                                match reconnect::after_evo_unlock(
+                                    &settings,
+                                    &events,
+                                    &mut commands,
+                                    ip,
+                                    direct,
+                                )
+                                .await
+                                {
+                                    Ok(found) => found,
+                                    Err(error) => {
+                                        if error != "Connection cancelled." {
+                                            let _ = events.send(Event::Note(error.into()));
+                                        }
+                                        return error;
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                let _ = events
+                                    .send(Event::Note(format!("Offline unlock failed: {error}")));
+                                return "Enabling SSH failed.";
+                            }
+                        }
                     }
                 }
             }
@@ -4753,6 +4828,44 @@ mod tests {
         assert!(matches!(
             next(&receive),
             Event::Finished("SSH did not answer; enabling it was declined.")
+        ));
+    }
+
+    #[test]
+    fn evo_online_failure_offers_offline_unlock_and_can_be_declined() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let mut settings = settings(port, "test-secret");
+        // Keep the gateway local and closed so no discovery or service is used.
+        settings.gateway = Some(std::net::Ipv4Addr::LOCALHOST);
+        let (send, receive) = mpsc::channel();
+        let _commands = start(settings, send);
+        let mut asked_service = false;
+        let mut asked_offline = false;
+        loop {
+            match next(&receive) {
+                Event::Message(_) | Event::Note(_) => {}
+                Event::ConfirmActivation {
+                    method, respond, ..
+                } => {
+                    assert!(!asked_offline);
+                    respond.send(method == ActivationMethod::Service).unwrap();
+                    if method == ActivationMethod::Service {
+                        asked_service = true;
+                    } else {
+                        assert_eq!(method, ActivationMethod::EvoOffline);
+                        asked_offline = true;
+                        break;
+                    }
+                }
+                _ => panic!("expected activation confirmation"),
+            }
+        }
+        assert!(asked_service && asked_offline);
+        assert!(matches!(
+            next(&receive),
+            Event::Finished("Activation did not complete and SSH did not become reachable.")
         ));
     }
 

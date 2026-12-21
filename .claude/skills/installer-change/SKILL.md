@@ -42,8 +42,18 @@ Rules:
 - **Never reboot the head unit on its own**, never log passwords, never
   remove anything outside NBT Manager's own folders.
 - **Enabling SSH** (`core/src/ssh.rs`): the head unit chosen in the window
-  selects the method. NBT Evo uses the vehicle-gateway activation relay;
-  original NBT uses the network diagnostic-service race in
+  selects the method. NBT Evo first uses the vehicle-gateway activation relay.
+  If that does not open SSH, the desktop installer offers a second, separately
+  confirmed offline unlock (`ActivationMethod::EvoOffline`,
+  `core/src/evo_ssh.rs`): the L3 flash bootloader (`27 11`/`27 12`) writes a
+  no-signature WOODOO container to `/fs/sda0/opt/sys/etc/starter.cfg`. Use our
+  inetd-only variant, not Xayanix's full debug package: `OPT_DEBUG` stays
+  `STOP` and only `devc-pty` + `inetd` move to `ONOFF`, giving stock
+  sshd/telnetd with the root password and leaving qconn/srm/debug off. It is
+  persistent, supports NBT Evo 007.xxx only (not 001_05x), restarts the head
+  unit, and is not offered on the phone. Never write it without that separate
+  confirmation.
+  Original NBT uses the network diagnostic-service race in
   `core/src/original_ssh.rs` (CVE-2018-9322, `31 01 FD EE 34..38` on port
   6801) with the embedded BMW-signed SDARS job. It opens inetd/telnet/qconn as
   root until restart, writes nothing persistent, and may let the signed job

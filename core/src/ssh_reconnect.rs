@@ -3,7 +3,9 @@
 use super::{
     Command, Event, Found, SEARCH_AFTER_ACTIVATION, Settings, connect_tcp, find_elsewhere,
 };
-use std::{net::Ipv4Addr, sync::mpsc, time::Duration};
+use std::{net::Ipv4Addr, sync::mpsc, time::Duration, time::Instant};
+
+const EVO_RESTART_PATIENCE: Duration = Duration::from_secs(120);
 use tokio::sync::mpsc::UnboundedReceiver;
 
 pub(super) async fn after_activation(
@@ -71,6 +73,56 @@ pub(super) async fn after_activation(
         } else {
             "Activation did not complete and SSH did not become reachable."
         });
+    }
+    Ok(Found::Discovered(found))
+}
+
+/// Waits for the NBT Evo to restart after the offline starter.cfg flash: the
+/// write only takes effect after the reboot, which takes about a minute.
+pub(super) async fn after_evo_unlock(
+    settings: &Settings,
+    events: &mpsc::Sender<Event>,
+    commands: &mut UnboundedReceiver<Command>,
+    gateway: Ipv4Addr,
+    direct: bool,
+) -> Result<Found, &'static str> {
+    let _ = events.send(Event::Message("Waiting for the head unit to restart…"));
+    if direct {
+        let deadline = Instant::now() + EVO_RESTART_PATIENCE;
+        while Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let attempt = tokio::select! {
+                result = tokio::time::timeout(
+                    remaining.min(Duration::from_secs(5)),
+                    connect_tcp(&settings.host, settings.port),
+                ) => result,
+                _ = commands.recv() => return Err("Connection cancelled."),
+            };
+            if let Ok(Some(stream)) = attempt {
+                return Ok(Found::Direct(stream));
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {},
+                _ = commands.recv() => return Err("Connection cancelled."),
+            }
+        }
+    }
+    let patience = if direct {
+        Duration::ZERO
+    } else {
+        EVO_RESTART_PATIENCE
+    };
+    let found = tokio::select! {
+        (found, _) = find_elsewhere(settings, events, vec![gateway], patience) => found,
+        _ = commands.recv() => return Err("Connection cancelled."),
+    };
+    if found.is_empty() {
+        return Err(
+            "SSH did not become reachable after the offline unlock; wait a minute and press Connect.",
+        );
     }
     Ok(Found::Discovered(found))
 }

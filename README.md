@@ -50,7 +50,7 @@ NBT are trademarks of BMW AG; QNX is a trademark of BlackBerry Limited.
 ```mermaid
 flowchart LR
   A["Connect<br/>SSH to the head unit"] -->|refused or unreachable| B["Find the vehicle gateway<br/>(HSFZ discovery)"]
-  B --> C["Enable SSH, after the user agrees<br/>NBT Evo: activation relay<br/>original NBT: diagnostic-service unlock"]
+  B --> C["Enable SSH, after the user agrees<br/>NBT Evo: activation relay, offline flash fallback<br/>original NBT: diagnostic-service unlock"]
   C --> A
   A -->|uname -s = QNX| D["Install or Update"]
   D --> E["Upload the release's launcher<br/>to a private /tmp folder"]
@@ -80,7 +80,7 @@ The workspace has three crates:
 
 | Crate | Path | Contents |
 | --- | --- | --- |
-| `nbt-installer-core` | `core/` | Everything but the window: the SSH session with Install, Update and the test tools, gateway discovery, the activation relay, the head-unit search, and the release and test application a test kit embeds at build time (`core/build.rs`, `core/src/bundle.rs`). Feature `fetch` (`core/src/fetch.rs`, the desktop installer only): looking up and downloading the release from the online catalog. Every socket is opened through `core/src/net.rs`. |
+| `nbt-installer-core` | `core/` | Everything but the window: the SSH session with Install, Update and the test tools, gateway discovery, the activation relay, the offline NBT Evo flash unlock, the head-unit search, and the release and test application a test kit embeds at build time (`core/build.rs`, `core/src/bundle.rs`). Feature `fetch` (`core/src/fetch.rs`, the desktop installer only): looking up and downloading the release from the online catalog. Every socket is opened through `core/src/net.rs`. |
 | `nbt-manager-installer` | `.` | The egui window and the terminal launcher. |
 | `nbt-installer-mobile` (library `nbt_installer`) | `mobile/` | The core for the phone app through UniFFI: a transport `Session` with a `Listener`, `confirm_activation`, `execute` and `disconnect`; verified release handles and generic coding parsing. JS supplies the actions. |
 
@@ -396,6 +396,26 @@ unit chosen in the **Head unit** selector (for an original NBT, choose
      It sends diagnostic commands to the vehicle; it does not record vehicle
      messages.
   3. It connects again.
+  4. If the activation service cannot be reached or reports failure, and SSH
+     still does not answer, the installer offers an **Offline unlock** as a
+     separate confirmation. On approval (`core/src/evo_ssh.rs`, the same L3
+     bootloader/SWDL path as `Xayanix/nbt-evo-ssh-unlocker`) it enters the
+     head unit's flash bootloader through the gateway, authenticates with the
+     published L3 key (`27 11`/`27 12`) and writes a no-signature WOODOO file
+     copy to `/fs/sda0/opt/sys/etc/starter.cfg`, then restarts the head unit.
+     No pre-SSH offline method avoids touching `starter.cfg`; this uses our
+     inetd-only variant from the research notes instead of the full debug
+     package:
+     `OPT_DEBUG` stays `STOP`, while only `devc-pty` and `inetd` move into the
+     normal `ONOFF` package. Stock `/etc/inetd.conf` then starts sshd on 22 and
+     telnetd on 23 as root with the head unit's root password; `qconn`, `srm`
+     and the debug package stay off. It supports the NBT Evo **007.xxx**
+     family (`007_001_016` / `030` / `039` / `049` / `051`); **do not use it on
+     a 001_05x unit**. It is a persistent flash write (an interrupted write can
+     leave the unit unable to boot), so the window warns before it starts. A
+     stock `starter.cfg` revert is available in `core/src/evo_ssh.rs`
+     (`restore_stock`), not yet as a window action. The phone app still uses
+     the online-service path only.
 
 - **Original NBT** (`core/src/original_ssh.rs`): no online service is contacted.
   The original NBT's diagnostic service (`NbtDiagHuHighApp`) has a race between
@@ -420,9 +440,11 @@ unit chosen in the **Head unit** selector (for an original NBT, choose
   original NBT's final release (`NBT_O16255A`) still has this diagnostic path.
   The phone app still uses the online-service path only.
 
-When the online service fails, the installer says that it is known to work on
-NBT Evo only and that an original NBT must be selected as the head unit and
-connected again.
+When the online service fails on an NBT Evo, the installer offers the offline
+flash unlock above; declining it leaves SSH off. On the phone the offline
+unlock is not offered yet, and the installer says the online service is known
+to work on NBT Evo only and that an original NBT must be selected as the head
+unit and connected again.
 
 Service messages the installer does not know (tag 0x84 since 2026-11) are
 skipped; an error that follows names their tag and size, never their content.

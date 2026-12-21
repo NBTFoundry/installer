@@ -1,6 +1,8 @@
 # Files the crates embed (include_str!, include_bytes!) keep LF line endings on
 # every platform: the controller config validator rejects CR.
 core/assets/** text eol=lf
+# Binary SWDL containers must keep their exact CRLF bytes (hash-checked).
+core/assets/evo/*.container -text -diff -merge -eol
 *.pub text eol=lf
 *.nbtr binary
 

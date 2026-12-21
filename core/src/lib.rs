@@ -15,6 +15,7 @@ pub mod coding;
 pub mod coding_data;
 pub mod collect;
 pub mod discovery;
+pub mod evo_ssh;
 #[cfg(feature = "fetch")]
 pub mod fetch;
 pub mod net;

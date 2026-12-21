@@ -2237,6 +2237,8 @@ dependencies = [
  "futures-util",
  "if-addrs",
  "libc",
+ "md5",
+ "num-bigint",
  "rand 0.10.3",
  "rsa 0.9.10",
  "russh",

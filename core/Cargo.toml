@@ -16,6 +16,8 @@ name = "nbt_installer_core"
 if-addrs = { version = "0.15", features = ["link-local"] }
 rand = "0.10"
 futures-util = "0.3"
+md5 = "0.8"
+num-bigint = "0.5"
 russh = { version = "=0.65.1", default-features = false, features = ["ring", "rsa", "dsa"] }
 rsa = { version = "0.9", features = ["sha2"] }
 sha2 = { version = "0.10", features = ["oid"] }

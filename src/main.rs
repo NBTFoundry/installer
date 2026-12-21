@@ -1351,13 +1351,24 @@ impl eframe::App for App {
         });
         if let Some((host, hint, method, _)) = &self.activation_confirmation {
             let mut accept = None;
-            egui::Window::new("Enable SSH?")
+            let title = if *method == ssh::ActivationMethod::EvoOffline {
+                "Offline unlock?"
+            } else {
+                "Enable SSH?"
+            };
+            egui::Window::new(title)
                 .collapsible(false).resizable(false)
                 .show(ui.ctx(), |ui| {
-                    if *method == ssh::ActivationMethod::OriginalNbt {
-                        ui.label(format!("SSH did not answer at {host}. The installer can enable SSH on the original NBT through its diagnostic service."));
-                    } else {
-                        ui.label(format!("SSH did not answer at {host}; it is probably not enabled on the head unit yet."));
+                    match *method {
+                        ssh::ActivationMethod::OriginalNbt => {
+                            ui.label(format!("SSH did not answer at {host}. The installer can enable SSH on the original NBT through its diagnostic service."));
+                        }
+                        ssh::ActivationMethod::EvoOffline => {
+                            ui.label(format!("SSH did not answer at {host}, and the online activation service did not enable it. The installer can unlock the head unit offline by writing a modified starter.cfg to its flash memory and restarting it."));
+                        }
+                        ssh::ActivationMethod::Service => {
+                            ui.label(format!("SSH did not answer at {host}; it is probably not enabled on the head unit yet."));
+                        }
                     }
                     // The configured address cannot be reached from this
                     // computer: say what to check before the choice.
@@ -1366,15 +1377,27 @@ impl eframe::App for App {
                         ui.label(RichText::new(hint).strong());
                         ui.add_space(4.0);
                     }
-                    if *method == ssh::ActivationMethod::OriginalNbt {
-                        ui.label("Enabling it talks to the original NBT's diagnostic service on the car's network and runs a race in its signed diagnostic job to start SSH, telnet and qconn as root until the head unit restarts. It writes nothing to flash and contacts no online service.");
-                        ui.label("The signed diagnostic job it uses normally sets the head unit's SDARS transport mode to 0; if the race does not replace it in time, that setting may change.");
-                    } else {
-                        ui.label("Enabling it finds the car's gateway on the cable, sends it diagnostic commands and relays its answers to the same online service as the Bavarian SSH Client:");
-                        ui.monospace(activation::SERVER);
+                    match *method {
+                        ssh::ActivationMethod::OriginalNbt => {
+                            ui.label("Enabling it talks to the original NBT's diagnostic service on the car's network and runs a race in its signed diagnostic job to start SSH, telnet and qconn as root until the head unit restarts. It writes nothing to flash and contacts no online service.");
+                            ui.label("The signed diagnostic job it uses normally sets the head unit's SDARS transport mode to 0; if the race does not replace it in time, that setting may change.");
+                        }
+                        ssh::ActivationMethod::EvoOffline => {
+                            ui.label("It keeps the debug package stopped and moves only devc-pty and inetd into the normal boot package, so the head unit's stock SSH and telnet start with its root password (qconn stays off).");
+                            ui.label(RichText::new("For NBT Evo 007.xxx firmware only — do not use on 001_05x. The starter.cfg write is persistent; an interrupted write can leave the head unit unable to boot. Park the car with a charger connected and do not disconnect during the write. The head unit restarts afterwards.").strong());
+                        }
+                        ssh::ActivationMethod::Service => {
+                            ui.label("Enabling it finds the car's gateway on the cable, sends it diagnostic commands and relays its answers to the same online service as the Bavarian SSH Client:");
+                            ui.monospace(activation::SERVER);
+                            ui.label("If the online service cannot be reached, the installer can offer an offline unlock afterwards.");
+                        }
                     }
                     ui.horizontal(|ui| {
-                        if ui.button("Enable SSH").clicked() { accept = Some(true); }
+                        let button = match *method {
+                            ssh::ActivationMethod::EvoOffline => "Unlock offline",
+                            _ => "Enable SSH",
+                        };
+                        if ui.button(button).clicked() { accept = Some(true); }
                         if ui.button("Cancel").clicked() { accept = Some(false); }
                     });
                 });
@@ -2108,6 +2131,26 @@ mod tests {
             app.progress_text().1,
             "3.0 MB sent; waiting for the head unit…"
         );
+    }
+
+    #[test]
+    fn evo_offline_unlock_keeps_its_own_prompt_method() {
+        let mut app = App::default();
+        let (send, receive) = mpsc::channel();
+        app.receiver = Some(receive);
+        let (respond, _answer) = oneshot::channel::<bool>();
+        send.send(ssh::Event::ConfirmActivation {
+            host: "169.254.199.119:22".into(),
+            hint: None,
+            method: ssh::ActivationMethod::EvoOffline,
+            respond,
+        })
+        .unwrap();
+        app.poll();
+        assert!(matches!(
+            app.activation_confirmation.as_ref(),
+            Some((_, _, ssh::ActivationMethod::EvoOffline, _))
+        ));
     }
 
     #[test]
