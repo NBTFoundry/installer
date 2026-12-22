@@ -171,7 +171,7 @@ jobs:
 
           **Installing or modifying this software can brick your head unit.** Read the [disclaimer](https://github.com/NBTFoundry/installer/blob/main/DISCLAIMER.md) first.
           EOF
-          prerelease=()
-          [[ "$VERSION" == 0.* ]] && prerelease=(--prerelease)
+          # Every release is a beta (pre-release); stable is set by hand later.
+          prerelease=(--prerelease)
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "NBT Manager Installer $VERSION" \
             --notes-file notes.md "${prerelease[@]}" "${files[@]/#/dist/}" dist/SHA256SUMS
