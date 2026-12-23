@@ -83,7 +83,8 @@ pub enum Action {
     /// [`remount_read_only`] last where the unit has them (see `ssh.rs`).
     RemoveAll,
     /// Restarts the whole head unit (`System::restart`), as switching
-    /// the car off and on does; SSH switches off. Not an iDrive-only restart.
+    /// the car off and on does; SSH switches off, except on the EntryNav2.
+    /// Not an iDrive-only restart.
     RestartIdrive,
     /// Experimental: restarts only iDrive's program (HmiMain3D) through the
     /// process manager, keeping SSH up (docs/hmi-restart.md).
@@ -391,7 +392,7 @@ pub fn done(action: &Action, bytes: usize) -> String {
         Action::WriteConfig(_) => "controller.conf written. It applies the next time the manager opens.".into(),
         Action::RemoveConfig => "controller.conf removed; defaults apply from the next start.".into(),
         Action::RemoveAll => "NBT Manager and its iDrive plugin were removed. Switch the car off and on to unload the plugin.".into(),
-        Action::RestartIdrive => "The head unit is restarting (the whole system): the screen goes dark and SSH switches off.".into(),
+        Action::RestartIdrive => "The head unit is restarting (the whole system): the screen goes dark and the installer disconnects.".into(),
         Action::RestartHmiOnly => "iDrive restarted on its own; the installer stayed connected.".into(),
         Action::TryShim => "iDrive ran 20 s with the shim; it keeps it for the next starts.".into(),
         Action::Shim(true) => "Shim on: iDrive loads it at its next start and keeps it after 60 s of running.".into(),

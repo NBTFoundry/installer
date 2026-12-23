@@ -2397,7 +2397,8 @@ async fn run_bench_command(
         }
         return (true, bench::done(&action, 0));
     }
-    if output.exit != Some(0) {
+    // The EntryNav2 closes the channel at once, with no exit status: under way too.
+    if output.exit != Some(0) && !(restart && output.exit.is_none()) {
         return (
             false,
             format!(
@@ -3042,7 +3043,12 @@ async fn run<const ACTIONS: bool>(
                             link.session.disconnect(russh::Disconnect::ByApplication, "closed", "en"),
                         )
                         .await;
-                        return "Disconnected while iDrive restarts, which also switches SSH off. Once iDrive is back, press Connect: the installer offers to enable SSH again.";
+                        // SSH unlocked by its owner stays on.
+                        return if unit.is_some_and(|unit| unit.ssh_unlock.is_some()) {
+                            "Disconnected while iDrive restarts. Once iDrive is back, press Connect."
+                        } else {
+                            "Disconnected while iDrive restarts, which also switches SSH off. Once iDrive is back, press Connect: the installer offers to enable SSH again."
+                        };
                     }
                 }
                 Some(Command::Pair { method }) if !ACTIONS => {
@@ -5886,6 +5892,13 @@ done
                 _ => {}
             }
         }
+
+        // The channel closed with no exit status (the EntryNav2): under way as well.
+        let port = serve_target(8, None, None, Algorithm::Ed25519);
+        let (commands, receive) = connect_trusted(port);
+        let (ok, message, _) =
+            bench_result(&commands, &receive, bench::Action::RestartIdrive, None);
+        assert!(ok, "{message}");
 
         // The test machine has no OnOffDSICommander: the shell refuses at once.
         // The restart touches neither folder.

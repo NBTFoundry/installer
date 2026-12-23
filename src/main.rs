@@ -1453,7 +1453,7 @@ impl eframe::App for App {
                 ui.set_max_width(360.0);
                 ui.heading("Restart the head unit?");
                 ui.add_space(4.0);
-                ui.label("The whole head unit restarts, as when the car is switched off and on: the screen goes dark, SSH switches off and the installer disconnects. iDrive loads NBT Manager's new entry, and applies new coding, only after a restart; NBT Manager takes a new car screen setting when it starts again. Switching the car off and on does the same.");
+                ui.label("The whole head unit restarts, as when the car is switched off and on: the screen goes dark and the installer disconnects. iDrive loads NBT Manager's new entry, and applies new coding, only after a restart; NBT Manager takes a new car screen setting when it starts again. Switching the car off and on does the same.");
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui.button("Later").clicked() { restart = Some(false); }
