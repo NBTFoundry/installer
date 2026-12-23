@@ -460,8 +460,7 @@ unit chosen in the **Head unit** selector (for an NBT, choose
      explicit acknowledgement before **Unlock offline** becomes clickable.
      Before opening the gateway connection the installer re-checks the embedded
      container's SHA-256, target path and package layout (and refuses anything
-     else). A stock `starter.cfg` revert is available in `core/src/evo_ssh.rs`
-     (`restore_stock`), not yet as a window action. The phone app still uses
+     else). The phone app still uses
      the online-service path only.
 
 - **NBT** (`core/src/original_ssh.rs`): no online service is contacted.

@@ -38,10 +38,8 @@ use tokio::{
 
 pub const DIAG_PORT: u16 = 6801;
 const TARGET: &str = "/fs/sda0/opt/sys/etc/starter.cfg";
-const STOCK_SHA256: &str = "0444ff5623507dfe4294afa4b41105740ceb1ded6a464dded096f299506362e6";
 const INETD_SHA256: &str = "bc00ac0153513ac098cdee0cc15655328af0d64e770576a0bc27cb8d2ffc888b";
 
-const STOCK_CONTAINER: &[u8] = include_bytes!("../assets/evo/stock_starter.container");
 const INETD_CONTAINER: &[u8] = include_bytes!("../assets/evo/inetd_starter.container");
 
 const TESTER: u8 = 0xf4;
@@ -190,11 +188,7 @@ fn starter_xml(image: &[u8]) -> Option<&str> {
     std::str::from_utf8(&image[start..]).ok()
 }
 
-fn validate_container(
-    image: &[u8],
-    expected_sha256: &str,
-    expect_inetd_only: bool,
-) -> Result<(), String> {
+fn validate_container(image: &[u8], expected_sha256: &str) -> Result<(), String> {
     if sha256_hex(image) != expected_sha256 {
         return Err("embedded starter.cfg container checksum mismatch; refusing to write".into());
     }
@@ -217,15 +211,9 @@ fn validate_container(
     let has = |block: &str, process: &str| {
         block.contains(&format!("<HostsProcess>{process}</HostsProcess>"))
     };
-    if expect_inetd_only {
-        if has(debug, "91") || has(debug, "92") || !has(onoff, "91") || !has(onoff, "92") {
-            return Err(
-                "starter.cfg container is not the inetd-only variant; refusing to write".into(),
-            );
-        }
-    } else if !has(debug, "91") || !has(debug, "92") || has(onoff, "91") || has(onoff, "92") {
+    if has(debug, "91") || has(debug, "92") || !has(onoff, "91") || !has(onoff, "92") {
         return Err(
-            "stock starter.cfg container is not the stock layout; refusing to write".into(),
+            "starter.cfg container is not the inetd-only variant; refusing to write".into(),
         );
     }
     Ok(())
@@ -1008,22 +996,8 @@ async fn read_vin(client: &mut Client, events: &mpsc::Sender<Event>) -> Option<S
 /// `starter.cfg` container with the L3 flash bootloader, then restarting it.
 /// The write is persistent; the unit takes about a minute to come back.
 pub async fn enable_ssh(ip: Ipv4Addr, events: &mpsc::Sender<Event>) -> Result<(), String> {
-    validate_container(INETD_CONTAINER, INETD_SHA256, true)?;
+    validate_container(INETD_CONTAINER, INETD_SHA256)?;
     flash_at(ip, DIAG_PORT, INETD_CONTAINER, "SSH", events).await
-}
-
-/// Writes the byte-exact stock `starter.cfg` back, closing the inetd-only
-/// services on the next restart.
-pub async fn restore_stock(ip: Ipv4Addr, events: &mpsc::Sender<Event>) -> Result<(), String> {
-    validate_container(STOCK_CONTAINER, STOCK_SHA256, false)?;
-    flash_at(
-        ip,
-        DIAG_PORT,
-        STOCK_CONTAINER,
-        "stock configuration",
-        events,
-    )
-    .await
 }
 
 async fn flash_at(
@@ -1064,10 +1038,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn containers_are_the_expected_l3_live_direct_files() {
-        assert_eq!(sha256_hex(STOCK_CONTAINER), STOCK_SHA256);
+    fn container_is_the_expected_l3_live_direct_file() {
         assert_eq!(sha256_hex(INETD_CONTAINER), INETD_SHA256);
-        assert_eq!(container_target(STOCK_CONTAINER).as_deref(), Some(TARGET));
         assert_eq!(container_target(INETD_CONTAINER).as_deref(), Some(TARGET));
         let xml = starter_xml(INETD_CONTAINER).expect("inetd starter XML");
         let debug = package_block(xml, "OPT_DEBUG").expect("OPT_DEBUG");
@@ -1081,14 +1053,20 @@ mod tests {
     }
 
     #[test]
-    fn corrupted_or_wrong_role_containers_are_refused() {
-        assert!(validate_container(INETD_CONTAINER, INETD_SHA256, true).is_ok());
-        assert!(validate_container(STOCK_CONTAINER, STOCK_SHA256, false).is_ok());
-        assert!(validate_container(INETD_CONTAINER, INETD_SHA256, false).is_err());
-        assert!(validate_container(STOCK_CONTAINER, STOCK_SHA256, true).is_err());
+    fn corrupted_or_wrong_layout_containers_are_refused() {
+        assert!(validate_container(INETD_CONTAINER, INETD_SHA256).is_ok());
         let mut corrupted = INETD_CONTAINER.to_vec();
         corrupted[100] ^= 1;
-        assert!(validate_container(&corrupted, INETD_SHA256, true).is_err());
+        assert!(validate_container(&corrupted, INETD_SHA256).is_err());
+        // Another layout is refused whatever its checksum: here inetd is not in the boot package.
+        let process = b"<HostsProcess>92<";
+        let mut other = INETD_CONTAINER.to_vec();
+        let at = other
+            .windows(process.len())
+            .position(|w| w == process)
+            .expect("inetd in ONOFF");
+        other[at + process.len() - 2] = b'3';
+        assert!(validate_container(&other, &sha256_hex(&other)).is_err());
     }
 
     #[test]
