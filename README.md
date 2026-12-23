@@ -20,13 +20,13 @@
        alt="The installer's window: connection settings, Connect, Install and Update, test tools and the log">
 </p>
 
-Installs, updates and removes NBT Manager on a BMW NBT EVO (iDrive 6) or
-NBT head unit over SSH, from a computer on the car's ENET cable or a Wi-Fi ENET adapter. A Rust
+Installs, updates and removes NBT Manager on a BMW NBT EVO (iDrive 6), NBT or
+EntryNav2 head unit over SSH, from a computer on the car's ENET cable or a Wi-Fi ENET adapter. A Rust
 desktop application (egui) and the installer core it shares with the NBT Manager
 phone app.
 
-**Supported head units:** BMW NBT EVO (iDrive 6); the NBT (x86) in a
-first beta.
+**Supported head units:** BMW NBT EVO (iDrive 6); the NBT (x86) and the
+EntryNav2 (Linux) in a first beta each.
 
 Part of [NBTFoundry](https://github.com/NBTFoundry):
 [manager](https://github.com/NBTFoundry/manager) (what it installs) ·
@@ -101,6 +101,18 @@ NBT_TEST_LAUNCHER_HOST="$(realpath ../manager/build/launcher-host)" \
 It installs into an empty manager root, then updates to a second release staged
 and applied by the uploaded launcher, with a temporary signing key.
 
+**On a head unit or the simulator**
+([NBTFoundry/simulator](https://github.com/NBTFoundry/simulator)), the same
+session with real commands (`core/src/ssh_unit_tests.rs`; steps `install`,
+`update`, `collect`, `log-on`, `system-log`, `remove`, `restart`):
+
+```sh
+NBT_TEST_UNIT=linux3.12-armv7hf NBT_TEST_UNIT_PORT=<port> NBT_TEST_UNIT_PASSWORD=<password> \
+NBT_TEST_UNIT_RELEASE=<release.nbtr> NBT_TEST_UNIT_KEY=<public.pem> \
+NBT_TEST_UNIT_STEPS=install,collect,remove \
+  cargo test --locked -p nbt-installer-core actions_on_a_head_unit -- --ignored --nocapture
+```
+
 **README screenshot.** `tools/capture_window.sh` builds the installer with the
 test release fixture bundled (into `target/capture`) and renders
 `docs/assets/installer.png` under Xvfb (needs Xvfb, xwd and ImageMagick).
@@ -142,8 +154,9 @@ download runs.
   next start.
 - **Head unit** (NBT EVO by default, kept for the next start) chooses whose
   releases are downloaded: NBT EVO's `nbt-manager-<version>.nbtr` (catalog
-  `apps`) or the NBT's `nbt-manager-<version>-x86.nbtr` (catalog
-  `platforms["qnx6.5-x86"].apps`). Connect switches to the unit it finds. Each
+  `apps`), the NBT's `nbt-manager-<version>-x86.nbtr` (catalog
+  `platforms["qnx6.5-x86"].apps`) or the EntryNav2's
+  `nbt-manager-<version>-entrynav2.nbtr` (`platforms["linux3.12-armv7hf"].apps`). Connect switches to the unit it finds. Each
   unit keeps its own download and version choice. A release for another unit
   is never sent.
 - **Beta releases** (on by default) includes pre-releases. Unticked: the
@@ -173,9 +186,12 @@ Install takes five steps on NBT EVO, the same every time:
    partition is read-only again after the next reboot either way.
 
 On the NBT the plugin folder (`/var/opt/hmi/data/rw/Plugins`) is
-always writable: steps 1 and 5 are left out.
+always writable: steps 1 and 5 are left out. On the EntryNav2 the folder is on
+the root file system: `mount -o remount,rw /`, then `mount -o remount,ro /`.
+After a removal, or an update that replaced the plugin, iDrive still holds the
+old plugin: Linux then refuses the read-only step until the head unit restarts.
 
-Update takes six on NBT EVO (four on the NBT): the same remount, upload and clean-up around two runs of the
+Update takes six on NBT EVO and the EntryNav2 (four on the NBT): the same remount, upload and clean-up around two runs of the
 uploaded launcher, `--stage-update <bytes> <sha256>` (the release on stdin,
 expects `PENDING`) and `--refresh-setup` (replaces the installed launcher and the
 iDrive plugin; `REFRESHED` or `REFRESHED plugin`). The installed launcher is never
@@ -242,6 +258,28 @@ Connect (`--display-status`) and kept in Collect everything. **Turn off**
 applies at the manager's next start: the installer offers to restart the head
 unit (`core/src/screen.rs`).
 
+<a id="entrynav2"></a>
+
+## EntryNav2
+
+A first beta. The EntryNav2 runs Linux; `uname -s` and the host name tell it
+from the QNX units, `/etc/version` gives its software. Its profile:
+
+| | EntryNav2 |
+| --- | --- |
+| Release | `platform=linux3.12-armv7hf` |
+| Plugin folder | `/opt/hmi/data/ro/Plugins`, on `/`, remounted writable |
+| Files and data | `/var/local/data/nbt-files`, `/var/local/data/nbt-manager` |
+| System log, restart | `journalctl`, `systemctl` |
+
+- **SSH must already be unlocked.** The installer cannot do it and offers no
+  Enable SSH: the unlock is a paid service tied to the car's VIN. Enter the
+  root password that came with it; none is built in.
+- **Coding** is not read: `REMOTE_HMI`, `A4A` and `A4A_REMOTE_APPS` must be
+  `aktiv` for App Manager to show in iDrive.
+- Pairing without the car screen, the capture shim and the car screen setting
+  do not apply.
+
 ## Coding for apps
 
 iDrive loads the plugin only on a head unit coded for apps: HU_NBT
@@ -273,9 +311,9 @@ BimmerCode (expert mode) or E-Sys, then restart the head unit.
   the phone alike. It runs while writes are off. The phone shows it with a
   core that sends `dismissible` in its `coding` event (`codingChecked` tool).
 
-**On the NBT** the coding is not read (no NBT EVO coding shell).
+**On the NBT and the EntryNav2** the coding is not read (no NBT EVO coding shell).
 Unless the installed launcher's `--plugin-status` says `loaded`, Connect gives
-the hint: HU_NBT `A4A_REMOTE_APPS` or `REMOTE_HMI` set to `aktiv`, or
+the hint; for the NBT: HU_NBT `A4A_REMOTE_APPS` or `REMOTE_HMI` set to `aktiv`, or
 `TERMINAL_UI` coded.
 
 The write path (backup of the values found, `setc` from `nicht_aktiv` to
@@ -294,7 +332,8 @@ when a car run proves a write that survives a restart (manager
   `/dev/shmem`, and on the NBT the car screen setting. A section that fails or times out is noted and the others still
   run (`core/src/collect.rs`). Read a report before sharing it: the system log can
   hold phone names and Bluetooth or Wi-Fi addresses, and `pidin arg` the head
-  unit's MAC address.
+  unit's MAC address. On the EntryNav2 the commands are Linux's (`journalctl`,
+  `ps`, `systemctl`).
 - **Debug log:** switch it on (creates `manager/debug.log`), save it, or switch
   it off and delete it.
 - **System log:** runs `sloginfo` on the head unit and saves it as
@@ -345,7 +384,8 @@ no `rmdir`; a test keeps both out.
 
 The default address (`169.254.199.119`), port, user and root password are the
 head unit's published defaults, built in (`core/src/lib.rs`); the password field
-is plain text so it can be read and corrected. Passwords are never logged. Every
+is plain text so it can be read and corrected. For the EntryNav2 the password
+is empty until you enter yours. Passwords are never logged. Every
 SSH host key is accepted without a prompt: the installer only talks to a head
 unit on the car's own network, and a reflash changes the key. The key's SHA-256
 fingerprint is logged.
@@ -388,7 +428,7 @@ a failure shows what led there. While ticked, the log is also written to
 When the SSH connection cannot be opened (refused, unreachable or timed out), the
 installer asks whether to enable SSH. Which method it offers depends on the head
 unit chosen in the **Head unit** selector (for an NBT, choose
-**NBT** before Connect):
+**NBT** before Connect; the EntryNav2 has [none](#entrynav2)):
 
 - **NBT EVO**:
   1. It finds the vehicle gateway by HSFZ discovery (UDP 6811 broadcast). The

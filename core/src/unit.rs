@@ -8,10 +8,44 @@
 //! it; nothing else names a unit.
 //!
 //! After Connect the installer reads the unit once (read-only): its processor
-//! (`uname -p`), its software build (`/opt/sys/etc/nbt_version.txt`, the
+//! (`uname -p`, on the EntryNav2 `linux-` and `uname -m`), its software build
+//! (`/opt/sys/etc/nbt_version.txt`, `/etc/version` on the EntryNav2, the
 //! manager's `docs/head-unit-builds.md`) as a cross-check, and whether it has
 //! Wi-Fi Direct (`wifidir_app`), the link the phone app joins: units of the
 //! early Evo software family have none.
+
+/// A system's own tools: commands every unit runs, as each system has them.
+#[derive(Debug, PartialEq, Eq)]
+pub struct System {
+    /// Remounts the partition named after it writable, and read-only again.
+    pub writable: &'static str,
+    pub read_only: &'static str,
+    /// Restarts the whole head unit.
+    pub restart: &'static str,
+    /// Prints the system log.
+    pub log: &'static str,
+    pub processes: &'static str,
+    /// What the system says of the programs it starts.
+    pub services: &'static str,
+}
+
+static QNX: System = System {
+    writable: "mount -uw",
+    read_only: "mount -ur",
+    restart: "OnOffDSICommander appreset",
+    log: "sloginfo",
+    processes: "pidin arg",
+    services: "cat /dev/starter/status/overview",
+};
+
+static LINUX: System = System {
+    writable: "mount -o remount,rw",
+    read_only: "sync; mount -o remount,ro",
+    restart: "systemctl reboot",
+    log: "journalctl --boot --no-pager; dmesg",
+    processes: "ps",
+    services: "systemctl --no-pager list-units",
+};
 
 /// What differs between the head units, one entry each.
 #[derive(Debug, PartialEq, Eq)]
@@ -31,10 +65,24 @@ pub struct Profile {
     /// iDrive's other plugin folder, where other tools install theirs.
     pub other_plugins: &'static str,
     /// Mounted read-only at boot and remounted writable around a plugin
-    /// write (`mount -uw`); `None`: always writable.
+    /// write (`System::writable`); `None`: always writable.
     pub partition: Option<&'static str>,
+    pub system: &'static System,
+    /// The folder mounted at `/var/opt/nbt-manager` while iDrive runs, on a
+    /// unit whose data partition is elsewhere.
+    pub data: Option<&'static str>,
+    /// Applications' files, which NBT Manager keeps apart from its own.
+    pub files: &'static str,
     /// The capture shim (iDrive's `starter.cfg`) exists on this unit.
     pub capture: bool,
+    /// The car screen may not be used: its display test and switch, and
+    /// pairing a phone from the installer.
+    pub screen_switch: bool,
+    /// Where the head unit answers on the ENET cable.
+    pub address: &'static str,
+    /// SSH has to be unlocked before, not by the installer: what the owner
+    /// needs, said before a release is downloaded or sent.
+    pub ssh_unlock: Option<&'static str>,
     /// Before `.nbtr` in its release files' names (`nbt-manager-0.49.0-x86.nbtr`),
     /// and after the installer's own files for it; empty for NBT EVO.
     pub tag: &'static str,
@@ -56,6 +104,9 @@ impl Profile {
     }
 }
 
+/// Where the ENET cable's addressing puts the NBT EVO.
+pub const ADDRESS: &str = "169.254.199.119";
+
 /// BMW NBT EVO (iDrive 6), ARMv7: the plugin partition is read-only at boot.
 pub static EVO: Profile = Profile {
     name: "NBT EVO",
@@ -66,7 +117,13 @@ pub static EVO: Profile = Profile {
     hmi_root: "/opt/hmi/ID5/data/ro",
     other_plugins: "/var/opt/hmi/data/ID5/Plugins",
     partition: Some("/net/hu-omap/fs/sda0"),
+    system: &QNX,
+    data: None,
+    files: "/mnt/share/nbt-manager",
     capture: true,
+    screen_switch: false,
+    address: ADDRESS,
+    ssh_unlock: None,
     tag: "",
 };
 
@@ -81,12 +138,44 @@ pub static ORIGINAL_NBT: Profile = Profile {
     hmi_root: "/var/opt/hmi/data/rw",
     other_plugins: "/opt/hmi/data/ro/Plugins",
     partition: None,
+    system: &QNX,
+    data: None,
+    files: "/mnt/share/nbt-manager",
     capture: false,
+    screen_switch: true,
+    address: ADDRESS,
+    ssh_unlock: None,
     tag: "-x86",
 };
 
+/// The EntryNav2 (HU_ENTRYNAV2), ARMv7 with Linux: its system partition, `/`,
+/// is read-only and holds the plugin alone (manager `docs/entrynav2.md`).
+pub static ENTRYNAV2: Profile = Profile {
+    name: "EntryNav2",
+    platform: "linux3.12-armv7hf",
+    elf_machine: 40,
+    processor: "linux-armv7l",
+    build_prefix: "",
+    hmi_root: "/opt/hmi/data/ro",
+    other_plugins: "/var/opt/hmi/data/rw/Plugins",
+    partition: Some("/"),
+    system: &LINUX,
+    data: Some("/var/local/data/nbt-manager"),
+    files: "/var/local/data/nbt-files",
+    capture: false,
+    screen_switch: false,
+    address: "169.254.1.0",
+    ssh_unlock: Some(
+        "The EntryNav2 needs its SSH unlocked first, which this installer cannot do: a paid code \
+         made for the car (about 21 euros, from a third party) opens it, once. Without it NBT \
+         Manager cannot be installed. Enter the password that comes with it under Connection \
+         settings. What to know: https://nbtfoundry.github.io/compatibility.html#entrynav2",
+    ),
+    tag: "-entrynav2",
+};
+
 /// Every unit, NBT EVO first.
-pub static PROFILES: [&Profile; 2] = [&EVO, &ORIGINAL_NBT];
+pub static PROFILES: [&Profile; 3] = [&EVO, &ORIGINAL_NBT, &ENTRYNAV2];
 
 /// The unit whose releases carry `platform=`.
 pub fn by_platform(platform: &str) -> Option<&'static Profile> {
@@ -105,7 +194,7 @@ pub fn by_file_name(name: &str) -> &'static Profile {
 }
 
 /// Read-only; the last line acknowledges the whole command.
-pub const COMMAND: &str = "uname -p; if test -r /opt/sys/etc/nbt_version.txt; then cat /opt/sys/etc/nbt_version.txt; echo; fi; if test -e /opt/conn/bin/wifidir_app; then echo wifi-direct; fi; echo nbt-unit-end";
+pub const COMMAND: &str = "if test $(uname -s) = Linux; then echo linux-$(uname -m); if test -r /etc/version; then cat /etc/version; echo; fi; else uname -p; fi; if test -r /opt/sys/etc/nbt_version.txt; then cat /opt/sys/etc/nbt_version.txt; echo; fi; if test -e /opt/conn/bin/wifidir_app; then echo wifi-direct; fi; echo nbt-unit-end";
 /// The most output [`COMMAND`] gives on a real unit, with room to spare.
 pub const MAX_OUTPUT: usize = 256;
 const BUILD_MAX: usize = 47;
@@ -114,9 +203,9 @@ const WIFI_DIRECT: &str = "wifi-direct";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unit {
-    /// `uname -p`: `armle` on an NBT EVO, `x86` on an NBT.
+    /// `armle` on an NBT EVO, `x86` on an NBT, `linux-armv7l` on an EntryNav2.
     pub processor: String,
-    /// The build (`NBTevo_Y21432J`), when the file was there and well formed.
+    /// The build (`NBTevo_Y21432J`, `202306092158`), when the file was there and well formed.
     pub build: Option<String>,
     /// Wi-Fi Direct's program is there.
     pub wifi_direct: bool,
@@ -133,6 +222,7 @@ impl Unit {
         let other = self.build.as_deref().is_some_and(|build| {
             PROFILES.into_iter().any(|other| {
                 other != unit
+                    && !other.build_prefix.is_empty()
                     && build.starts_with(other.build_prefix)
                     && !build.starts_with(unit.build_prefix)
             })
@@ -235,6 +325,12 @@ mod tests {
         // A Linux desktop (tests) or anything else is no head unit we know.
         assert_eq!(parse(b"x86_64\nnbt-unit-end\n").unwrap().profile(), None);
         assert_eq!(parse(b"unknown\nnbt-unit-end\n").unwrap().profile(), None);
+        // The EntryNav2: Linux on its processor.
+        let entry = parse(b"linux-armv7l\n202306092158\n\nnbt-unit-end\n").unwrap();
+        assert_eq!(entry.profile(), Some(&ENTRYNAV2));
+        assert_eq!(entry.describe(), "software 202306092158");
+        assert_eq!(unit("linux-x86_64", None).profile(), None);
+        assert_eq!(unit("armle", Some("202306092158")).profile(), Some(&EVO));
         // Lines after the build in the version file are ignored.
         let more = parse(b"armle\nNBTevo_Y21432J\r\nmore\n\nwifi-direct\nnbt-unit-end\n").unwrap();
         assert!(more.wifi_direct && more.build.as_deref() == Some("NBTevo_Y21432J"));
@@ -260,7 +356,9 @@ mod tests {
     fn profiles_follow_the_manager() {
         assert_eq!(by_platform("qnx6.5-armv7le"), Some(&EVO));
         assert_eq!(by_platform("qnx6.5-x86"), Some(&ORIGINAL_NBT));
+        assert_eq!(by_platform("linux3.12-armv7hf"), Some(&ENTRYNAV2));
         assert_eq!(by_platform("qnx6.6-armv7le"), None);
+        assert_eq!(ENTRYNAV2.plugins(), "/opt/hmi/data/ro/Plugins");
         assert_eq!(EVO.plugins(), "/opt/hmi/ID5/data/ro/Plugins");
         assert_eq!(ORIGINAL_NBT.plugins(), "/var/opt/hmi/data/rw/Plugins");
         assert_eq!(ORIGINAL_NBT.title(), "NBT");
@@ -269,6 +367,7 @@ mod tests {
             ("nbt-manager-0.49.0-beta.nbtr", &EVO),
             ("nbt-manager-0.49.0-x86.nbtr", &ORIGINAL_NBT),
             ("nbt-manager-0.49.0-x86-beta.nbtr", &ORIGINAL_NBT),
+            ("nbt-manager-0.54.0-entrynav2-beta.nbtr", &ENTRYNAV2),
         ] {
             assert_eq!(by_file_name(name), unit, "{name}");
         }

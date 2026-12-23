@@ -380,26 +380,30 @@ test('new coding backup must read back the values found before writing', async (
 });
 
 // The units as core/src/unit.rs has them: platform, iDrive's folder, its other plugin folder, the
-// partition remounted around a plugin write, the capture shim.
+// partition remounted around a plugin write, its system's tools, the manager's data and files folders,
+// the capture shim, the car screen's switch.
 function rustUnits() {
   const text = readFileSync(new URL('../core/src/unit.rs', import.meta.url), 'utf8');
-  const units = {};
-  for (const [, body] of text.matchAll(/pub static [A-Z_]+: Profile = Profile \{([\s\S]*?)\n\};/g)) {
+  const units = {}, systems = {};
+  for (const [, name, body] of text.matchAll(/static (QNX|LINUX): System = System \{([\s\S]*?)\n\};/g)) {
+    systems[name] = Object.fromEntries([...body.matchAll(/(\w+): "([^"]*)"/g)].map(m => [m[1], m[2]]));
+  }
+  for (const [, body] of text.matchAll(/pub static [A-Z0-9_]+: Profile = Profile \{([\s\S]*?)\n\};/g)) {
     const field = name => body.match(new RegExp(`\\b${name}: ([^,]+),`))[1].trim();
     const string = name => JSON.parse(field(name));
-    const partition = field('partition');
+    const optional = name => { const value = field(name); return value === 'None' ? null : JSON.parse(value.match(/^Some\((.*)\)$/)[1]); };
     units[string('platform')] = { hmi: string('hmi_root'), otherPlugins: string('other_plugins'),
-      partition: partition === 'None' ? null : JSON.parse(partition.match(/^Some\((.*)\)$/)[1]),
-      capture: field('capture') === 'true', name: string('name') };
+      partition: optional('partition'), data: optional('data'), files: string('files'), system: systems[field('system').slice(1)],
+      capture: field('capture') === 'true', screenSwitch: field('screen_switch') === 'true', name: string('name') };
   }
   return units;
 }
-const X86 = 'qnx6.5-x86';
+const X86 = 'qnx6.5-x86', ENTRYNAV2 = 'linux3.12-armv7hf';
 const original = answer => command => command.includes('--plugin-status') ? 'loaded\n' : answer(command);
 test('the core lists the units core/src/unit.rs knows, with the same folders', async () => {
   const units = rustUnits();
   assert.deepEqual(fixture().program.platforms, Object.keys(units));
-  assert.deepEqual(Object.keys(units), ['qnx6.5-armv7le', X86]);
+  assert.deepEqual(Object.keys(units), ['qnx6.5-armv7le', X86, ENTRYNAV2]);
   for (const [platform, unit] of Object.entries(units)) {
     const f = fixture(c => c.includes('--plugin-status') ? 'loaded\n' : c.includes('sysetshellevo') ? coding('AKTIV') : c.includes('echo REMOVED') ? 'REMOVED\n' : c.includes('===END') ? '===END\n' : 'OK\n');
     await f.actions.connected(platform);
@@ -407,9 +411,11 @@ test('the core lists the units core/src/unit.rs knows, with the same folders', a
     assert.equal(f.events.at(-1).ok, true, platform);
     const commands = f.calls.map(c => c.command).filter(Boolean);
     const removal = commands.find(c => c.includes('echo REMOVED'));
-    assert(removal.startsWith(unit.capture ? '(test ! -e ' + unit.hmi + '/NbtCapture' : 'rm -rf ' + unit.hmi + '/Plugins/NbtManager '), removal);
-    assert.equal(commands.includes(`mount -uw ${unit.partition} && echo OK`), unit.partition !== null, platform);
-    assert.equal(commands.includes(`mount -ur ${unit.partition} && echo OK`), unit.partition !== null, platform);
+    assert(removal.startsWith(unit.capture ? '(test ! -e ' + unit.hmi + '/NbtCapture'
+      : (unit.data ? 'umount -l /var/opt/nbt-manager 2>/dev/null; ' : '') + 'rm -rf ' + unit.hmi + '/Plugins/NbtManager '), removal);
+    for (const folder of [unit.files, unit.data].filter(Boolean)) assert(removal.includes(`test ! -e ${folder} `), folder);
+    assert.equal(commands.includes(`${unit.system.writable} ${unit.partition} && echo OK`), unit.partition !== null, platform);
+    assert.equal(commands.includes(`${unit.system.read_only} ${unit.partition} && echo OK`), unit.partition !== null, platform);
     if (!unit.partition) assert(!commands.some(c => c.startsWith('mount ')), platform);
     // Collect everything lists the other plugin folder and the shim where there is one.
     await f.actions.tool('collectAll', null);
@@ -417,6 +423,8 @@ test('the core lists the units core/src/unit.rs knows, with the same folders', a
     const collected = f.calls.map(c => c.command).filter(Boolean);
     assert(collected.some(c => c.includes(`if test -d ${unit.otherPlugins}; then`)), platform);
     assert.equal(collected.some(c => c.includes('shim-state')), unit.capture, platform);
+    assert.equal(collected.some(c => c.includes('--display-status')), unit.screenSwitch, platform);
+    for (const tool of ['log', 'processes', 'services']) assert(collected.includes(unit.system[tool]), `${platform} ${tool}`);
     assert.equal(report.kind, 'collection');
   }
 });

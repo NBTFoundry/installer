@@ -265,6 +265,9 @@ impl App {
             "Install and Update send NBT Manager for the {} from now on.",
             unit.name
         ));
+        if let Some(needs) = unit.ssh_unlock {
+            self.log(needs);
+        }
         self.set_unit(unit);
         self.bundle = None;
         self.beta = false;
@@ -276,6 +279,17 @@ impl App {
 
     /// The unit chosen, kept for the next start with its own version choice.
     fn set_unit(&mut self, unit: &'static unit::Profile) {
+        // What was prefilled for the other unit; anything typed stays.
+        if self.receiver.is_none() {
+            if self.host == self.unit.address {
+                self.host = unit.address.into();
+            }
+            if unit.ssh_unlock.is_some() && *self.password == DEFAULT_PASSWORD {
+                self.password.clear();
+            } else if unit.ssh_unlock.is_none() && self.password.is_empty() {
+                *self.password = DEFAULT_PASSWORD.into();
+            }
+        }
         self.unit = unit;
         self.keep(
             UNIT,
@@ -691,7 +705,7 @@ impl App {
             || self.user.is_empty()
             || self.user.len() > 128
             || self.user.chars().any(char::is_control)
-            || self.password.is_empty()
+            || (self.password.is_empty() && self.unit.ssh_unlock.is_none())
             || self.password.len() > 1024
         {
             self.log("Enter a valid host, port, username and password.");
@@ -917,7 +931,8 @@ impl eframe::App for App {
                     // published default, not a personal secret, and masking it
                     // stopped it being read back, copied or corrected.
                     ui.label("Password");
-                    ui.text_edit_singleline(&mut *self.password);
+                    let given = if self.unit.ssh_unlock.is_some() { "comes with the SSH unlock" } else { "" };
+                    ui.add(egui::TextEdit::singleline(&mut *self.password).hint_text(given));
                     ui.end_row();
                     ui.label("Gateway");
                     ui.add(egui::TextEdit::singleline(&mut self.gateway).hint_text("searched on the cable"))
@@ -998,6 +1013,12 @@ impl eframe::App for App {
                     ui.spinner();
                 }
             });
+            // What this unit needs first, before anything is downloaded or sent.
+            if let Some(needs) = self.unit.ssh_unlock
+                && self.car.is_none()
+            {
+                ui.label(RichText::new(needs).color(ui.visuals().warn_fg_color));
+            }
             ui.horizontal_wrapped(|ui| {
                 let idle = bundle::takes_files() && self.fetching.is_none() && !self.updating;
                 let mut chosen = self.unit;
@@ -1224,7 +1245,7 @@ impl eframe::App for App {
                     ui.horizontal_wrapped(|ui| {
                         if ui
                             .button("Restart the head unit…")
-                            .on_hover_text("Restarts the whole head unit (OnOffDSICommander appreset), as switching the car off and on. Asks first.")
+                            .on_hover_text("Restarts the whole head unit, as switching the car off and on. Asks first.")
                             .clicked()
                         {
                             self.restart_prompt = true;
@@ -1973,6 +1994,21 @@ mod tests {
         let again = App::started(Some(folder.clone()), Some(folder.join("none")));
         assert_eq!(again.unit, &unit::ORIGINAL_NBT);
         assert_eq!(again.version.as_deref(), Some("0.49.0"));
+        // The EntryNav2: its own address and no prefilled password; what was typed stays.
+        app.select_unit(&unit::ENTRYNAV2);
+        app.fetching = None;
+        assert_eq!(
+            (app.host.as_str(), app.password.as_str()),
+            ("169.254.1.0", "")
+        );
+        assert!(app.log_text().contains("needs its SSH unlocked first"));
+        *app.password = "typed".into();
+        app.select_unit(&unit::ORIGINAL_NBT);
+        app.fetching = None;
+        assert_eq!(
+            (app.host.as_str(), app.password.as_str()),
+            (DEFAULT_HOST, "typed")
+        );
         // Connected to an NBT EVO: its releases again, and its version choice.
         let (send, receive) = mpsc::channel();
         app.receiver = Some(receive);

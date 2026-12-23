@@ -19,24 +19,21 @@ use crate::unit::Profile;
 
 pub const VAR_OPT: &str = "/var/opt";
 pub const ROOT: &str = "/var/opt/nbt-manager";
-/// Applications' files (games, media) on the head unit's hard disk, which
-/// NBT Manager keeps apart from ROOT (manager docs/files-bridge.md).
-pub const FILES_ROOT: &str = "/mnt/share/nbt-manager";
 /// Makes the iDrive plugin folder writable where it is mounted read-only at
-/// boot (NBT EVO), run on the processor SSH lands on: QNX 6.5 `mount -u`
-/// (remount) with `-w` (read/write). Install and removal run it first, every
+/// boot (NBT EVO, EntryNav2), run on the processor SSH lands on: QNX 6.5
+/// `mount -u` (remount) with `-w` (read/write), Linux's `mount -o remount,rw`. Install and removal run it first, every
 /// time; remounting an already writable partition changes nothing. `None`: the
 /// unit's plugin folder is always writable.
 pub fn remount(unit: &Profile) -> Option<String> {
     unit.partition
-        .map(|partition| format!("mount -uw {partition} && echo OK"))
+        .map(|partition| format!("{} {partition} && echo OK", unit.system.writable))
 }
 
 /// Puts the partition back to read-only, as it is after boot: install and
-/// removal run it last, whether they succeeded or not (`mount -ur`).
+/// removal run it last, whether they succeeded or not.
 pub fn remount_read_only(unit: &Profile) -> Option<String> {
     unit.partition
-        .map(|partition| format!("mount -ur {partition} && echo OK"))
+        .map(|partition| format!("{} {partition} && echo OK", unit.system.read_only))
 }
 
 /// Tightens an overly permissive root-owned Plugins directory (left `0777` by
@@ -85,7 +82,7 @@ pub enum Action {
     /// Removes the manager and its plugin; [`remount`] runs first and
     /// [`remount_read_only`] last where the unit has them (see `ssh.rs`).
     RemoveAll,
-    /// Restarts the whole head unit (`OnOffDSICommander appreset`), as switching
+    /// Restarts the whole head unit (`System::restart`), as switching
     /// the car off and on does; SSH switches off. Not an iDrive-only restart.
     RestartIdrive,
     /// Experimental: restarts only iDrive's program (HmiMain3D) through the
@@ -197,7 +194,7 @@ pub fn command(action: &Action, unit: &Profile) -> Option<String> {
         Action::FetchLog => format!(
             "test -f {manager}/debug.log || test -f {manager}/debug.log.1 || exit 4; cat {manager}/debug.log.1 {manager}/debug.log 2>/dev/null; exit 0"
         ),
-        Action::FetchSystemLog => "sloginfo".into(),
+        Action::FetchSystemLog => unit.system.log.into(),
         Action::WriteConfig(_) => format!(
             "umask 077; test -d {manager} || exit 3; rm -f {manager}/controller.conf; test ! -e {manager}/controller.conf && cat > {manager}/controller.conf && chmod 600 {manager}/controller.conf && echo OK"
         ),
@@ -208,10 +205,20 @@ pub fn command(action: &Action, unit: &Profile) -> Option<String> {
         // Only a launcher that installed the capture shim is asked to remove it: an
         // older one rejects --remove-capture (exit 2), which would block the removal.
         // With the shim present but no launcher, nothing is removed (starter.cfg
-        // still names the shim).
+        // still names the shim). The EntryNav2's ROOT is a mount of its data
+        // folder: released first, though the running manager still uses it.
         Action::RemoveAll => {
+            let files = unit.files;
+            let (release, data, gone) = match unit.data {
+                Some(data) => (
+                    format!("umount -l {ROOT} 2>/dev/null; "),
+                    format!(" {data}"),
+                    format!(" && test ! -e {data}"),
+                ),
+                None => Default::default(),
+            };
             let removed = format!(
-                "rm -rf {plugins}/NbtManager {plugins}/.NbtManager.setup {ROOT} {FILES_ROOT}; test ! -e {ROOT} && test ! -e {FILES_ROOT} && test ! -e {plugins}/NbtManager && test ! -e {plugins}/.NbtManager.setup"
+                "{release}rm -rf {plugins}/NbtManager {plugins}/.NbtManager.setup {ROOT} {files}{data}; test ! -e {ROOT} && test ! -e {files}{gone} && test ! -e {plugins}/NbtManager && test ! -e {plugins}/.NbtManager.setup"
             );
             match capture(unit) {
                 Some(capture) => format!(
@@ -220,7 +227,7 @@ pub fn command(action: &Action, unit: &Profile) -> Option<String> {
                 None => format!("{removed} && echo REMOVED"),
             }
         }
-        Action::RestartIdrive => "OnOffDSICommander appreset".into(),
+        Action::RestartIdrive => unit.system.restart.into(),
         Action::RestartHmiOnly => format!("{LAUNCHER} --restart-hmi"),
         Action::TryShim | Action::Shim(_) if !unit.capture => return None,
         Action::TryShim => format!("{LAUNCHER} --try-shim"),
@@ -231,12 +238,12 @@ pub fn command(action: &Action, unit: &Profile) -> Option<String> {
         // probe"): exit 0 done, 1 a step failed, 2 libraries absent, 3 a call
         // never returned. No launcher: exit 4. A launcher without the verb
         // exits 2 and prints nothing.
-        Action::DisplayTest | Action::DisplayPicture if unit.capture => return None,
+        Action::DisplayTest | Action::DisplayPicture if !unit.screen_switch => return None,
         Action::DisplayTest => format!("test -x {LAUNCHER} || exit 4; {LAUNCHER} --display-probe"),
         Action::DisplayPicture => {
             format!("test -x {LAUNCHER} || exit 4; {LAUNCHER} --display-probe {DISPLAY_PICTURE}")
         }
-        Action::CarScreen(_) if unit.capture => return None,
+        Action::CarScreen(_) if !unit.screen_switch => return None,
         Action::CarScreen(request) => crate::screen::command(*request),
         Action::ProvisionTestApp
         | Action::DisplaySeen(_)
@@ -408,7 +415,7 @@ pub fn done(action: &Action, bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::unit::{EVO, ORIGINAL_NBT};
+    use crate::unit::{ENTRYNAV2, EVO, ORIGINAL_NBT};
 
     #[test]
     fn commands_are_fixed_and_quoted_once() {
@@ -529,6 +536,28 @@ mod tests {
                 "{}",
                 String::from_utf8_lossy(bad)
             );
+        }
+        // The EntryNav2: Linux's tools, a mounted manager folder, neither shim nor switch.
+        assert_eq!(
+            (
+                remount(&ENTRYNAV2).unwrap(),
+                remount_read_only(&ENTRYNAV2).unwrap()
+            ),
+            (
+                "mount -o remount,rw / && echo OK".into(),
+                "sync; mount -o remount,ro / && echo OK".into()
+            )
+        );
+        assert_eq!(
+            command(&Action::RemoveAll, &ENTRYNAV2).unwrap(),
+            "umount -l /var/opt/nbt-manager 2>/dev/null; rm -rf /opt/hmi/data/ro/Plugins/NbtManager /opt/hmi/data/ro/Plugins/.NbtManager.setup /var/opt/nbt-manager /var/local/data/nbt-files /var/local/data/nbt-manager; test ! -e /var/opt/nbt-manager && test ! -e /var/local/data/nbt-files && test ! -e /var/local/data/nbt-manager && test ! -e /opt/hmi/data/ro/Plugins/NbtManager && test ! -e /opt/hmi/data/ro/Plugins/.NbtManager.setup && echo REMOVED"
+        );
+        assert_eq!(
+            command(&Action::RestartIdrive, &ENTRYNAV2).unwrap(),
+            "systemctl reboot"
+        );
+        for action in [Action::TryShim, Action::DisplayTest, status] {
+            assert!(command(&action, &ENTRYNAV2).is_none());
         }
         // Commands that do not depend on the unit are the same on both.
         for action in [Action::LogOn, Action::FetchLog, Action::RestartIdrive] {

@@ -9,6 +9,8 @@ const CODING_GUIDANCE = 'Code module HU_NBT with BimmerCode (expert mode) or E-S
 const CODING_GUIDANCE_ORIGINAL = 'On the NBT, iDrive shows App Manager only when module HU_NBT is coded for apps: A4A_REMOTE_APPS or REMOTE_HMI set to aktiv, or TERMINAL_UI coded. Check it with BimmerCode (expert mode) or E-Sys, then restart the head unit.';
 const CODING_CHECK = 'Code for apps changed this head unit\'s coding earlier: on a car that left the coding faulty after a restart. Check module HU_NBT with BimmerCode or E-Sys; BimmerCode\'s recovery repairs faulty coding.';
 const CODING_FIELDS = ['REMOTE_HMI', 'A4A', 'A4A_REMOTE_APPS'];
+// core/src/coding.rs `GUIDANCE_ENTRYNAV2`.
+const CODING_GUIDANCE_ENTRYNAV2 = 'On the EntryNav2, iDrive shows App Manager only when the head unit is coded for apps: REMOTE_HMI, A4A and A4A_REMOTE_APPS set to aktiv. Check it with BimmerCode (expert mode) or E-Sys, then restart the head unit.';
 const CODING_FOLDER = '/var/opt/nbt-manager-coding';
 const BACKUP = CODING_FOLDER + '/backup';
 // The installer's own folder only, never the coding: after Restore coding, or Coding checked.
@@ -39,7 +41,7 @@ async function checkCoding(c) {
     let loaded = false;
     try { const r = await c.execute(`${LAUNCHER} --plugin-status`, '', '', 64, 30); loaded = completed(r) && r.stdout.trim() === 'loaded'; }
     catch {}
-    if (!loaded) c.note(CODING_GUIDANCE_ORIGINAL);
+    if (!loaded) c.note(c.unit === UNITS['linux3.12-armv7hf'] ? CODING_GUIDANCE_ENTRYNAV2 : CODING_GUIDANCE_ORIGINAL);
     return;
   }
   try {

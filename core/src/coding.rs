@@ -97,10 +97,17 @@ pub const GUIDANCE_ORIGINAL: &str = "On the NBT, iDrive shows App Manager only w
      TERMINAL_UI coded. Check it with BimmerCode (expert mode) or E-Sys, then restart the head \
      unit.";
 
+/// The EntryNav2's coding is not read either.
+pub const GUIDANCE_ENTRYNAV2: &str = "On the EntryNav2, iDrive shows App Manager only when the \
+     head unit is coded for apps: REMOTE_HMI, A4A and A4A_REMOTE_APPS set to aktiv. Check it with \
+     BimmerCode (expert mode) or E-Sys, then restart the head unit.";
+
 /// What an owner of `unit` does when the head unit is not coded for apps.
 pub fn guidance(unit: &crate::unit::Profile) -> &'static str {
     if unit == &crate::unit::EVO {
         GUIDANCE
+    } else if unit == &crate::unit::ENTRYNAV2 {
+        GUIDANCE_ENTRYNAV2
     } else {
         GUIDANCE_ORIGINAL
     }

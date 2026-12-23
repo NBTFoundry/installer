@@ -71,26 +71,28 @@ async function checkScreen(c) {
 // The commands of the plain tools on `unit`, as core/src/bench.rs; a tool the unit lacks is absent.
 function toolCommands(unit) {
   const plugins = pluginsOf(unit);
-  const removed = `rm -rf ${plugins}/NbtManager ${plugins}/.NbtManager.setup ${ROOT} /mnt/share/nbt-manager; test ! -e ${ROOT} && test ! -e /mnt/share/nbt-manager && test ! -e ${plugins}/NbtManager && test ! -e ${plugins}/.NbtManager.setup`;
+  // ROOT is a mount of `data` on the EntryNav2: released first, though the running manager still uses it.
+  const [release, data, gone] = unit.data ? [`umount -l ${ROOT} 2>/dev/null; `, ` ${unit.data}`, ` && test ! -e ${unit.data}`] : ['', '', ''];
+  const removed = `${release}rm -rf ${plugins}/NbtManager ${plugins}/.NbtManager.setup ${ROOT} ${unit.files}${data}; test ! -e ${ROOT} && test ! -e ${unit.files}${gone} && test ! -e ${plugins}/NbtManager && test ! -e ${plugins}/.NbtManager.setup`;
   const capture = unit.hmi + '/NbtCapture';
   const commands = {
     logOn: `umask 077; test -d ${MANAGER} || exit 3; : >> ${MANAGER}/debug.log && chmod 600 ${MANAGER}/debug.log && echo OK`,
     logOff: `test -d ${MANAGER} || exit 3; rm -f ${MANAGER}/debug.log ${MANAGER}/debug.log.1; test ! -e ${MANAGER}/debug.log && test ! -e ${MANAGER}/debug.log.1 && echo OK`,
     fetchLog: `test -f ${MANAGER}/debug.log || test -f ${MANAGER}/debug.log.1 || exit 4; cat ${MANAGER}/debug.log.1 ${MANAGER}/debug.log 2>/dev/null; exit 0`,
-    fetchSystemLog: 'sloginfo',
+    fetchSystemLog: unit.system.log,
     writeConfig: `umask 077; test -d ${MANAGER} || exit 3; rm -f ${MANAGER}/controller.conf; test ! -e ${MANAGER}/controller.conf && cat > ${MANAGER}/controller.conf && chmod 600 ${MANAGER}/controller.conf && echo OK`,
     removeConfig: `test -d ${MANAGER} || exit 3; rm -f ${MANAGER}/controller.conf; test ! -e ${MANAGER}/controller.conf && echo OK`,
     // Only a launcher that installed the capture shim is asked to remove it.
     removeAll: unit.capture
       ? `(test ! -e ${capture} -a ! -e ${ROOT}/state/manager/libnbt-capture.so || ${LAUNCHER} --remove-capture >/dev/null) && ${removed} && test ! -e ${capture} && echo REMOVED`
       : `${removed} && echo REMOVED`,
-    restartIdrive: 'OnOffDSICommander appreset',
+    restartIdrive: unit.system.restart,
   };
   if (unit.capture) { commands.shimOn = `${LAUNCHER} --shim on`; commands.shimOff = `${LAUNCHER} --shim off`; }
   // The installed launcher's display probe, read-only (manager docs/original-nbt.md): exit 0 done,
   // 1 a step failed, 2 libraries absent, 3 a call never returned. No launcher: exit 4. One
   // without the verb exits 2, silent.
-  else {
+  if (unit.screenSwitch) {
     commands.displayTest = `test -x ${LAUNCHER} || exit 4; ${LAUNCHER} --display-probe`;
     commands.displayPicture = `${commands.displayTest} ${DISPLAY_PICTURE}`;
     commands.displaySeen = null;

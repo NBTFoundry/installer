@@ -2,7 +2,8 @@
 //! "Collect everything": one read-only report of what a car run needs, over
 //! SSH, so no USB stick, shell or separate downloads are needed. Each section
 //! is one fixed command using only tools the car inventory ran on the head unit
-//! (cat, ls, mount, uname, pidin, sloginfo, audioconn -l) and the shell's
+//! (cat, ls, mount, uname, pidin, sloginfo, audioconn -l; the EntryNav2's ps,
+//! journalctl, dmesg, systemctl) and the shell's
 //! built-ins (for, if, test, echo), with its own size
 //! limit and timeout; a section that fails is noted and the rest still run.
 //! Nothing here writes on the head unit.
@@ -49,7 +50,7 @@ pub fn sections(unit: &Profile) -> Vec<Section> {
             LOG_MAX,
             60,
         ),
-        section("system log", "sloginfo".into(), SYSTEM_LOG_MAX, 300),
+        section("system log", unit.system.log.into(), SYSTEM_LOG_MAX, 300),
         // Each application's log (manager PROTOCOL.md, "Logs"): output.log.1
         // then output.log, at most 64 KiB each, for at most 16 applications.
         section(
@@ -76,10 +77,10 @@ pub fn sections(unit: &Profile) -> Vec<Section> {
             64 * 1024,
             20,
         ),
-        section("processes", "pidin arg".into(), 256 * 1024, 30),
+        section("processes", unit.system.processes.into(), 256 * 1024, 30),
         section(
             "process manager",
-            "cat /dev/starter/status/overview".into(),
+            unit.system.services.into(),
             64 * 1024,
             15,
         ),
@@ -123,10 +124,11 @@ pub fn sections(unit: &Profile) -> Vec<Section> {
         ),
     ];
     // No capture shim on a unit without one; the car screen switch is the
-    // NBT's.
+    // NBT's; audioconn is QNX's (`/opt/mm`).
     all.retain(|section| match section.name {
         "capture shim" => unit.capture,
-        "car screen" => !unit.capture,
+        "car screen" => unit.screen_switch,
+        "audio connections" => unit.data.is_none(),
         _ => true,
     });
     all
@@ -200,11 +202,11 @@ pub fn append(report: &mut Vec<u8>, section: &Section, result: Result<Output<'_>
 mod tests {
     use super::*;
 
-    use crate::unit::{EVO, ORIGINAL_NBT};
+    use crate::unit::{ENTRYNAV2, EVO, ORIGINAL_NBT};
 
     #[test]
     fn sections_are_read_only_and_quoted_once() {
-        for unit in [&EVO, &ORIGINAL_NBT] {
+        for unit in [&EVO, &ORIGINAL_NBT, &ENTRYNAV2] {
             read_only_and_quoted_once(unit);
         }
         let original = sections(&ORIGINAL_NBT);
@@ -249,9 +251,12 @@ mod tests {
             }
             assert!(s.limit > 0 && s.seconds > 0);
         }
-        let audio = all.iter().find(|s| s.name == "audio connections").unwrap();
-        assert!(audio.command.contains("LD_PRELOAD= $a -l &"));
-        assert!(!audio.command.contains(" -b") && !audio.command.contains(" -r"));
+        let audio = all.iter().find(|s| s.name == "audio connections");
+        assert_eq!(audio.is_none(), unit == &ENTRYNAV2);
+        if let Some(audio) = audio {
+            assert!(audio.command.contains("LD_PRELOAD= $a -l &"));
+            assert!(!audio.command.contains(" -b") && !audio.command.contains(" -r"));
+        }
         let hmi = all.iter().find(|s| s.name == "HMI plugins").unwrap();
         assert!(hmi.command.contains(&unit.plugins()), "{}", hmi.command);
         let files = all.iter().find(|s| s.name == "manager files").unwrap();

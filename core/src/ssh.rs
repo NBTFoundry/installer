@@ -296,11 +296,16 @@ pub(super) async fn find_elsewhere(
 pub const DIAGNOSTIC_ADAPTER: &str =
     "This Wi-Fi adapter relays diagnostics only; the head unit cannot be reached through it.";
 
+/// The end of a session with a head unit whose SSH the owner has to unlock
+/// first (`Profile::ssh_unlock`, noted before it).
+pub const SSH_LOCKED: &str = "SSH did not answer: it has to be unlocked on the head unit first.";
+
 /// How long the search keeps looking after SSH was enabled, and how often.
 /// After Enable SSH failed: the online service is proven on NBT EVO only.
 pub const ACTIVATION_ORIGINAL_NBT: &str = "Enabling SSH through the online service is known to \
      work on NBT EVO head units only. For an NBT, choose NBT as the head unit \
-     and press Connect: the installer can enable SSH on it over the car's network.";
+     and press Connect: the installer can enable SSH on it over the car's network. An EntryNav2 \
+     needs a paid unlock first: https://nbtfoundry.github.io/compatibility.html#entrynav2";
 
 const SEARCH_AFTER_ACTIVATION: Duration = Duration::from_secs(60);
 const SEARCH_INTERVAL: Duration = Duration::from_secs(2);
@@ -378,9 +383,11 @@ fn activation_hint(method: ActivationMethod, host: &str) -> Option<String> {
 }
 
 /* NBT EVO's HMI processor has /opt/hmi/ID5 (or /fs/sda0), its hu-jacinto
- * reaches it over Qnet; the NBT's has /opt/hmi/data/ro/Plugins. */
-const TARGET_PROBE: &str = "uname -s && uname -n && if test -d /opt/hmi/ID5/data/ro/Plugins || test -d /fs/sda0/opt; then echo direct; elif test -d /net/hu-omap/opt/hmi/ID5/data/ro/Plugins || test -d /net/hu-omap/fs/sda0/opt; then echo hu-omap; elif test -d /opt/hmi/data/ro/Plugins; then echo direct; else echo other; fi";
+ * reaches it over Qnet; the NBT and the EntryNav2 have /opt/hmi/data/ro. */
+const TARGET_PROBE: &str = "uname -s && uname -n && if test -d /opt/hmi/ID5/data/ro/Plugins || test -d /fs/sda0/opt; then echo direct; elif test -d /net/hu-omap/opt/hmi/ID5/data/ro/Plugins || test -d /net/hu-omap/fs/sda0/opt; then echo hu-omap; elif test -d /opt/hmi/data/ro; then echo direct; else echo other; fi";
 const TARGET_PROBE_MAX: usize = 256;
+/// In the EntryNav2's own name, `xse-j6-apn-entryevo`: any other Linux computer is refused.
+const LINUX_NODE: &str = "entryevo";
 const MAX_SSH_CANDIDATES: usize = 8;
 const EXTRA_HANDSHAKE_SECONDS: u64 = 15;
 const EXTRA_AUTH_SECONDS: u64 = 15;
@@ -427,7 +434,7 @@ fn parse_probe(output: &Output) -> Probe {
         return Probe::Unsupported;
     };
     if lines.next().is_some()
-        || sys != "QNX"
+        || (sys != "QNX" && !(sys == "Linux" && node.contains(LINUX_NODE)))
         || node.is_empty()
         || !node.bytes().all(|b| (0x21..=0x7e).contains(&b))
     {
@@ -787,7 +794,7 @@ async fn read_unit(link: &Link, events: &mpsc::Sender<Event>) -> Option<&'static
     let Some(profile) = read.profile() else {
         let _ = events.send(Event::Note(format!(
             "This head unit ({}, {} processor) is not one NBT Manager runs on: it knows the NBT \
-             EVO and the NBT. The installer stops here; nothing was changed.",
+             EVO, the NBT and the EntryNav2. The installer stops here; nothing was changed.",
             read.describe(),
             read.processor
         )));
@@ -801,6 +808,12 @@ async fn read_unit(link: &Link, events: &mpsc::Sender<Event>) -> Option<&'static
     if profile == &unit::ORIGINAL_NBT {
         let _ = events.send(Event::Note(format!(
             "This head unit is an NBT ({}). NBT Manager for the NBT is a first \
+             beta: install it only to test, and send Collect everything after a run.",
+            read.describe()
+        )));
+    } else if profile == &unit::ENTRYNAV2 {
+        let _ = events.send(Event::Note(format!(
+            "This head unit is an EntryNav2 ({}). NBT Manager for the EntryNav2 is a first \
              beta: install it only to test, and send Collect everything after a run.",
             read.describe()
         )));
@@ -825,8 +838,8 @@ async fn read_unit(link: &Link, events: &mpsc::Sender<Event>) -> Option<&'static
 /// never loads it. Best effort: errors only reach the details.
 async fn coding_check(link: &Link, unit: &'static unit::Profile, events: &mpsc::Sender<Event>) {
     if unit != &unit::EVO {
-        // The coding is read with NBT EVO's coding shell only: on the original
-        // NBT, the hint, unless the plugin is known to load.
+        // The coding is read with NBT EVO's coding shell only: elsewhere the
+        // hint, unless the plugin is known to load.
         let _ = events.send(Event::Coding(coding::Status::default()));
         if plugin_status(link, unit, events, true).await.as_deref() != Some("loaded") {
             let _ = events.send(Event::Note(coding::guidance(unit).into()));
@@ -2589,6 +2602,13 @@ async fn run<const ACTIONS: bool>(
                     return DIAGNOSTIC_ADAPTER;
                 }
             }
+            if let Some(needs) = settings.unit.ssh_unlock {
+                let _ = events.send(Event::Note(needs.into()));
+                if let Some(text) = unreachable_address(&settings.host) {
+                    let _ = events.send(Event::Note(text));
+                }
+                return SSH_LOCKED;
+            }
             let method = if settings.unit == &unit::ORIGINAL_NBT {
                 ActivationMethod::OriginalNbt
             } else {
@@ -2906,9 +2926,11 @@ async fn run<const ACTIONS: bool>(
     };
     link.unit = unit;
     let _ = events.send(Event::Message(match unit {
-        Some(_) => "QNX responded. Storage and installation compatibility remain unverified.",
+        Some(_) => {
+            "The head unit responded. Storage and installation compatibility remain unverified."
+        }
         None if target => "The head unit was not recognised. Installation remains unavailable.",
-        None => "Could not verify that the head unit runs QNX. Installation remains unavailable.",
+        None => "Could not verify that this is a head unit. Installation remains unavailable.",
     }));
     if let Some(unit) = unit {
         let _ = events.send(Event::Unit(unit));
@@ -3060,6 +3082,7 @@ async fn run<const ACTIONS: bool>(
 mod tests {
     use super::*;
     include!("ssh_js_tests.rs");
+    include!("ssh_unit_tests.rs");
     use russh::{
         keys::{Algorithm, PrivateKey},
         server::{self, Server as _},
@@ -4180,7 +4203,7 @@ mod tests {
             assert!(matches!(
                 next(&receive),
                 Event::Message(
-                    "QNX responded. Storage and installation compatibility remain unverified."
+                    "The head unit responded. Storage and installation compatibility remain unverified."
                 )
             ));
             assert!(matches!(next(&receive), Event::Target(true)));
@@ -4880,7 +4903,7 @@ mod tests {
             assert!(matches!(
                 next(&receive),
                 Event::Message(
-                    "Could not verify that the head unit runs QNX. Installation remains unavailable."
+                    "Could not verify that this is a head unit. Installation remains unavailable."
                 )
             ));
             assert!(matches!(next(&receive), Event::Target(false)));

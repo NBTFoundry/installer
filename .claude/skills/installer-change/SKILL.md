@@ -17,7 +17,7 @@ contract with the launcher.
 Rules:
 
 - **Remote commands** (`core/src/ssh.rs`): a login shell (`/bin/sh -l -c '…'`);
-  only the QNX shell's built-ins plus `mkdir`, `cat`, `chmod`, `rm`, `mount`,
+  on QNX units only the shell's built-ins plus `mkdir`, `cat`, `chmod`, `rm`, `mount`,
   `sloginfo`, `OnOffDSICommander`, `sysetshellevo`, `on`; no `printf`, no `rmdir` (the head unit has
   neither; a test keeps them out); never chain on `rm`'s exit status; every
   command ends with an `echo` acknowledgement the installer checks; no user
@@ -29,11 +29,16 @@ Rules:
   `/tmp/nbt-manager-<random>`; remount the plugin partition read-only and
   remove the staging folder after a failure too. The installed launcher is
   never run.
-- **Head units**: whatever differs between NBT Evo and the original NBT
-  (platform, CPU, plugin folder, remount, capture shim, file tag) comes from
+- **Head units**: whatever differs between the NBT EVO, the NBT and the EntryNav2
+  (platform, CPU, plugin folder, remount, capture shim, file tag, and `System`:
+  QNX's or Linux's commands) comes from
   `core/src/unit.rs` `PROFILES` and its mirror `js/common.js` `UNITS`
   (`js/actions.test.mjs` compares them). Never write a unit's path or name
   anywhere else. Another unit's release is refused before anything is sent.
+- **EntryNav2**: SSH is unlocked by a paid service, never by us, and its root
+  password is the owner's: never build one in or name one in a text, a test or
+  a log. BusyBox has no `head -40` form and few options: try a new command on
+  the simulator.
 - **Release format** (`core/src/release.rs`) checks what the manager's C
   verifier checks, independently. After a format change in the manager,
   rebuild the fixtures: `NBT_MANAGER_DIR=../manager python3
@@ -98,6 +103,9 @@ make -C ../manager build/launcher-host
 NBT_TEST_LAUNCHER_HOST="$(realpath ../manager/build/launcher-host)" \
   cargo test --locked -p nbt-installer-core native_install_then_update_over_ssh -- --ignored
 ```
+
+A change to a remote command: also `actions_on_a_head_unit` on the simulator
+(README, "Build and test").
 
 CI (`.github/workflows/ci.yml`) also tests Windows and macOS. A change to the
 window: `tools/capture_window.sh` renews `docs/assets/installer.png`. The

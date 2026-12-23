@@ -33,9 +33,9 @@ impl Method {
 }
 
 /// Whether `unit` pairs a phone from the installer: the NBT, whose
-/// car screen may not be used (the NBT EVO pairs on the car screen).
+/// car screen may not be used (the others pair on the car screen).
 pub fn available(unit: &crate::unit::Profile) -> bool {
-    !unit.capture
+    unit.screen_switch
 }
 
 /// How long the pairing window stays open, in seconds (the launcher takes

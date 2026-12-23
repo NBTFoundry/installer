@@ -35,7 +35,7 @@ pub mod unit;
 /// not personal credentials: every NBT-EVO uses the same root password, and the
 /// address is the head unit BMW's ENET addressing gives it (`169.254.199.99` is
 /// a different module and was the wrong default).
-pub const DEFAULT_HOST: &str = "169.254.199.119";
+pub const DEFAULT_HOST: &str = unit::ADDRESS;
 pub const DEFAULT_PORT: u16 = 22;
 pub const DEFAULT_USER: &str = "root";
 pub const DEFAULT_PASSWORD: &str = "ts&SK412";
