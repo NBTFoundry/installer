@@ -72,8 +72,13 @@ async function checkScreen(c) {
 function toolCommands(unit) {
   const plugins = pluginsOf(unit);
   // ROOT is a mount of `data` on the EntryNav2: released first, though the running manager still uses it.
-  const [release, data, gone] = unit.data ? [`umount -l ${ROOT} 2>/dev/null; `, ` ${unit.data}`, ` && test ! -e ${unit.data}`] : ['', '', ''];
-  const removed = `${release}rm -rf ${plugins}/NbtManager ${plugins}/.NbtManager.setup ${ROOT} ${unit.files}${data}; test ! -e ${ROOT} && test ! -e ${unit.files}${gone} && test ! -e ${plugins}/NbtManager && test ! -e ${plugins}/.NbtManager.setup`;
+  const [release, data] = unit.data ? [`umount -l ${ROOT} 2>/dev/null; `, [unit.data]] : ['', []];
+  // What runs is asked to end first (launchers from 0.54.3; an older one refuses the verb), and the
+  // folders are tried twice: one that still runs writes into them meanwhile.
+  const stop = `${LAUNCHER} --stop-all >/dev/null 2>&1; `, folders = [ROOT, unit.files, ...data];
+  const all = [`${plugins}/NbtManager`, `${plugins}/.NbtManager.setup`, ...folders].join(' ');
+  const clear = `${release}rm -rf ${all}; if ${folders.map(f => `test -e ${f}`).join(' || ')}; then sleep 1; rm -rf ${all}; fi`;
+  const gone = [...folders, `${plugins}/NbtManager`, `${plugins}/.NbtManager.setup`].map(f => `test ! -e ${f}`).join(' && ');
   const capture = unit.hmi + '/NbtCapture';
   const commands = {
     logOn: `umask 077; test -d ${MANAGER} || exit 3; : >> ${MANAGER}/debug.log && chmod 600 ${MANAGER}/debug.log && echo OK`,
@@ -82,10 +87,11 @@ function toolCommands(unit) {
     fetchSystemLog: unit.system.log,
     writeConfig: `umask 077; test -d ${MANAGER} || exit 3; rm -f ${MANAGER}/controller.conf; test ! -e ${MANAGER}/controller.conf && cat > ${MANAGER}/controller.conf && chmod 600 ${MANAGER}/controller.conf && echo OK`,
     removeConfig: `test -d ${MANAGER} || exit 3; rm -f ${MANAGER}/controller.conf; test ! -e ${MANAGER}/controller.conf && echo OK`,
-    // Only a launcher that installed the capture shim is asked to remove it.
+    // Only a launcher that installed the capture shim is asked to remove it; when that fails nothing
+    // else goes: starter.cfg still names the shim.
     removeAll: unit.capture
-      ? `(test ! -e ${capture} -a ! -e ${ROOT}/state/manager/libnbt-capture.so || ${LAUNCHER} --remove-capture >/dev/null) && ${removed} && test ! -e ${capture} && echo REMOVED`
-      : `${removed} && echo REMOVED`,
+      ? `${stop}(test ! -e ${capture} -a ! -e ${ROOT}/state/manager/libnbt-capture.so || ${LAUNCHER} --remove-capture >/dev/null) && { ${clear}; } && ${gone} && test ! -e ${capture} && echo REMOVED`
+      : `${stop}${clear}; ${gone} && echo REMOVED`,
     restartIdrive: unit.system.restart,
   };
   if (unit.capture) { commands.shimOn = `${LAUNCHER} --shim on`; commands.shimOff = `${LAUNCHER} --shim off`; }

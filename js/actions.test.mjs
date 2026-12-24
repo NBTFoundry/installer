@@ -2,7 +2,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { source } from './build.mjs';
-import { readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 // The core as built, or with its coding write switch on: the write path stays tested for when a
 // car proves it (coding.js `CODING_WRITES`).
 function core(codingWrites) {
@@ -403,6 +406,38 @@ function rustUnits() {
 }
 const X86 = 'qnx6.5-x86', ENTRYNAV2 = 'linux3.12-armv7hf';
 const original = answer => command => command.includes('--plugin-status') ? 'loaded\n' : answer(command);
+const bench = readFileSync(new URL('../core/src/bench.rs', import.meta.url), 'utf8');
+// The removal run by this PC's shell on a copy of the unit's folders; `launcher` is the installed one's script.
+// `late`: a folder that something writes again right after the first try.
+async function removal(platform, launcher, late) {
+  const f = fixture(c => c.includes('--plugin-status') ? 'loaded\n' : c.includes('sysetshellevo') ? coding('AKTIV') : c.includes('echo REMOVED') ? 'REMOVED\n' : 'OK\n');
+  await f.actions.connected(platform);
+  await f.actions.tool('removeAll', null);
+  const unit = rustUnits()[platform], root = mkdtempSync(join(tmpdir(), 'nbt-removal-'));
+  const moved = text => text.replace(/(?<![\w/.])\/(?=(?:var|opt|mnt)\/)/g, root + '/');
+  const folders = [unit.hmi + '/Plugins/NbtManager', '/var/opt/nbt-manager/manager', unit.files, ...(unit.data ? [unit.data] : []),
+    ...(unit.capture ? [unit.hmi + '/NbtCapture'] : [])].map(moved);
+  try {
+    for (const folder of folders) { mkdirSync(folder, { recursive: true }); writeFileSync(folder + '/file', ''); }
+    writeFileSync(folders[1] + '/nbt-manager-launcher', '#!/bin/sh\n' + moved(launcher), { mode: 0o755 });
+    const command = f.calls.map(c => c.command).find(c => c?.includes('echo REMOVED'));
+    mkdirSync(root + '/bin');
+    if (late) writeFileSync(root + '/bin/rm', `#!/bin/sh\n/bin/rm "$@"\ntest -e ${root}/tried || { : > ${root}/tried; mkdir -p ${moved(late)}/state; }\n`, { mode: 0o755 });
+    const ran = spawnSync('/bin/sh', ['-c', moved(command)], { encoding: 'utf8', env: { PATH: `${root}/bin:${process.env.PATH}` } });
+    return { said: ran.stdout, left: folders.filter(existsSync).length, of: folders.length };
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}
+const EVO = 'qnx6.5-armv7le', SHIM = 'test "$1" = --remove-capture && /bin/rm -rf /opt/hmi/ID5/data/ro/NbtCapture; exit 0\n';
+test('the removal takes everything, also what a program writes meanwhile, and nothing while the shim stays', async () => {
+  for (const platform of [EVO, X86, ENTRYNAV2]) {
+    assert.deepEqual(await removal(platform, SHIM).then(r => [r.said, r.left]), ['REMOVED\n', 0], platform);
+    for (const folder of ['/var/opt/nbt-manager', rustUnits()[platform].files, rustUnits()[platform].data].filter(Boolean)) {
+      assert.deepEqual(await removal(platform, SHIM, folder).then(r => [r.said, r.left]), ['REMOVED\n', 0], `${platform}: ${folder} written meanwhile`);
+    }
+  }
+  const refused = await removal(EVO, 'test "$1" != --remove-capture\n');
+  assert.deepEqual([refused.said, refused.left], ['', refused.of]);
+});
 test('the core lists the units core/src/unit.rs knows, with the same folders', async () => {
   const units = rustUnits();
   assert.deepEqual(fixture().program.platforms, Object.keys(units));
@@ -414,8 +449,7 @@ test('the core lists the units core/src/unit.rs knows, with the same folders', a
     assert.equal(f.events.at(-1).ok, true, platform);
     const commands = f.calls.map(c => c.command).filter(Boolean);
     const removal = commands.find(c => c.includes('echo REMOVED'));
-    assert(removal.startsWith(unit.capture ? '(test ! -e ' + unit.hmi + '/NbtCapture'
-      : (unit.data ? 'umount -l /var/opt/nbt-manager 2>/dev/null; ' : '') + 'rm -rf ' + unit.hmi + '/Plugins/NbtManager '), removal);
+    assert(bench.includes(`"${removal}"`), `core/src/bench.rs removes otherwise: ${removal}`);
     for (const folder of [unit.files, unit.data].filter(Boolean)) assert(removal.includes(`test ! -e ${folder} `), folder);
     assert.equal(commands.includes(`${unit.system.writable} ${unit.partition} && echo OK`), unit.partition !== null, platform);
     assert.equal(commands.includes(`${unit.system.read_only} ${unit.partition} && echo OK`), unit.partition !== null, platform);

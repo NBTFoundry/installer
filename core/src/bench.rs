@@ -224,15 +224,19 @@ pub fn command(action: &Action, unit: &Profile) -> Option<String> {
             };
             let gone_files =
                 format!("{plugins}/NbtManager {plugins}/.NbtManager.setup {ROOT} {files}{data}");
-            let removed = format!(
-                "{release}rm -rf {gone_files}; if test -e {ROOT} || test -e {files}{left}; then sleep 1; rm -rf {gone_files}; fi; test ! -e {ROOT} && test ! -e {files}{gone} && test ! -e {plugins}/NbtManager && test ! -e {plugins}/.NbtManager.setup"
+            // Grouped: nothing of it may run when the shim could not be removed.
+            let clear = format!(
+                "{release}rm -rf {gone_files}; if test -e {ROOT} || test -e {files}{left}; then sleep 1; rm -rf {gone_files}; fi"
+            );
+            let gone = format!(
+                "test ! -e {ROOT} && test ! -e {files}{gone} && test ! -e {plugins}/NbtManager && test ! -e {plugins}/.NbtManager.setup"
             );
             let stop = format!("{LAUNCHER} --stop-all >/dev/null 2>&1; ");
             match capture(unit) {
                 Some(capture) => format!(
-                    "{stop}(test ! -e {capture} -a ! -e {CAPTURE_SHIM} || {LAUNCHER} --remove-capture >/dev/null) && {removed} && test ! -e {capture} && echo REMOVED"
+                    "{stop}(test ! -e {capture} -a ! -e {CAPTURE_SHIM} || {LAUNCHER} --remove-capture >/dev/null) && {{ {clear}; }} && {gone} && test ! -e {capture} && echo REMOVED"
                 ),
-                None => format!("{stop}{removed} && echo REMOVED"),
+                None => format!("{stop}{clear}; {gone} && echo REMOVED"),
             }
         }
         Action::RestartIdrive => unit.system.restart.into(),
@@ -468,14 +472,11 @@ mod tests {
         // The iDrive processor's slog, printed to standard output; it reads nothing.
         assert_eq!(command(&Action::FetchSystemLog, &EVO).unwrap(), "sloginfo");
         assert_eq!(expected(&Action::FetchSystemLog), b"");
-        let removal = command(&Action::RemoveAll, &EVO).unwrap();
-        assert!(removal.starts_with(
-            "/var/opt/nbt-manager/manager/nbt-manager-launcher --stop-all >/dev/null 2>&1; (test ! -e /opt/hmi/ID5/data/ro/NbtCapture -a ! -e /var/opt/nbt-manager/state/manager/libnbt-capture.so || /var/opt/nbt-manager/manager/nbt-manager-launcher --remove-capture >/dev/null) && rm -rf"
-        ));
-        assert!(removal.contains("rm -rf /opt/hmi/ID5/data/ro/Plugins/NbtManager /opt/hmi/ID5/data/ro/Plugins/.NbtManager.setup /var/opt/nbt-manager /mnt/share/nbt-manager; fi; test ! -e"));
-        // Applications' files on the hard disk go too.
-        assert!(removal.contains("test ! -e /mnt/share/nbt-manager &&"));
-        assert!(removal.contains("test ! -e /opt/hmi/ID5/data/ro/NbtCapture"));
+        // js/actions.test.mjs looks for these three commands here, and runs them.
+        assert_eq!(
+            command(&Action::RemoveAll, &EVO).unwrap(),
+            "/var/opt/nbt-manager/manager/nbt-manager-launcher --stop-all >/dev/null 2>&1; (test ! -e /opt/hmi/ID5/data/ro/NbtCapture -a ! -e /var/opt/nbt-manager/state/manager/libnbt-capture.so || /var/opt/nbt-manager/manager/nbt-manager-launcher --remove-capture >/dev/null) && { rm -rf /opt/hmi/ID5/data/ro/Plugins/NbtManager /opt/hmi/ID5/data/ro/Plugins/.NbtManager.setup /var/opt/nbt-manager /mnt/share/nbt-manager; if test -e /var/opt/nbt-manager || test -e /mnt/share/nbt-manager; then sleep 1; rm -rf /opt/hmi/ID5/data/ro/Plugins/NbtManager /opt/hmi/ID5/data/ro/Plugins/.NbtManager.setup /var/opt/nbt-manager /mnt/share/nbt-manager; fi; } && test ! -e /var/opt/nbt-manager && test ! -e /mnt/share/nbt-manager && test ! -e /opt/hmi/ID5/data/ro/Plugins/NbtManager && test ! -e /opt/hmi/ID5/data/ro/Plugins/.NbtManager.setup && test ! -e /opt/hmi/ID5/data/ro/NbtCapture && echo REMOVED"
+        );
     }
 
     #[test]
