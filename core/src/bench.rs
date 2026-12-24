@@ -202,7 +202,10 @@ pub fn command(action: &Action, unit: &Profile) -> Option<String> {
         Action::RemoveConfig => format!(
             "test -d {manager} || exit 3; rm -f {manager}/controller.conf; test ! -e {manager}/controller.conf && echo OK"
         ),
-        // Running copies keep their open files until the reboot that unloads the plugin.
+        // What runs is asked to end first (launchers from 0.54.2; an older one refuses the
+        // verb): an application's host wrote into the folder while it was removed, and rm
+        // failed (NBT, simulator), or ran on without its files (EntryNav2). The plugin keeps
+        // its open files until the reboot that unloads it.
         // Only a launcher that installed the capture shim is asked to remove it: an
         // older one rejects --remove-capture (exit 2), which would block the removal.
         // With the shim present but no launcher, nothing is removed (starter.cfg
@@ -218,14 +221,17 @@ pub fn command(action: &Action, unit: &Profile) -> Option<String> {
                 ),
                 None => Default::default(),
             };
+            let gone_files =
+                format!("{plugins}/NbtManager {plugins}/.NbtManager.setup {ROOT} {files}{data}");
             let removed = format!(
-                "{release}rm -rf {plugins}/NbtManager {plugins}/.NbtManager.setup {ROOT} {files}{data}; test ! -e {ROOT} && test ! -e {files}{gone} && test ! -e {plugins}/NbtManager && test ! -e {plugins}/.NbtManager.setup"
+                "{release}rm -rf {gone_files}; if test -e {ROOT}; then sleep 1; rm -rf {gone_files}; fi; test ! -e {ROOT} && test ! -e {files}{gone} && test ! -e {plugins}/NbtManager && test ! -e {plugins}/.NbtManager.setup"
             );
+            let stop = format!("{LAUNCHER} --stop-all >/dev/null 2>&1; ");
             match capture(unit) {
                 Some(capture) => format!(
-                    "(test ! -e {capture} -a ! -e {CAPTURE_SHIM} || {LAUNCHER} --remove-capture >/dev/null) && {removed} && test ! -e {capture} && echo REMOVED"
+                    "{stop}(test ! -e {capture} -a ! -e {CAPTURE_SHIM} || {LAUNCHER} --remove-capture >/dev/null) && {removed} && test ! -e {capture} && echo REMOVED"
                 ),
-                None => format!("{removed} && echo REMOVED"),
+                None => format!("{stop}{removed} && echo REMOVED"),
             }
         }
         Action::RestartIdrive => unit.system.restart.into(),
@@ -463,9 +469,9 @@ mod tests {
         assert_eq!(expected(&Action::FetchSystemLog), b"");
         let removal = command(&Action::RemoveAll, &EVO).unwrap();
         assert!(removal.starts_with(
-            "(test ! -e /opt/hmi/ID5/data/ro/NbtCapture -a ! -e /var/opt/nbt-manager/state/manager/libnbt-capture.so || /var/opt/nbt-manager/manager/nbt-manager-launcher --remove-capture >/dev/null) && rm -rf"
+            "/var/opt/nbt-manager/manager/nbt-manager-launcher --stop-all >/dev/null 2>&1; (test ! -e /opt/hmi/ID5/data/ro/NbtCapture -a ! -e /var/opt/nbt-manager/state/manager/libnbt-capture.so || /var/opt/nbt-manager/manager/nbt-manager-launcher --remove-capture >/dev/null) && rm -rf"
         ));
-        assert!(removal.contains("rm -rf /opt/hmi/ID5/data/ro/Plugins/NbtManager /opt/hmi/ID5/data/ro/Plugins/.NbtManager.setup /var/opt/nbt-manager /mnt/share/nbt-manager; test ! -e"));
+        assert!(removal.contains("rm -rf /opt/hmi/ID5/data/ro/Plugins/NbtManager /opt/hmi/ID5/data/ro/Plugins/.NbtManager.setup /var/opt/nbt-manager /mnt/share/nbt-manager; fi; test ! -e"));
         // Applications' files on the hard disk go too.
         assert!(removal.contains("test ! -e /mnt/share/nbt-manager &&"));
         assert!(removal.contains("test ! -e /opt/hmi/ID5/data/ro/NbtCapture"));
@@ -490,7 +496,7 @@ mod tests {
         assert!(capture(&ORIGINAL_NBT).is_none());
         assert_eq!(
             command(&Action::RemoveAll, &ORIGINAL_NBT).unwrap(),
-            "rm -rf /var/opt/hmi/data/rw/Plugins/NbtManager /var/opt/hmi/data/rw/Plugins/.NbtManager.setup /var/opt/nbt-manager /mnt/share/nbt-manager; test ! -e /var/opt/nbt-manager && test ! -e /mnt/share/nbt-manager && test ! -e /var/opt/hmi/data/rw/Plugins/NbtManager && test ! -e /var/opt/hmi/data/rw/Plugins/.NbtManager.setup && echo REMOVED"
+            "/var/opt/nbt-manager/manager/nbt-manager-launcher --stop-all >/dev/null 2>&1; rm -rf /var/opt/hmi/data/rw/Plugins/NbtManager /var/opt/hmi/data/rw/Plugins/.NbtManager.setup /var/opt/nbt-manager /mnt/share/nbt-manager; if test -e /var/opt/nbt-manager; then sleep 1; rm -rf /var/opt/hmi/data/rw/Plugins/NbtManager /var/opt/hmi/data/rw/Plugins/.NbtManager.setup /var/opt/nbt-manager /mnt/share/nbt-manager; fi; test ! -e /var/opt/nbt-manager && test ! -e /mnt/share/nbt-manager && test ! -e /var/opt/hmi/data/rw/Plugins/NbtManager && test ! -e /var/opt/hmi/data/rw/Plugins/.NbtManager.setup && echo REMOVED"
         );
         for action in [Action::TryShim, Action::Shim(true), Action::Shim(false)] {
             assert!(command(&action, &ORIGINAL_NBT).is_none());
@@ -551,7 +557,7 @@ mod tests {
         );
         assert_eq!(
             command(&Action::RemoveAll, &ENTRYNAV2).unwrap(),
-            "umount -l /var/opt/nbt-manager 2>/dev/null; rm -rf /opt/hmi/data/ro/Plugins/NbtManager /opt/hmi/data/ro/Plugins/.NbtManager.setup /var/opt/nbt-manager /var/local/data/nbt-files /var/local/data/nbt-manager; test ! -e /var/opt/nbt-manager && test ! -e /var/local/data/nbt-files && test ! -e /var/local/data/nbt-manager && test ! -e /opt/hmi/data/ro/Plugins/NbtManager && test ! -e /opt/hmi/data/ro/Plugins/.NbtManager.setup && echo REMOVED"
+            "/var/opt/nbt-manager/manager/nbt-manager-launcher --stop-all >/dev/null 2>&1; umount -l /var/opt/nbt-manager 2>/dev/null; rm -rf /opt/hmi/data/ro/Plugins/NbtManager /opt/hmi/data/ro/Plugins/.NbtManager.setup /var/opt/nbt-manager /var/local/data/nbt-files /var/local/data/nbt-manager; if test -e /var/opt/nbt-manager; then sleep 1; rm -rf /opt/hmi/data/ro/Plugins/NbtManager /opt/hmi/data/ro/Plugins/.NbtManager.setup /var/opt/nbt-manager /var/local/data/nbt-files /var/local/data/nbt-manager; fi; test ! -e /var/opt/nbt-manager && test ! -e /var/local/data/nbt-files && test ! -e /var/local/data/nbt-manager && test ! -e /opt/hmi/data/ro/Plugins/NbtManager && test ! -e /opt/hmi/data/ro/Plugins/.NbtManager.setup && echo REMOVED"
         );
         assert_eq!(
             command(&Action::RestartIdrive, &ENTRYNAV2).unwrap(),
