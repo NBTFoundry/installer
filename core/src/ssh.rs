@@ -231,6 +231,35 @@ async fn connect_tcp(host: &str, port: u16) -> Option<tokio::net::TcpStream> {
         .flatten()
 }
 
+/// How long another unit's address may take: on the cable it answers at once,
+/// and SSH still off on the chosen unit should not wait for long.
+const OTHER_UNIT_PATIENCE: Duration = Duration::from_secs(4);
+
+/// The SSH port at another head unit's own address, when the chosen unit's
+/// does not answer: an EntryNav2 with NBT EVO left chosen (issue #5).
+async fn connect_other_unit(
+    settings: &mut Settings,
+    events: &mpsc::Sender<Event>,
+) -> Option<tokio::net::TcpStream> {
+    for address in unit::other_addresses(&settings.host) {
+        let _ = events.send(Event::Detail(format!(
+            "No answer at {}; trying {address}, another head unit's address",
+            settings.host
+        )));
+        let attempt = connect_tcp(address, settings.port);
+        if let Ok(Some(stream)) = tokio::time::timeout(OTHER_UNIT_PATIENCE, attempt).await {
+            let _ = events.send(Event::Note(format!(
+                "No answer at {}; SSH answers at {address}.",
+                settings.host
+            )));
+            settings.host = address.into();
+            let _ = events.send(Event::Host(address.into()));
+            return Some(stream);
+        }
+    }
+    None
+}
+
 #[derive(Debug)]
 pub(super) enum Found {
     Direct(tokio::net::TcpStream),
@@ -2589,8 +2618,14 @@ async fn run<const ACTIONS: bool>(
     phase(base, count, "Opening the SSH connection");
     let direct = reachable(&settings.host);
     let tcp = if direct {
+        let attempt = async {
+            match connect_tcp(&settings.host, settings.port).await {
+                Some(stream) => Some(stream),
+                None => connect_other_unit(&mut settings, &events).await,
+            }
+        };
         tokio::select! {
-            result = connect_tcp(&settings.host, settings.port) => result,
+            result = attempt => result,
             _ = commands.recv() => return "Connection cancelled.",
         }
     } else {
@@ -4886,6 +4921,35 @@ mod tests {
             next(&receive),
             Event::Finished("SSH did not answer; enabling it was declined.")
         ));
+    }
+
+    /// An EntryNav2 with NBT EVO left chosen (issue #5): the installer finds it
+    /// at its own address instead of offering to enable SSH.
+    #[test]
+    fn another_units_address_is_tried_when_the_chosen_ones_is_silent() {
+        let port = serve(0);
+        let mut settings = settings(port, "test-secret");
+        settings.host = "127.0.0.119".into();
+        let (send, receive) = mpsc::channel();
+        let commands = start(settings, send);
+        let mut notes = Vec::new();
+        let mut host = None;
+        loop {
+            match receive.recv_timeout(Duration::from_secs(15)).unwrap() {
+                Event::Note(note) => notes.push(note),
+                Event::Host(address) => host = Some(address),
+                Event::ConfirmActivation { .. } => panic!("offered to enable SSH"),
+                Event::Finished(error) => panic!("{error}"),
+                Event::Connected => break,
+                _ => {}
+            }
+        }
+        assert_eq!(host.as_deref(), Some("127.0.0.1"));
+        assert_eq!(
+            notes[0],
+            "No answer at 127.0.0.119; SSH answers at 127.0.0.1."
+        );
+        drop(commands);
     }
 
     #[test]

@@ -177,6 +177,24 @@ pub static ENTRYNAV2: Profile = Profile {
 /// Every unit, NBT EVO first.
 pub static PROFILES: [&Profile; 3] = [&EVO, &ORIGINAL_NBT, &ENTRYNAV2];
 
+/// Where the other head units answer, when `host` is the address of one: the
+/// unit chosen in the window may not be the one in the car. None for an
+/// address that was typed or found.
+pub fn other_addresses(host: &str) -> Vec<&'static str> {
+    // Stands for an NBT EVO's address with another unit answering, in the connection's tests.
+    #[cfg(test)]
+    if host == "127.0.0.119" {
+        return vec!["127.0.0.1"];
+    }
+    let mut all: Vec<&'static str> = PROFILES.iter().map(|unit| unit.address).collect();
+    if !all.contains(&host) {
+        return Vec::new();
+    }
+    all.retain(|address| *address != host);
+    all.dedup();
+    all
+}
+
 /// The unit whose releases carry `platform=`.
 pub fn by_platform(platform: &str) -> Option<&'static Profile> {
     PROFILES.into_iter().find(|unit| unit.platform == platform)
@@ -371,5 +389,14 @@ mod tests {
         ] {
             assert_eq!(by_file_name(name), unit, "{name}");
         }
+    }
+
+    #[test]
+    fn a_units_address_leads_to_the_others() {
+        assert_eq!(other_addresses(ADDRESS), [ENTRYNAV2.address]);
+        assert_eq!(other_addresses(ENTRYNAV2.address), [ADDRESS]);
+        // Typed or found: that one only.
+        assert!(other_addresses("192.168.16.50").is_empty());
+        assert!(other_addresses("127.0.0.1").is_empty());
     }
 }
