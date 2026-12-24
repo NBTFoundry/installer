@@ -3,6 +3,7 @@ async function installManager(c, file, update) {
   const unit = c.unit;
   if (!unit) throw failure();
   const r = await c.host.prepareRelease(file);
+  const original = unit === UNITS['qnx6.5-x86'];
   let path;
   let ownsFolder = false;
   // NBT EVO's plugin folder is remounted writable around the write; the NBT's is writable.
@@ -22,15 +23,24 @@ async function installManager(c, file, update) {
     const nonce = c.host.nonce();
     if (!/^[0-9a-f]{32}$/.test(nonce) || !/^[a-z0-9_.-]{1,48}$/.test(r.compatibility)
         || !/^[0-9a-f]{64}$/.test(r.sha256)) throw failure();
-    path = '/tmp/nbt-manager-' + nonce;
+    // Original NBT can refuse directory creation under /tmp (installer #4).
+    path = (original ? '/var/opt/nbt-manager-stage-' : '/tmp/nbt-manager-') + nonce;
     if (unit.partition) {
       phase('Making the iDrive plugin folder writable');
       await c.step(remount(unit), 'OK\n');
     }
     try { await c.execute(tightenPlugins(unit), '', '', 256, 30); } catch {}
-    try { await c.execute(TIGHTEN_VAR_OPT, '', '', 256, 30); } catch {}
+    if (!original) {
+      try { await c.execute(TIGHTEN_VAR_OPT, '', '', 256, 30); } catch {}
+    }
     phase('Uploading the launcher', r.launcherSize);
-    await c.step(`umask 077; mkdir ${path} && echo CREATED`, 'CREATED\n');
+    const guard = original ? 'test ! -L /var/opt && test -d /var/opt && chmod 755 /var/opt && ' : '';
+    try {
+      await c.step(`umask 077; ${guard}mkdir ${path} && echo CREATED`, 'CREATED\n');
+    } catch (error) {
+      if (original) c.note('Could not confirm a private staging folder in /var/opt. Check the SSH target and writable storage on the NBT.');
+      throw error;
+    }
     ownsFolder = true;
     await c.step(`cat > ${path}/launcher && chmod 700 ${path}/launcher && echo READY`, 'READY\n', '', 'launcher', 600);
     phase(update ? 'Sending the update' : 'Installing NBT Manager', r.size + (update ? 0 : r.keySize));
@@ -50,7 +60,10 @@ async function installManager(c, file, update) {
     if (ownsFolder) {
       phase('Removing the staging folder');
       try { await c.step(`rm -rf ${path}; test ! -e ${path}`, ''); }
-      catch { c.note('The staging folder could not be removed. It is cleared at the next reboot.'); }
+      catch {
+        c.note(original ? `The staging folder may remain at ${path}.`
+          : 'The staging folder could not be removed. It is cleared at the next reboot.');
+      }
     }
     if (unit.partition) {
       phase('Making the iDrive plugin folder read-only');

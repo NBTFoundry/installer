@@ -186,7 +186,13 @@ Install takes five steps on NBT EVO, the same every time:
    partition is read-only again after the next reboot either way.
 
 On the NBT the plugin folder (`/var/opt/hmi/data/rw/Plugins`) is
-always writable: steps 1 and 5 are left out. On the EntryNav2 the folder is on
+always writable, so steps 1 and 5 are left out. Some NBT units refuse to
+create directories under `/tmp`. For both Install and Update, the installer
+creates a private `/var/opt/nbt-manager-stage-<random>` folder and waits for
+confirmation before uploading the launcher. If cleanup fails, the installer
+reports the path. This folder can survive a reboot.
+
+On the EntryNav2 the folder is on
 the root file system: `mount -o remount,rw /`, then `mount -o remount,ro /`.
 After a removal, or an update that replaced the plugin, iDrive still holds the
 old plugin: Linux then refuses the read-only step until the head unit restarts.

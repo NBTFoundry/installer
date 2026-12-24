@@ -1563,6 +1563,10 @@ async fn tighten_plugins(link: &Link, unit: &unit::Profile, events: &mpsc::Sende
         ("plugin folder", bench::tighten_plugins(unit)),
         ("/var/opt", bench::TIGHTEN_VAR_OPT.to_owned()),
     ] {
+        // On original NBT this check must succeed before staging there.
+        if unit == &unit::ORIGINAL_NBT && command == bench::TIGHTEN_VAR_OPT {
+            continue;
+        }
         let _ = events.send(Event::Detail(format!(
             "Tightening {name} permissions: {command}"
         )));
@@ -1708,7 +1712,7 @@ async fn install_writable(
     compat: &str,
     events: &mpsc::Sender<Event>,
 ) -> Result<(), String> {
-    let path = format!("/tmp/nbt-manager-{}", nonce()?);
+    let path = staging_path(unit)?;
     if unit.partition.is_some() {
         begin(events, steps, WRITABLE_STEP, 0);
     }
@@ -1721,17 +1725,7 @@ async fn install_writable(
         release.len()
     )));
     begin(events, steps, UPLOAD_STEP, launcher.len());
-    // A failed mkdir means the folder is not ours: nothing to clean up.
-    step(
-        link,
-        UPLOAD_STEP,
-        &upload_command(&path),
-        &[launcher],
-        b"READY\n",
-        600,
-        events,
-    )
-    .await?;
+    upload_launcher(link, unit, &path, launcher, events).await?;
     let _ = events.send(Event::Message("Verifying and installing on the head unit…"));
     begin(events, steps, INSTALL_STEP, key.len() + release.len());
     let installed = step(
@@ -1749,22 +1743,7 @@ async fn install_writable(
     )
     .await;
     begin(events, steps, CLEANUP_STEP, 0);
-    if let Err(error) = step(
-        link,
-        CLEANUP_STEP,
-        &cleanup_command(&path),
-        &[],
-        b"",
-        30,
-        events,
-    )
-    .await
-    {
-        // /tmp is cleared at reboot; keep the installation's own result.
-        let _ = events.send(Event::Note(format!(
-            "{error} It is cleared at the next reboot."
-        )));
-    }
+    cleanup_staging(link, unit, &path, events).await;
     installed
 }
 
@@ -1813,42 +1792,17 @@ async fn update_writable(
     digest: &str,
     events: &mpsc::Sender<Event>,
 ) -> Result<(), String> {
-    let path = format!("/tmp/nbt-manager-{}", nonce()?);
+    let path = staging_path(unit)?;
     if unit.partition.is_some() {
         begin(events, steps, WRITABLE_STEP, 0);
     }
     make_writable(link, unit, events).await?;
     tighten_plugins(link, unit, events).await;
     begin(events, steps, UPLOAD_STEP, launcher.len());
-    // A failed mkdir means the folder is not ours: nothing to clean up.
-    step(
-        link,
-        UPLOAD_STEP,
-        &upload_command(&path),
-        &[launcher],
-        b"READY\n",
-        600,
-        events,
-    )
-    .await?;
+    upload_launcher(link, unit, &path, launcher, events).await?;
     let result = stage_and_refresh(link, steps, &path, release, digest, events).await;
     begin(events, steps, CLEANUP_STEP, 0);
-    if let Err(error) = step(
-        link,
-        CLEANUP_STEP,
-        &cleanup_command(&path),
-        &[],
-        b"",
-        30,
-        events,
-    )
-    .await
-    {
-        // /tmp is cleared at reboot; keep the update's own result.
-        let _ = events.send(Event::Note(format!(
-            "{error} It is cleared at the next reboot."
-        )));
-    }
+    cleanup_staging(link, unit, &path, events).await;
     result
 }
 
@@ -1940,6 +1894,87 @@ fn shim_refused(stderr: &[u8], events: &mpsc::Sender<Event>) {
     }
 }
 
+// Some original NBT units reject mkdir under /tmp (installer #4).
+// Use the same writable filesystem as the launcher, outside its live tree.
+fn staging_path(unit: &unit::Profile) -> Result<String, String> {
+    let prefix = if unit == &unit::ORIGINAL_NBT {
+        "/var/opt/nbt-manager-stage-"
+    } else {
+        "/tmp/nbt-manager-"
+    };
+    Ok(format!("{prefix}{}", nonce()?))
+}
+
+async fn upload_launcher(
+    link: &Link,
+    unit: &unit::Profile,
+    path: &str,
+    launcher: &[u8],
+    events: &mpsc::Sender<Event>,
+) -> Result<(), String> {
+    if unit != &unit::ORIGINAL_NBT {
+        return step(
+            link,
+            UPLOAD_STEP,
+            &upload_command(path),
+            &[launcher],
+            b"READY\n",
+            600,
+            events,
+        )
+        .await;
+    }
+    // Confirm exclusive creation before sending bytes. Never clean up a
+    // folder whose creation was refused or not acknowledged.
+    let create = format!(
+        "umask 077; test ! -L /var/opt && test -d /var/opt && chmod 755 /var/opt && mkdir {path} && echo CREATED"
+    );
+    step(link, UPLOAD_STEP, &create, &[], b"CREATED\n", 30, events)
+        .await
+        .map_err(|error| format!("{error} Could not confirm a private staging folder in /var/opt. Check the SSH target and writable storage on the NBT."))?;
+    let upload = format!("cat > {path}/launcher && chmod 700 {path}/launcher && echo READY");
+    let result = step(
+        link,
+        UPLOAD_STEP,
+        &upload,
+        &[launcher],
+        b"READY\n",
+        600,
+        events,
+    )
+    .await;
+    if result.is_err() {
+        cleanup_staging(link, unit, path, events).await;
+    }
+    result
+}
+
+async fn cleanup_staging(
+    link: &Link,
+    unit: &unit::Profile,
+    path: &str,
+    events: &mpsc::Sender<Event>,
+) {
+    if let Err(error) = step(
+        link,
+        CLEANUP_STEP,
+        &cleanup_command(path),
+        &[],
+        b"",
+        30,
+        events,
+    )
+    .await
+    {
+        let detail = if unit == &unit::ORIGINAL_NBT {
+            format!("The staging folder may remain at {path}.")
+        } else {
+            "It is cleared at the next reboot.".to_owned()
+        };
+        let _ = events.send(Event::Note(format!("{error} {detail}")));
+    }
+}
+
 /* Commands for the head unit's host processor use only what its minimal image
  * is known to have: the QNX shell's built-ins (echo, test, umask, :) and mkdir,
  * cat, chmod, rm (the car inventory ran them there). There is no printf there:
@@ -1950,7 +1985,7 @@ fn upload_command(path: &str) -> String {
     )
 }
 
-/* `path` is the locally generated /tmp/nbt-manager-<32 hex> staging folder. */
+/* `path` is the locally generated, nonce-suffixed staging folder. */
 fn cleanup_command(path: &str) -> String {
     format!("rm -rf {path}; test ! -e {path}")
 }
@@ -3426,6 +3461,19 @@ mod tests {
                 session.channel_failure(channel)?;
                 return Ok(());
             }
+            // NBT_M15392A (#4): SSH works but /tmp cannot create directories.
+            if self.response == 13 && command.windows(11).any(|w| w == b"mkdir /tmp/") {
+                session.channel_success(channel)?;
+                session.extended_data(
+                    channel,
+                    1,
+                    b"mkdir: /tmp/nbt-manager-x: Function not implemented\n".to_vec(),
+                )?;
+                session.exit_status_request(channel, 1)?;
+                session.eof(channel)?;
+                session.close(channel)?;
+                return Ok(());
+            }
             // The launcher's car screen switch (NBT, 13).
             if self.response == 13
                 && command.windows(10).any(|part| part == b"--display-")
@@ -3596,7 +3644,8 @@ mod tests {
             }
             if self.response >= 4
                 && (!command.starts_with(b"/")
-                    || (command.starts_with(b"/tmp/nbt-manager-")
+                    || ((command.starts_with(b"/tmp/nbt-manager-")
+                        || command.starts_with(b"/var/opt/nbt-manager-stage-"))
                         && (command
                             .windows(19)
                             .any(|part| part == b"--bootstrap-manager")
@@ -3738,22 +3787,29 @@ mod tests {
                     );
                     session.data(
                         channel,
-                        if self.response == 4 || self.response >= 14 {
+                        if self.response == 4 || self.response >= 13 {
                             b"PENDING\n".to_vec()
                         } else {
                             b"BAD\n".to_vec()
                         },
                     )?;
                     session.exit_status_request(channel, 0)?;
-                } else if command.contains("umask 077; mkdir ") {
+                } else if command.contains("mkdir /tmp/nbt-manager-")
+                    || command.contains("mkdir /var/opt/nbt-manager-stage-")
+                {
                     let path = command
-                        .split("umask 077; mkdir ")
+                        .split("mkdir ")
                         .nth(1)
                         .unwrap()
                         .split(" &&")
                         .next()
                         .unwrap();
-                    let nonce = path.strip_prefix("/tmp/nbt-manager-").unwrap();
+                    let prefix = if self.response == 13 {
+                        "/var/opt/nbt-manager-stage-"
+                    } else {
+                        "/tmp/nbt-manager-"
+                    };
+                    let nonce = path.strip_prefix(prefix).unwrap();
                     assert!(nonce.len() == 32 && nonce.bytes().all(|b| b.is_ascii_hexdigit()));
                     // The NBT (13) has nothing to remount.
                     assert!(
@@ -3777,15 +3833,19 @@ mod tests {
                     self.install_path = Some(path.to_owned());
                     session.data(channel, b"READY\n".to_vec())?;
                     session.exit_status_request(channel, 0)?;
-                } else if command.starts_with("cat > /tmp/nbt-manager-") {
+                } else if command.starts_with("cat > /") {
                     let path = self.install_path.as_ref().unwrap();
                     assert_eq!(
                         command,
                         format!("cat > {path}/launcher && chmod 700 {path}/launcher && echo READY")
                     );
-                    assert_eq!(bytes, b"test-launcher");
-                    session.data(channel, b"READY\n".to_vec())?;
-                    session.exit_status_request(channel, 0)?;
+                    if bytes == b"failed-upload" {
+                        session.exit_status_request(channel, 1)?;
+                    } else {
+                        assert_eq!(bytes, b"test-launcher");
+                        session.data(channel, b"READY\n".to_vec())?;
+                        session.exit_status_request(channel, 0)?;
+                    }
                 } else if command.ends_with("--refresh-setup")
                     && let Some(native) = &self.native
                 {
@@ -5010,6 +5070,46 @@ mod tests {
                 ("Removing the staging folder".to_owned(), 3),
             ]
         );
+        commands
+            .send(Command::Update {
+                unit: &unit::ORIGINAL_NBT,
+                launcher: b"test-launcher",
+                release: b"test-release",
+                sha256: crate::release::hash_hex(b"test-release"),
+            })
+            .unwrap();
+        loop {
+            match receive.recv_timeout(Duration::from_secs(15)).unwrap() {
+                Event::UpdateFinished(ok) => {
+                    assert!(ok);
+                    break;
+                }
+                Event::Note(note) => panic!("{note}"),
+                Event::Finished(note) => panic!("{note}"),
+                _ => {}
+            }
+        }
+        // A refused upload must remove exactly the folder acknowledged by mkdir.
+        commands
+            .send(Command::Update {
+                unit: &unit::ORIGINAL_NBT,
+                launcher: b"failed-upload",
+                release: b"test-release",
+                sha256: crate::release::hash_hex(b"test-release"),
+            })
+            .unwrap();
+        let mut cleaned = false;
+        loop {
+            match receive.recv_timeout(Duration::from_secs(15)).unwrap() {
+                Event::Detail(line) if line == format!("{CLEANUP_STEP}: done.") => cleaned = true,
+                Event::UpdateFinished(ok) => {
+                    assert!(!ok && cleaned);
+                    break;
+                }
+                Event::Finished(note) => panic!("{note}"),
+                _ => {}
+            }
+        }
         // A tool's notes, its display question and its result.
         let tool = |action| {
             commands

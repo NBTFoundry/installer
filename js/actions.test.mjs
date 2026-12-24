@@ -45,7 +45,10 @@ function fixture(answer = () => 'OK\n', thirdPartyEvents = true, codingWrites = 
   assert.equal(program.host, 1);
   return { host, events, calls, program, actions: program.create(host, e => events.push(e)) };
 }
-const installAnswer = command => command.includes('mkdir /tmp/') ? 'CREATED\n'
+const installAnswer = command => command.includes('mkdir /var/opt/nbt-manager-stage-') ? 'CREATED\n'
+  : command.includes('cat > /var/opt/nbt-manager-stage-') ? 'READY\n'
+  : command.startsWith('rm -rf /var/opt/nbt-manager-stage-') ? ''
+  : command.includes('mkdir /tmp/') ? 'CREATED\n'
   : command.includes('cat > /tmp/') ? 'READY\n'
   : command.includes('--bootstrap-manager') ? 'INSTALLED\n' : command.startsWith('rm -rf /tmp/') ? '' : 'OK\n';
 test('install streams native components and always cleans up', async () => {
@@ -513,12 +516,31 @@ test('the NBT installs and updates into its writable plugin folder, without a re
     await f.actions[update ? 'update' : 'install'](null);
     assert.equal(f.events.at(-1).ok, true);
     const commands = f.calls.map(c => c.command).filter(Boolean);
+    const path = '/var/opt/nbt-manager-stage-' + '1'.repeat(32);
+    assert(!commands.some(c => c.includes('/tmp/')));
+    assert(commands.some(c => c.includes(`mkdir ${path} && echo CREATED`)));
+    assert(commands.includes(`rm -rf ${path}; test ! -e ${path}`));
     assert(!commands.some(c => c.startsWith('mount ')), commands.join('\n'));
     assert(commands.includes('if test ! -L /var/opt/hmi/data/rw/Plugins && test -d /var/opt/hmi/data/rw/Plugins; then chmod 755 /var/opt/hmi/data/rw/Plugins; fi; echo OK'));
     const phases = f.events.filter(e => e.type === 'phase');
     assert(phases.every(p => p.count === 4), JSON.stringify(phases));
     assert.equal(phases[0].label, 'Uploading the launcher');
     assert(f.events.some(e => e.type === 'restartNeeded'));
+  }
+});
+test('NBT staging failures clean up only an acknowledged folder', async () => {
+  for (const fail of ['mkdir', 'cat >', 'rm -rf']) {
+    const path = '/var/opt/nbt-manager-stage-' + '1'.repeat(32);
+    const f = fixture(original(c => c.includes(fail + ' ' + path) ? new Error('transport') : installAnswer(c)));
+    f.host.release = X86;
+    await f.actions.connected(X86);
+    await f.actions.install(null);
+    const commands = f.calls.map(c => c.command).filter(Boolean);
+    assert.equal(commands.includes(`rm -rf ${path}; test ! -e ${path}`), fail !== 'mkdir');
+    assert.equal(commands.some(c => c.includes('--bootstrap-manager')), fail === 'rm -rf');
+    assert.equal(f.events.at(-1).ok, fail === 'rm -rf');
+    if (fail === 'mkdir') assert(f.events.some(e => e.type === 'message' && e.text.includes('SSH target')));
+    if (fail === 'rm -rf') assert(f.events.some(e => e.type === 'message' && e.text.includes(path)));
   }
 });
 test('a release for the other unit is refused before anything is sent', async () => {
