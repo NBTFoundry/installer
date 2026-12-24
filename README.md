@@ -236,6 +236,10 @@ address to it, and connects. The built-in `169.254.199.119` is the NBT EVO's
 address; if SSH is already on, the head-unit search finds the NBT's
 address without the unlock.
 
+The EntryNav2 answers at `169.254.1.0` on the ENET cable. When the chosen
+unit's own address does not answer, Connect tries the other units' before it
+searches or offers to enable SSH: an EntryNav2 is found with NBT EVO chosen.
+
 ### Pair a phone
 
 On the NBT, **Pair a phone…** (next to Update) pairs without the car
