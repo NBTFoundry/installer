@@ -84,6 +84,10 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  ci:
+    needs: meta
+    uses: ./.github/workflows/ci.yml
+
   core:
     needs: meta
     runs-on: ubuntu-24.04
@@ -104,7 +108,7 @@ jobs:
 
   sign-core:
     if: github.ref_type == 'tag'
-    needs: [meta, core]
+    needs: [meta, core, ci]
     environment: release
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -136,7 +140,7 @@ jobs:
 
   publish:
     if: github.ref_type == 'tag'
-    needs: [meta, build, sign-core]
+    needs: [meta, build, sign-core, ci]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

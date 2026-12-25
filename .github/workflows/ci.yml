@@ -5,6 +5,7 @@ on:
     branches: [main, downloadable-installer-core]
   pull_request:
   workflow_dispatch:
+  workflow_call: # release.yml: nothing is signed or published when a test fails
 
 permissions:
   contents: read
