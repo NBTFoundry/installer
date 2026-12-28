@@ -64,8 +64,8 @@ struct App {
     beta: bool,
     /// The sequence of the release built in (test kits only).
     own: Option<u64>,
-    /// Offer betas: the newest release, whatever it is. On unless the user
-    /// opted out (kept in `data`).
+    /// Offer betas: the newest release, whatever it is. Off unless the user
+    /// asked for them (kept in `data`).
     betas: bool,
     /// The version the user chose instead of the newest (kept in `data`).
     version: Option<String>,
@@ -157,7 +157,7 @@ impl Default for App {
             own: bundle.as_ref().map(|bundle| bundle.sequence),
             bundle,
             beta: false,
-            betas: true,
+            betas: false,
             version: None,
             listed: Vec::new(),
             data: None,
@@ -194,9 +194,9 @@ impl App {
     /// up the chosen or newest release online at once.
     fn started(data: Option<PathBuf>, file: Option<PathBuf>) -> Self {
         let mut app = Self {
-            betas: !data
+            betas: data
                 .as_deref()
-                .is_some_and(|folder| folder.join(STABLE_ONLY).exists()),
+                .is_some_and(|folder| folder.join(BETAS).exists()),
             ..Self::default()
         };
         // A release built in decides the unit; otherwise the last one chosen.
@@ -413,7 +413,7 @@ impl App {
 
     fn keep_betas(&mut self, on: bool) {
         self.betas = on;
-        self.keep(STABLE_ONLY, (!on).then_some(&b""[..]));
+        self.keep(BETAS, on.then_some(&b""[..]));
     }
 
     fn keep_version(&mut self, version: Option<String>) {
@@ -1045,7 +1045,7 @@ impl eframe::App for App {
                 let mut betas = self.betas;
                 if ui
                     .add_enabled(idle, egui::Checkbox::new(&mut betas, "Beta releases"))
-                    .on_hover_text("Sends the newest NBT Manager release, test versions (pre-releases) included. Untick for the newest stable release only. Update takes only a release newer than any the car has run.")
+                    .on_hover_text("Unticked: the newest stable NBT Manager release. Ticked: the newest one, test versions (pre-releases) included. Update takes only a release newer than any the car has run.")
                     .on_disabled_hover_text("Not during an operation, and not in a build without the manager's key.")
                     .changed()
                 {
@@ -1776,8 +1776,9 @@ fn parse_gateway(text: &str) -> Option<Option<std::net::Ipv4Addr>> {
 const DEFAULT_COMPATIBILITY: &str = "nbt-evo-dev";
 /// In the data folder: the downloaded release's folder.
 const RELEASES: &str = "releases";
-/// In the data folder: present when the user unticked Beta releases.
-const STABLE_ONLY: &str = "stable-only";
+/// In the data folder: present when the user ticked Beta releases. (Until
+/// 0.16.0 betas were the default and `stable-only` marked the opposite: not read any more.)
+const BETAS: &str = "betas";
 /// In the data folder: the version the user chose instead of the newest, for
 /// NBT EVO; another unit's file ends with its tag (`version-x86`).
 const VERSION: &str = "version";
@@ -1882,7 +1883,10 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("nbt-data-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         let mut app = App::started(Some(folder.clone()), None);
-        assert!(app.own.is_none() && app.betas && app.fetching.is_some());
+        assert!(app.own.is_none() && !app.betas && app.fetching.is_some());
+        wait(&mut app);
+        assert!(!app.beta, "{}", app.log_text());
+        app.set_betas(true);
         wait(&mut app);
         let newest = app.bundle.as_ref().expect("a downloaded release").sequence;
         // The next start finds it again, and the newest is the one in use.
@@ -1924,6 +1928,20 @@ mod tests {
     }
 
     #[test]
+    fn betas_are_offered_only_when_asked_for() {
+        assert!(!App::default().betas);
+        let folder = std::env::temp_dir().join(format!("nbt-default-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let betas = || App::started(Some(folder.clone()), Some(folder.join("none"))).betas;
+        assert!(!betas());
+        // An older installer's mark says the same.
+        std::fs::write(folder.join("stable-only"), b"").unwrap();
+        assert!(!betas());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
     fn choices_are_kept_and_nothing_is_sent_while_a_download_runs() {
         let folder = std::env::temp_dir().join(format!("nbt-betas-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
@@ -1931,13 +1949,13 @@ mod tests {
             data: Some(folder.clone()),
             ..App::default()
         };
+        app.keep_betas(true);
+        assert!(folder.join(BETAS).exists() && app.betas);
+        assert!(App::started(Some(folder.clone()), Some(folder.join("none"))).betas);
         app.keep_betas(false);
-        assert!(folder.join(STABLE_ONLY).exists() && !app.betas);
-        assert!(!App::started(Some(folder.clone()), Some(folder.join("none"))).betas);
-        app.keep_betas(true);
-        assert!(!folder.join(STABLE_ONLY).exists() && app.betas);
-        // Switched on again with nothing to remove: no complaint.
-        app.keep_betas(true);
+        assert!(!folder.join(BETAS).exists() && !app.betas);
+        // Switched off again with nothing to remove: no complaint.
+        app.keep_betas(false);
         assert!(!app.log_text().contains("could not be saved"));
         // A chosen version: kept, read back, forgotten; a damaged file ignored.
         app.keep_version(Some("0.18.1".into()));

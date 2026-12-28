@@ -161,7 +161,7 @@ jobs:
           files=("$name-windows-x64.zip" "$name-macos.zip" "$name-linux-x64.tar.gz" "nbt-installer-core-$VERSION.nbtc")
           (cd dist && sha256sum "${files[@]}" >SHA256SUMS)
           cat >notes.md <<EOF
-          NBT Manager Installer $VERSION. It downloads the newest [NBT Manager release](https://github.com/NBTFoundry/manager/releases) when it starts, betas included unless you untick **Beta releases**, so the computer needs an internet connection. Built from $GITHUB_SHA by [this workflow run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID).
+          NBT Manager Installer $VERSION. It downloads the newest stable [NBT Manager release](https://github.com/NBTFoundry/manager/releases) when it starts, or the newest beta if you tick **Beta releases**, so the computer needs an internet connection. Built from $GITHUB_SHA by [this workflow run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID).
 
           | Download | For |
           | --- | --- |

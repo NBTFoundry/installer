@@ -38,7 +38,7 @@ Not affiliated with or endorsed by BMW AG or BlackBerry Limited. BMW, iDrive and
 NBT are trademarks of BMW AG; QNX is a trademark of BlackBerry Limited.
 
 - **Install** verifies and streams the signed release it downloaded at start
-  (the newest, betas included unless unticked, or an older one chosen),
+  (the newest stable one, the newest beta with **Beta releases** ticked, or an older one chosen),
   provisions the manager and registers its iDrive plugin.
 - **Update** stages a signed release on an existing installation with the
   release's own launcher, whatever launcher is installed. The update is confirmed
@@ -159,7 +159,7 @@ download runs.
   `nbt-manager-<version>-entrynav2.nbtr` (`platforms["linux3.12-armv7hf"].apps`). Connect switches to the unit it finds. Each
   unit keeps its own download and version choice. A release for another unit
   is never sent.
-- **Beta releases** (on by default) includes pre-releases. Unticked: the
+- **Beta releases** (off by default) includes pre-releases. Unticked: the
   newest stable release, even an older one than kept; kept for the next start.
 - **Version** (Newest by default) picks any release the catalog lists (betas
   only with the box ticked); kept for the next start, back to Newest when the
