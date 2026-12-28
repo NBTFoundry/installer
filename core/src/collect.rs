@@ -87,7 +87,7 @@ pub fn sections(unit: &Profile) -> Vec<Section> {
         section(
             "capture shim",
             format!(
-                "cat {state}/shim-state; ls -l {state}/hmi.env {state}/libnbt-capture.so /opt/sys/etc/starter.cfg"
+                "cat {state}/shim-state {state}/idrive-start {state}/idrive-crashed; ls -l {state}/hmi.env {state}/libnbt-capture.so /opt/sys/etc/starter.cfg"
             ),
             4096,
             15,

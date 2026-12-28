@@ -938,6 +938,24 @@ async fn coding_check(link: &Link, unit: &'static unit::Profile, events: &mpsc::
     }
 }
 
+/// What to tell the owner when the plugin's guard keeps it from working because
+/// iDrive crashed soon after its start (NBT Manager 0.58.0, NBT EVO).
+fn crash_note(status: &str) -> Option<&'static str> {
+    match status {
+        "paused-after-crashes" => Some(
+            "iDrive crashed twice in a row soon after starting, so it runs without NBT Manager \
+             this time. App Manager does not open until the next start of the head unit, which \
+             tries it again. Please send a report with Collect everything.",
+        ),
+        "off-after-crashes" => Some(
+            "NBT Manager has switched itself off because iDrive kept crashing soon after \
+             starting. iDrive works normally without it. Press Collect everything and send a \
+             report first; installing or updating NBT Manager switches it on again.",
+        ),
+        _ => None,
+    }
+}
+
 /// Whether iDrive loaded the plugin: the installed launcher's `--plugin-status`
 /// (read-only, like the bench tools), whose word it returns. Says nothing
 /// without the verb or on any error. With `warn`, "not-coded" (installed,
@@ -975,7 +993,10 @@ async fn plugin_status(
             )));
         }
         Some(status) => {
-            let _ = events.send(Event::Detail(format!("Plugin status: {status}.")));
+            let _ = events.send(match crash_note(status) {
+                Some(note) => Event::Note(note.into()),
+                None => Event::Detail(format!("Plugin status: {status}.")),
+            });
         }
         None => {
             let _ = events.send(Event::Detail(format!(
@@ -3233,6 +3254,17 @@ mod tests {
                 .starts_with("on -f hu-omap")
         );
         assert!(remote_shell("echo 'oops'", false).is_none());
+    }
+
+    #[test]
+    fn a_plugin_off_after_crashes_is_explained() {
+        let paused = crash_note("paused-after-crashes").unwrap();
+        assert!(paused.contains("next start of the head unit"));
+        let off = crash_note("off-after-crashes").unwrap();
+        assert!(off.contains("switched itself off") && off.contains("switches it on again"));
+        for other in ["loaded", "not-coded", "pending-restart", "no-idrive", ""] {
+            assert!(crash_note(other).is_none(), "{other}");
+        }
     }
 
     #[test]
