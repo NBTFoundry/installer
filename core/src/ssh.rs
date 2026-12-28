@@ -9,9 +9,12 @@ pub use transport::Output;
 use transport::{Counted, Link, execute, execute_streaming, printable};
 
 use crate::{
-    activation, bench, coding, discovery, evo_ssh, net, original_ssh, pair, screen, sweep,
-    third_party, unit,
+    activation, bench, coding, discovery, original_ssh, pair, screen, sweep, third_party, unit,
 };
+// Only the `evo_offline_unlock`-gated offer uses these (the flash itself lives
+// in evo_ssh and runs from there); in the default build they would be unused.
+#[cfg(feature = "evo_offline_unlock")]
+use crate::{evo_ssh, net};
 use rand::TryRng;
 use russh::{
     ChannelMsg, Preferred, client,
@@ -394,6 +397,28 @@ fn unreachable_address(host: &str) -> Option<String> {
              adapter's own network, so add a second fixed address under Advanced, for example \
              192.168.16.50 with mask 255.255.255.0."
     ))
+}
+
+/// Whether an offline starter.cfg unlock is a fit response to an online
+/// activation failure. It is, only when the online service could not be
+/// reached or declined to help; it is not when the service reported success
+/// (so SSH simply has not come up yet) or when the failure came from the head
+/// unit rejecting or mishandling the request. The strings are the ones
+/// `reconnect::after_activation` returns.
+///
+/// Note: an activation that errored because the ECU itself rejected a request
+/// currently reaches here as the same generic "did not complete" string as a
+/// service-unreachable failure; the raw ECU error is only logged, not returned.
+/// Distinguishing those two would need `after_activation` to carry the reason.
+/// Until then the evo_ssh.rs identification guard is the backstop that refuses
+/// to write unless the unit is positively a supported 007.xxx one.
+#[cfg_attr(not(feature = "evo_offline_unlock"), allow(dead_code))]
+fn offline_unlock_appropriate(error: &str) -> bool {
+    matches!(
+        error,
+        "The activation service reported failure; SSH is not enabled."
+            | "Activation did not complete and SSH did not become reachable."
+    )
 }
 
 fn activation_hint(method: ActivationMethod, host: &str) -> Option<String> {
@@ -2836,76 +2861,99 @@ async fn run<const ACTIONS: bool>(
                         let _ = events.send(Event::Note(format!(
                             "Online activation did not enable SSH ({error})."
                         )));
-                        if net::is_phone() {
+                        // The offline starter.cfg unlock is a persistent flash
+                        // write that can leave a head unit unable to boot, and
+                        // no pre-write diagnostic read can reliably tell a
+                        // supported 007.xxx unit from a 001_05x one
+                        // (evo_ssh.rs). It is therefore not offered
+                        // automatically unless the `evo_offline_unlock` feature
+                        // is built in.
+                        #[cfg(not(feature = "evo_offline_unlock"))]
+                        {
                             let _ = events.send(Event::Note(ACTIVATION_ORIGINAL_NBT.into()));
                             return error;
                         }
-                        let (send, receive) = oneshot::channel();
-                        if events
-                            .send(Event::ConfirmActivation {
-                                host: format!("{}:{}", settings.host, settings.port),
-                                hint: None,
-                                method: ActivationMethod::EvoOffline,
-                                respond: send,
-                            })
-                            .is_err()
-                        {
-                            return "Connection cancelled.";
-                        }
-                        let approved = tokio::select! {
-                            result = receive => result.unwrap_or(false),
-                            _ = commands.recv() => return "Connection cancelled.",
-                        };
-                        if !approved {
-                            let _ = events.send(Event::Note(
-                                "Offline unlock declined; SSH was not enabled.".into(),
-                            ));
+                        // Only offer after a failure that means the online
+                        // service could not be reached or declined to help,
+                        // never after the head unit itself rejected or
+                        // misbehaved, and never on the phone.
+                        #[cfg(feature = "evo_offline_unlock")]
+                        if net::is_phone() || !offline_unlock_appropriate(error) {
+                            let _ = events.send(Event::Note(ACTIVATION_ORIGINAL_NBT.into()));
                             return error;
                         }
-                        // The online attempt was steps 1-2; offline is step 3 of
-                        // seven, followed by opening SSH, login and the probe.
-                        (base, count) = (4, 7);
-                        phase(3, count, "Unlocking the NBT EVO offline");
-                        let _ = events.send(Event::Message("Unlocking the NBT EVO offline…"));
-                        let _ = events.send(Event::Note(format!(
+                        #[cfg(feature = "evo_offline_unlock")]
+                        let found = {
+                            let (send, receive) = oneshot::channel();
+                            if events
+                                .send(Event::ConfirmActivation {
+                                    host: format!("{}:{}", settings.host, settings.port),
+                                    hint: None,
+                                    method: ActivationMethod::EvoOffline,
+                                    respond: send,
+                                })
+                                .is_err()
+                            {
+                                return "Connection cancelled.";
+                            }
+                            let approved = tokio::select! {
+                                result = receive => result.unwrap_or(false),
+                                _ = commands.recv() => return "Connection cancelled.",
+                            };
+                            if !approved {
+                                let _ = events.send(Event::Note(
+                                    "Offline unlock declined; SSH was not enabled.".into(),
+                                ));
+                                return error;
+                            }
+                            // The online attempt was steps 1-2; offline is step 3 of
+                            // seven, followed by opening SSH, login and the probe.
+                            (base, count) = (4, 7);
+                            phase(3, count, "Unlocking the NBT EVO offline");
+                            let _ = events.send(Event::Message("Unlocking the NBT EVO offline…"));
+                            let _ = events.send(Event::Note(format!(
                             "Writing the inetd-only starter.cfg through the flash bootloader at {ip}; \
                              this is a persistent flash write and the head unit will restart."
                         )));
-                        let notes = events.clone();
-                        let offline = evo_ssh::enable_ssh(ip, &notes).await;
-                        match offline {
-                            Ok(()) => {
-                                let _ = events.send(Event::Note(
+                            let notes = events.clone();
+                            let offline = evo_ssh::enable_ssh(ip, &notes).await;
+                            match offline {
+                                Ok(()) => {
+                                    let _ = events.send(Event::Note(
                                     "Offline unlock written: stock SSH and telnet start with the head \
                                      unit's root password (the debug package stays off). Waiting for \
                                      the head unit to restart…"
                                         .into(),
                                 ));
-                                phase(base, count, "Opening the SSH connection");
-                                match reconnect::after_evo_unlock(
-                                    &settings,
-                                    &events,
-                                    &mut commands,
-                                    ip,
-                                    direct,
-                                )
-                                .await
-                                {
-                                    Ok(found) => found,
-                                    Err(error) => {
-                                        if error != "Connection cancelled." {
-                                            let _ = events.send(Event::Note(error.into()));
+                                    phase(base, count, "Opening the SSH connection");
+                                    match reconnect::after_evo_unlock(
+                                        &settings,
+                                        &events,
+                                        &mut commands,
+                                        ip,
+                                        direct,
+                                    )
+                                    .await
+                                    {
+                                        Ok(found) => found,
+                                        Err(error) => {
+                                            if error != "Connection cancelled." {
+                                                let _ = events.send(Event::Note(error.into()));
+                                            }
+                                            return error;
                                         }
-                                        return error;
                                     }
                                 }
+                                Err(error) => {
+                                    let _ = events.send(Event::Note(format!(
+                                        "Offline unlock failed: {error}"
+                                    )));
+                                    return "Enabling SSH failed.";
+                                }
                             }
-                            Err(error) => {
-                                let _ = events
-                                    .send(Event::Note(format!("Offline unlock failed: {error}")));
-                                return "Enabling SSH failed.";
-                            }
-                        }
+                        };
+                        #[cfg(feature = "evo_offline_unlock")]
+                        found
                     }
                 }
             }
@@ -4984,13 +5032,58 @@ mod tests {
         ));
     }
 
+    /// After an online activation failure the installer must NOT offer the
+    /// offline starter.cfg unlock by default: that write can leave a head unit
+    /// unable to boot and cannot be confirmed safe before it runs (evo_ssh.rs).
+    /// The flow ends on the online failure, having asked only about the online
+    /// service. (With the `evo_offline_unlock` feature the offer returns; see
+    /// `evo_online_failure_offers_offline_unlock_when_feature_on`.)
+    #[cfg(not(feature = "evo_offline_unlock"))]
     #[test]
-    fn evo_online_failure_offers_offline_unlock_and_can_be_declined() {
+    fn evo_online_failure_does_not_offer_offline_unlock_by_default() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener);
         let mut settings = settings(port, "test-secret");
         // Keep the gateway local and closed so no discovery or service is used.
+        settings.gateway = Some(std::net::Ipv4Addr::LOCALHOST);
+        let (send, receive) = mpsc::channel();
+        let _commands = start(settings, send);
+        let mut asked_service = false;
+        loop {
+            match next(&receive) {
+                Event::Message(_) | Event::Note(_) => {}
+                Event::ConfirmActivation {
+                    method, respond, ..
+                } => {
+                    assert_eq!(
+                        method,
+                        ActivationMethod::Service,
+                        "the offline unlock must never be offered by default"
+                    );
+                    asked_service = true;
+                    respond.send(true).unwrap();
+                }
+                Event::Finished(message) => {
+                    assert_eq!(
+                        message,
+                        "Activation did not complete and SSH did not become reachable."
+                    );
+                    break;
+                }
+                _ => panic!("unexpected event before the online failure"),
+            }
+        }
+        assert!(asked_service);
+    }
+
+    #[cfg(feature = "evo_offline_unlock")]
+    #[test]
+    fn evo_online_failure_offers_offline_unlock_when_feature_on() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let mut settings = settings(port, "test-secret");
         settings.gateway = Some(std::net::Ipv4Addr::LOCALHOST);
         let (send, receive) = mpsc::channel();
         let _commands = start(settings, send);
@@ -5016,9 +5109,24 @@ mod tests {
             }
         }
         assert!(asked_service && asked_offline);
-        assert!(matches!(
-            next(&receive),
-            Event::Finished("Activation did not complete and SSH did not become reachable.")
+    }
+
+    #[test]
+    fn offline_unlock_offered_only_for_service_reach_or_decline() {
+        // Offer only when the online service could not be reached or declined.
+        assert!(offline_unlock_appropriate(
+            "The activation service reported failure; SSH is not enabled."
+        ));
+        assert!(offline_unlock_appropriate(
+            "Activation did not complete and SSH did not become reachable."
+        ));
+        // Not when the service reported success (SSH just has not come up),
+        // nor on any other failure (e.g. one the head unit caused).
+        assert!(!offline_unlock_appropriate(
+            "Activation reported success, but SSH did not become reachable."
+        ));
+        assert!(!offline_unlock_appropriate(
+            "the head unit rejected the request"
         ));
     }
 

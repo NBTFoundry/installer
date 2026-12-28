@@ -19,6 +19,22 @@
 //!
 //! This is a persistent flash write. It supports the NBT EVO 007.xxx family
 //! (`007_001_016`, `030`, `039`, `049`, `051`); do not use it on 001_05x.
+//!
+//! Safety: the path fails closed. Before anything is erased, `flash_at` reads
+//! the head unit's software build over the diagnostic link and refuses unless
+//! it positively identifies a supported 007.xxx family (`identify_family`). A
+//! write is reported successful only after `checkMemory` confirms the image;
+//! if it does not, the transfer is retried while the bootloader session is
+//! still open, and a write that cannot be verified is reported as a failure
+//! that leaves the unit needing power and a retry — never as success.
+//!
+//! The desktop installer does not offer this path automatically: the only
+//! identifier that names the 007-vs-001 family lives in
+//! `/opt/sys/etc/nbt_version.txt`, reachable over SSH (i.e. only *after* this
+//! unlock), so a pre-write diagnostic read cannot be relied on to tell a
+//! supported 007.xxx unit from a 001_05x one on real hardware. The offer in
+//! `ssh.rs` is therefore compiled out unless the `evo_offline_unlock` feature
+//! is enabled; the guard here still runs for any direct caller and for tests.
 
 use crate::{net, ssh::Event};
 use num_bigint::BigUint;
@@ -87,6 +103,11 @@ const READ_FTIMING: &[u8] = &[0x22, 0x25, 0x04];
 const READ_RASS: &[u8] = &[0x22, 0xf1, 0x00];
 const READ_ADS: &[u8] = &[0x22, 0xf1, 0x86];
 const READ_VIN: &[u8] = &[0x22, 0xf1, 0x90];
+// Software and hardware parts (the self test's `headunit` check reads the same
+// DID). On the NBT EVO its answer lists the SVK package versions as ASCII
+// `DDD_DDD_DDD` tokens (`007_030_001`, `001_056_001`, …): the leading group is
+// the firmware family the flash container must match.
+const READ_SWHW: &[u8] = &[0x22, 0xf1, 0x01];
 const CHECK_PROG_DEPS: &[u8] = &[0x31, 0x01, 0xff, 0x01];
 
 // BMW BTLD 00001FFD L3 key (RSA-1024, e = 3), the same public material
@@ -708,6 +729,37 @@ async fn l3_auth(
     Ok(())
 }
 
+/// What to do with a negative response to a TransferData (`36`) request, per
+/// ISO 14229.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransferNrc {
+    /// Treat the block as accepted and move on. The whole-image `checkMemory`
+    /// (ICV) remains the authority on whether the write is good.
+    Advance,
+    /// Retransmit the same block.
+    Resend,
+    /// The block was not written: stop and let the caller retry or report.
+    Fail,
+}
+
+/// Decide a TransferData negative response. `attempt` is 0 for the first send
+/// of this block, >0 for a retransmit.
+///
+/// 0x73 (wrongBlockSequenceCounter) does NOT confirm that the block was
+/// written. On the first send it is a genuine sequence error, so the block is
+/// not counted as written. On a retransmit it most likely means the bootloader
+/// already accepted the earlier copy of this block and expects the next one, so
+/// we advance — but only because `checkMemory` verifies the whole image before
+/// the write is ever called a success.
+fn transfer_data_nrc(code: u8, attempt: usize) -> TransferNrc {
+    match code {
+        0x73 if attempt > 0 => TransferNrc::Advance,
+        0x73 => TransferNrc::Fail,
+        0x21 | 0x7f => TransferNrc::Resend,
+        _ => TransferNrc::Fail,
+    }
+}
+
 async fn transfer_block(
     client: &mut Client,
     sequence: u8,
@@ -742,15 +794,19 @@ async fn transfer_block(
                 }
                 Ok(response) if is_neg(&response) => {
                     let code = nrc(&response);
-                    if code == 0x73 {
-                        return (true, Some("0x73-advance".to_string()));
+                    match transfer_data_nrc(code, attempt) {
+                        TransferNrc::Advance => {
+                            return (true, Some(format!("NRC 0x{code:02X} on resend",)));
+                        }
+                        TransferNrc::Resend => {
+                            last = format!("NRC 0x{code:02X} (resend)");
+                            sleep(Duration::from_millis(200)).await;
+                            break;
+                        }
+                        TransferNrc::Fail => {
+                            return (false, Some(format!("NRC 0x{code:02X} {}", nrc_name(code))));
+                        }
                     }
-                    if code == 0x21 || code == 0x7f {
-                        last = format!("NRC 0x{code:02X} (resend)");
-                        sleep(Duration::from_millis(200)).await;
-                        break;
-                    }
-                    return (false, Some(format!("NRC 0x{code:02X} {}", nrc_name(code))));
                 }
                 Ok(response) => {
                     detail(
@@ -807,8 +863,57 @@ async fn apply_flash(
     )
     .await;
     if !erase_ok || !positive(&erase) {
-        return Err("the bootloader refused to erase memory (31 FF00)".into());
+        return Err("the bootloader refused to erase memory (31 FF00); nothing was written".into());
     }
+    // starter.cfg is now erased. From here the unit MUST end with a complete,
+    // checkMemory-verified image: a half-written starter.cfg is the state that
+    // can stop the head unit booting. If the first pass does not verify, retry
+    // the transfer while the bootloader session is still open before giving up.
+    match write_and_verify(client, image, events).await {
+        Ok(()) => {}
+        Err(first) => {
+            detail(
+                events,
+                format!("Offline unlock: the write did not verify ({first}); retrying"),
+            );
+            note(
+                events,
+                "The starter.cfg write did not verify. Retrying now — keep the car powered and \
+                 the cable connected; do not switch the head unit off.",
+            );
+            if let Err(second) = write_and_verify(client, image, events).await {
+                return Err(format!(
+                    "the starter.cfg write could not be verified after a retry ({second}). \
+                     starter.cfg on the head unit is erased or only partly written, so the unit \
+                     may not boot until it is rewritten. Keep the car powered and the cable \
+                     connected and press Connect to run the unlock again; do not switch the head \
+                     unit off until a retry reports success."
+                ));
+            }
+        }
+    }
+    tx(
+        client,
+        CHECK_PROG_DEPS,
+        "31 01 FF01 checkProgDeps",
+        false,
+        events,
+    )
+    .await;
+    Ok(())
+}
+
+/// Downloads `image` to the erased block and confirms it with `checkMemory`
+/// (ICV). Returns `Ok` only when `checkMemory` positively confirms the image;
+/// a refused download, a block that does not transfer, a refused
+/// `transferExit`, or a `checkMemory` that does not confirm is an error so the
+/// caller can retry or report an unverified write. It does not erase: the
+/// caller erases once, then may call this more than once on the same block.
+async fn write_and_verify(
+    client: &mut Client,
+    image: &[u8],
+    events: &mpsc::Sender<Event>,
+) -> Result<(), String> {
     let (download, download_ok) = tx(
         client,
         &request_download(0, image.len()),
@@ -817,7 +922,7 @@ async fn apply_flash(
         events,
     )
     .await;
-    if !download_ok {
+    if !download_ok || !positive(&download) {
         return Err("the bootloader refused the download request (34)".into());
     }
     let block_size = download.as_deref().map(parse_block_length).unwrap_or(0x400);
@@ -834,7 +939,7 @@ async fn apply_flash(
         let (ok, note) = transfer_block(client, sequence, chunk, events).await;
         if !ok {
             return Err(format!(
-                "writing starter.cfg failed at block {}/{}: {}; the existing configuration is intact",
+                "writing starter.cfg stopped at block {}/{}: {}",
                 index + 1,
                 blocks,
                 note.unwrap_or_default()
@@ -860,7 +965,7 @@ async fn apply_flash(
 
     let (exit, exit_ok) = tx(client, &[SID_TX], "37 transferExit", true, events).await;
     if !exit_ok || !positive(&exit) {
-        return Err("the bootloader refused to finish the transfer (37)".into());
+        return Err("the bootloader did not accept transferExit (37)".into());
     }
     let (check, check_ok) = tx(
         client,
@@ -871,19 +976,11 @@ async fn apply_flash(
     )
     .await;
     if !check_ok || !positive(&check) {
-        detail(
-            events,
-            "Offline unlock: checkMemory did not confirm; finishing anyway",
+        return Err(
+            "checkMemory did not confirm the written image (31 01 0202); the write is unverified"
+                .into(),
         );
     }
-    tx(
-        client,
-        CHECK_PROG_DEPS,
-        "31 01 FF01 checkProgDeps",
-        false,
-        events,
-    )
-    .await;
     Ok(())
 }
 
@@ -977,6 +1074,96 @@ async fn teardown(client: &mut Client, events: &mpsc::Sender<Event>) -> bool {
     wait_for_app(client, 25, events).await
 }
 
+/// What the embedded container was made for, as read before any write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Family {
+    /// A supported NBT EVO 007.xxx build (the container's family).
+    Supported,
+    /// A build that was read but is not 007.xxx (e.g. a 001_05x unit): the
+    /// container must not be written.
+    Unsupported,
+    /// No build identifier could be read over the diagnostic link.
+    Unknown,
+}
+
+/// Finds the SVK package-version tokens (`DDD_DDD_DDD`) in a parts listing and
+/// classifies the head unit. A 007-family token means supported; any other
+/// package version with no 007 token means unsupported; no token at all is
+/// unknown. Fails closed: anything the scan does not positively recognise as
+/// 007 is never treated as supported.
+fn classify_parts(text: &str) -> (Family, Option<String>) {
+    let bytes = text.as_bytes();
+    let mut supported: Option<String> = None;
+    let mut other: Option<String> = None;
+    let is_version = |slice: &[u8]| -> bool {
+        // DDD_DDD_DDD: three groups of three digits joined by '_'.
+        slice.len() == 11
+            && slice[3] == b'_'
+            && slice[7] == b'_'
+            && slice.iter().enumerate().all(|(i, b)| {
+                if i == 3 || i == 7 {
+                    *b == b'_'
+                } else {
+                    b.is_ascii_digit()
+                }
+            })
+    };
+    let mut i = 0;
+    while i + 11 <= bytes.len() {
+        let window = &bytes[i..i + 11];
+        // A token must stand alone, not be the middle of a longer digit run.
+        let left_ok = i == 0 || !bytes[i - 1].is_ascii_digit();
+        let right_ok = i + 11 == bytes.len() || !bytes[i + 11].is_ascii_digit();
+        if left_ok && right_ok && is_version(window) {
+            let token = String::from_utf8_lossy(window).into_owned();
+            if token.starts_with("007_") {
+                supported.get_or_insert(token);
+            } else {
+                other.get_or_insert(token);
+            }
+            i += 11;
+        } else {
+            i += 1;
+        }
+    }
+    if let Some(token) = supported {
+        (Family::Supported, Some(token))
+    } else if let Some(token) = other {
+        (Family::Unsupported, Some(token))
+    } else {
+        (Family::Unknown, None)
+    }
+}
+
+/// Reads the head unit's software build over the diagnostic link (before
+/// anything is erased) and decides whether the 007.xxx container may be
+/// written. Fails closed: a missing or negative answer, or one with no
+/// recognised 007 package version, is never `Supported`.
+async fn identify_family(
+    client: &mut Client,
+    events: &mpsc::Sender<Event>,
+) -> (Family, Option<String>) {
+    let response = match client.request(ADDR_HU, READ_SWHW).await {
+        Ok(response) if response.first() == Some(&0x62) && response.len() > 3 => response,
+        _ => return (Family::Unknown, None),
+    };
+    let text: String = response[3..]
+        .iter()
+        .map(|&b| {
+            if b.is_ascii_graphic() || b == b' ' {
+                b as char
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let (family, build) = classify_parts(&text);
+    if let Some(build) = &build {
+        detail(events, format!("Offline unlock: head unit build {build}"));
+    }
+    (family, build)
+}
+
 async fn read_vin(client: &mut Client, events: &mpsc::Sender<Event>) -> Option<String> {
     let response = client.request(ADDR_HU, READ_VIN).await.ok()?;
     if is_neg(&response) || response.len() < 4 {
@@ -1011,23 +1198,69 @@ async fn flash_at(
         .await
         .map_err(|error| format!("could not reach the vehicle gateway at {ip}:{port}: {error}"))?;
     let _ = read_vin(&mut client, events).await;
-    let result = apply_flash(&mut client, image, events).await;
-    client.stop_tp();
-    let teardown_ok = teardown(&mut client, events).await;
-    client.close().await;
-    match result {
-        Ok(()) if teardown_ok => {
+    // Fail closed before touching flash: only write when the head unit
+    // positively identifies a supported 007.xxx build.
+    match identify_family(&mut client, events).await {
+        (Family::Supported, build) => {
             note(
                 events,
-                format!("Offline unlock: {what} written to {TARGET}; the head unit is restarting."),
+                format!(
+                    "Head unit identified as NBT EVO build {} (007.xxx); the offline unlock supports it.",
+                    build.as_deref().unwrap_or("(unknown)")
+                ),
             );
-            Ok(())
         }
-        Ok(()) => Err(format!(
-            "{what} was written, but the head unit did not confirm returning to its normal app; wait a minute and press Connect"
-        )),
+        (Family::Unsupported, build) => {
+            client.close().await;
+            return Err(format!(
+                "the head unit reports build {}, which the offline unlock does not support (it is \
+                 built for the NBT EVO 007.xxx family only). Nothing was erased or written.",
+                build.as_deref().unwrap_or("(unknown)")
+            ));
+        }
+        (Family::Unknown, _) => {
+            client.close().await;
+            return Err(
+                "could not read the head unit's software build over the diagnostic link, so the \
+                 offline unlock cannot confirm this is a supported NBT EVO 007.xxx unit. Nothing \
+                 was erased or written."
+                    .into(),
+            );
+        }
+    }
+    let result = apply_flash(&mut client, image, events).await;
+    client.stop_tp();
+    match result {
+        Ok(()) => {
+            // Verified write: bring the unit back to its app (this resets it).
+            let teardown_ok = teardown(&mut client, events).await;
+            client.close().await;
+            if teardown_ok {
+                note(
+                    events,
+                    format!(
+                        "Offline unlock: {what} written to {TARGET}; the head unit is restarting."
+                    ),
+                );
+                Ok(())
+            } else {
+                Err(format!(
+                    "{what} was written, but the head unit did not confirm returning to its normal app; wait a minute and press Connect"
+                ))
+            }
+        }
         Err(error) => {
-            let _ = teardown_ok;
+            // The write failed or could not be verified, so starter.cfg may be
+            // erased or only partly written. Do NOT reset the unit here: a
+            // reset would boot that half-written config, which is the state
+            // that can stop it starting. Leave it powered in its bootloader so
+            // a retry can rewrite it, and only drop our socket.
+            detail(
+                events,
+                "Offline unlock: leaving the head unit in its flash bootloader (no reset) after an \
+                 unverified write",
+            );
+            client.close().await;
             Err(error)
         }
     }
@@ -1105,6 +1338,39 @@ mod tests {
         session: u8,
         seed: [u8; 8],
         received: Vec<u8>,
+        /// Payload returned for `22 F1 01` (software/hardware parts). Empty =
+        /// a too-short answer, so the family cannot be read.
+        swhw: Vec<u8>,
+        /// Set when `31 FF00 eraseMemory` was requested.
+        erase_requested: bool,
+        /// How many `34 requestDownload` requests arrived (one per write pass).
+        downloads: usize,
+        /// How many `checkMemory` requests arrived.
+        checks: usize,
+        /// Answer the first this-many `checkMemory` requests negatively.
+        check_fail_first: usize,
+        /// Fail this block sequence number with a hard NRC, this many times.
+        fail_block: Option<u8>,
+        fail_block_remaining: usize,
+    }
+
+    impl Default for MockState {
+        fn default() -> Self {
+            Self {
+                energy: 0,
+                extended: 0,
+                session: 0x01,
+                seed: [0; 8],
+                received: Vec::new(),
+                swhw: b"SVK 007_030_001 NBTevo_X20511I".to_vec(),
+                erase_requested: false,
+                downloads: 0,
+                checks: 0,
+                check_fail_first: 0,
+                fail_block: None,
+                fail_block_remaining: 0,
+            }
+        }
     }
 
     fn hsfz_reply(uds: &[u8]) -> Vec<u8> {
@@ -1154,6 +1420,11 @@ mod tests {
                 reply.extend_from_slice(b"WBAJM1102JB208722");
                 reply
             }
+            [0x22, 0xf1, 0x01] => {
+                let mut reply = vec![0x62, 0xf1, 0x01];
+                reply.extend_from_slice(&state.swhw);
+                reply
+            }
             [0x27, 0x11, ..] => {
                 state.seed = *b"SEED1234";
                 let mut reply = vec![0x67, 0x11];
@@ -1178,14 +1449,36 @@ mod tests {
                 }
             }
             [0x2e, 0xf1, 0x5a, ..] => vec![0x6e, 0xf1, 0x5a],
-            [0x31, 0x01, 0xff, 0x00, ..] => vec![0x71, 0x01, 0xff, 0x00],
-            [0x34, ..] => vec![0x74, 0x20, 0x10, 0x00],
+            [0x31, 0x01, 0xff, 0x00, ..] => {
+                state.erase_requested = true;
+                vec![0x71, 0x01, 0xff, 0x00]
+            }
+            [0x34, ..] => {
+                // A new write pass: count it and start the received image over.
+                state.downloads += 1;
+                state.received.clear();
+                vec![0x74, 0x20, 0x10, 0x00]
+            }
             [0x36, sequence, rest @ ..] if !rest.is_empty() => {
-                state.received.extend_from_slice(rest);
-                vec![0x76, *sequence]
+                if state.fail_block == Some(*sequence) && state.fail_block_remaining > 0 {
+                    state.fail_block_remaining -= 1;
+                    // requestOutOfRange: a hard failure, not a resend.
+                    vec![0x7f, 0x36, 0x31]
+                } else {
+                    state.received.extend_from_slice(rest);
+                    vec![0x76, *sequence]
+                }
             }
             [0x37] => vec![0x77],
-            [0x31, 0x01, 0x02, 0x02, ..] => vec![0x71, 0x01, 0x02, 0x02],
+            [0x31, 0x01, 0x02, 0x02, ..] => {
+                state.checks += 1;
+                if state.checks <= state.check_fail_first {
+                    // conditionsNotCorrect: checkMemory did not confirm.
+                    vec![0x7f, 0x31, 0x22]
+                } else {
+                    vec![0x71, 0x01, 0x02, 0x02]
+                }
+            }
             [0x31, 0x01, 0xff, 0x01] => vec![0x71, 0x01, 0xff, 0x01],
             [0x28, 0x00, 0x01] => vec![0x68, 0x00, 0x01],
             [0x85, 0x01] => vec![0xc5, 0x01],
@@ -1198,19 +1491,15 @@ mod tests {
         Some(reply)
     }
 
-    #[tokio::test]
-    async fn mock_flash_writes_the_container_authenticates_and_restores_the_app() {
+    /// Runs `flash_at` against a fake bootloader driven by `state`, and returns
+    /// the result together with the notes it emitted.
+    async fn run_flash(
+        state: Arc<std::sync::Mutex<MockState>>,
+    ) -> (Result<(), String>, Vec<Event>) {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .unwrap();
         let port = listener.local_addr().unwrap().port();
-        let state = Arc::new(std::sync::Mutex::new(MockState {
-            energy: 0,
-            extended: 0,
-            session: 0x01,
-            seed: [0; 8],
-            received: Vec::new(),
-        }));
         let server_state = Arc::clone(&state);
         let server = tokio::spawn(async move {
             loop {
@@ -1248,16 +1537,161 @@ mod tests {
         let (events, notes) = mpsc::channel();
         let result = flash_at(Ipv4Addr::LOCALHOST, port, INETD_CONTAINER, "SSH", &events).await;
         server.abort();
+        drop(events);
+        (result, notes.try_iter().collect())
+    }
+
+    fn has_note(notes: &[Event], needle: &str) -> bool {
+        notes
+            .iter()
+            .any(|event| matches!(event, Event::Note(text) if text.contains(needle)))
+    }
+
+    #[tokio::test]
+    async fn mock_flash_writes_the_container_authenticates_and_restores_the_app() {
+        let state = Arc::new(std::sync::Mutex::new(MockState::default()));
+        let (result, notes) = run_flash(Arc::clone(&state)).await;
         assert!(result.is_ok(), "{result:?}");
         let state = state.lock().unwrap();
         assert_eq!(state.received, INETD_CONTAINER);
+        assert_eq!(state.downloads, 1, "one write pass on the happy path");
         assert_eq!(state.session, 0x01);
         assert_eq!(state.energy, 0);
         assert_eq!(state.extended, 0);
+        assert!(has_note(&notes, "SSH written"));
+    }
+
+    // A: wrong firmware family -> refused before anything is erased.
+    #[tokio::test]
+    async fn wrong_firmware_family_is_refused_before_any_erase() {
+        let state = Arc::new(std::sync::Mutex::new(MockState {
+            swhw: b"SVK 001_056_001 E16382A".to_vec(),
+            ..MockState::default()
+        }));
+        let (result, _notes) = run_flash(Arc::clone(&state)).await;
+        let error = result.expect_err("a 001_05x unit must be refused");
+        assert!(error.contains("does not support"), "{error}");
+        assert!(error.contains("001_056_001"), "{error}");
+        let state = state.lock().unwrap();
+        assert!(!state.erase_requested, "nothing may be erased");
+        assert_eq!(state.downloads, 0);
+        assert!(state.received.is_empty());
+    }
+
+    // A: identification cannot be read -> refused before anything is erased.
+    #[tokio::test]
+    async fn unreadable_identification_is_refused() {
+        let state = Arc::new(std::sync::Mutex::new(MockState {
+            swhw: Vec::new(),
+            ..MockState::default()
+        }));
+        let (result, _notes) = run_flash(Arc::clone(&state)).await;
+        let error = result.expect_err("an unreadable build must be refused");
+        assert!(error.contains("could not read"), "{error}");
+        let state = state.lock().unwrap();
+        assert!(!state.erase_requested, "nothing may be erased");
+        assert_eq!(state.downloads, 0);
+    }
+
+    // B/D: checkMemory not confirming is an error, the transfer is retried
+    // while the session is open, and a retry that verifies ends in success.
+    #[tokio::test]
+    async fn checkmemory_negative_is_retried_then_succeeds() {
+        let state = Arc::new(std::sync::Mutex::new(MockState {
+            check_fail_first: 1,
+            ..MockState::default()
+        }));
+        let (result, _notes) = run_flash(Arc::clone(&state)).await;
+        assert!(result.is_ok(), "{result:?}");
+        let state = state.lock().unwrap();
+        assert_eq!(state.downloads, 2, "the transfer is retried");
+        assert!(state.checks >= 2);
+        assert_eq!(state.received, INETD_CONTAINER);
+    }
+
+    // B: checkMemory that never confirms is reported as a failure, never
+    // as success, with truthful state and a keep-powered instruction.
+    #[tokio::test]
+    async fn checkmemory_never_confirms_is_an_error_not_success() {
+        let state = Arc::new(std::sync::Mutex::new(MockState {
+            check_fail_first: 99,
+            ..MockState::default()
+        }));
+        let (result, notes) = run_flash(Arc::clone(&state)).await;
+        let error = result.expect_err("an unverified write must not be a success");
         assert!(
-            notes
-                .try_iter()
-                .any(|event| matches!(event, Event::Note(text) if text.contains("SSH written")))
+            error.contains("could not be verified after a retry"),
+            "{error}"
+        );
+        assert!(error.contains("Keep the car powered"), "{error}");
+        assert!(!has_note(&notes, "SSH written"));
+        assert_eq!(state.lock().unwrap().downloads, 2);
+    }
+
+    // C: a block failing after the erase -> truthful message (never "intact"),
+    // and the transfer is retried.
+    #[tokio::test]
+    async fn block_failure_after_erase_is_truthful_and_retried() {
+        let state = Arc::new(std::sync::Mutex::new(MockState {
+            // Fail block 2 on every pass: both the first write and the retry
+            // stop there.
+            fail_block: Some(2),
+            fail_block_remaining: usize::MAX,
+            ..MockState::default()
+        }));
+        let (result, _notes) = run_flash(Arc::clone(&state)).await;
+        let error = result.expect_err("a block that will not write must fail");
+        assert!(
+            !error.contains("intact"),
+            "must not claim the config is intact: {error}"
+        );
+        assert!(error.contains("erased or only partly written"), "{error}");
+        assert!(error.contains("Keep the car powered"), "{error}");
+        assert_eq!(state.lock().unwrap().downloads, 2, "the write is retried");
+    }
+
+    // C: a block that fails once but writes on the retry ends in success.
+    #[tokio::test]
+    async fn block_failure_on_first_pass_recovers_on_retry() {
+        let state = Arc::new(std::sync::Mutex::new(MockState {
+            fail_block: Some(2),
+            fail_block_remaining: 1,
+            ..MockState::default()
+        }));
+        let (result, _notes) = run_flash(Arc::clone(&state)).await;
+        assert!(result.is_ok(), "{result:?}");
+        let state = state.lock().unwrap();
+        assert_eq!(state.downloads, 2);
+        assert_eq!(state.received, INETD_CONTAINER);
+    }
+
+    // D: NRC 0x73 (wrongBlockSequenceCounter) is not a confirmation. A
+    // first-send 0x73 does not count the block as written; only a resend
+    // (attempt > 0) advances, and even then checkMemory stays the authority.
+    #[test]
+    fn nrc_0x73_counts_as_written_only_on_a_resend() {
+        assert_eq!(transfer_data_nrc(0x73, 0), TransferNrc::Fail);
+        assert_eq!(transfer_data_nrc(0x73, 1), TransferNrc::Advance);
+        assert_eq!(transfer_data_nrc(0x21, 0), TransferNrc::Resend);
+        assert_eq!(transfer_data_nrc(0x7f, 0), TransferNrc::Resend);
+        assert_eq!(transfer_data_nrc(0x31, 0), TransferNrc::Fail);
+    }
+
+    #[test]
+    fn classify_parts_fails_closed() {
+        assert_eq!(classify_parts("SVK 007_030_001").0, Family::Supported);
+        assert_eq!(
+            classify_parts("junk 001_056_001 more").0,
+            Family::Unsupported
+        );
+        assert_eq!(classify_parts("no version here").0, Family::Unknown);
+        assert_eq!(classify_parts("").0, Family::Unknown);
+        // A longer digit run must not be mistaken for a package version.
+        assert_eq!(classify_parts("1234567890123").0, Family::Unknown);
+        // A 007 token anywhere wins over other families in the same listing.
+        assert_eq!(
+            classify_parts("001_056_001 007_049_001").0,
+            Family::Supported
         );
     }
 }

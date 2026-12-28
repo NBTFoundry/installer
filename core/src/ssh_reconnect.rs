@@ -78,7 +78,9 @@ pub(super) async fn after_activation(
 }
 
 /// Waits for the NBT EVO to restart after the offline starter.cfg flash: the
-/// write only takes effect after the reboot, which takes about a minute.
+/// write only takes effect after the reboot, which takes about a minute. Only
+/// called from the `evo_offline_unlock`-gated offer in `ssh.rs`.
+#[cfg_attr(not(feature = "evo_offline_unlock"), allow(dead_code))]
 pub(super) async fn after_evo_unlock(
     settings: &Settings,
     events: &mpsc::Sender<Event>,

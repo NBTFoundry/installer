@@ -39,6 +39,14 @@ serde_json = { version = "1", optional = true }
 # The phone app downloads its own and leaves this off.
 fetch = ["dep:tokio-rustls", "dep:webpki-roots", "dep:serde_json"]
 
+# Offering the NBT EVO offline starter.cfg unlock after an online activation
+# failure (ssh.rs). OFF by default: the write is a persistent flash write that
+# can leave a head unit unable to boot, and no pre-write diagnostic read can
+# reliably tell a supported 007.xxx unit from a 001_05x one (evo_ssh.rs). The
+# flash code and its fail-closed identification guard stay compiled and tested
+# either way; only the automatic offer is gated.
+evo_offline_unlock = []
+
 # Tying sockets to a network: libandroid's calls, or IP_BOUND_IF on iOS (net.rs).
 [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
 libc = "0.2"

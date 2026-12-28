@@ -449,9 +449,25 @@ unit chosen in the **Head unit** selector (for an NBT, choose
      messages.
   3. It connects again.
   4. If the activation service cannot be reached or reports failure, and SSH
-     still does not answer, the installer offers an **Offline unlock** as a
-     separate confirmation. On approval (`core/src/evo_ssh.rs`, the same L3
-     bootloader/SWDL path as `Xayanix/nbt-evo-ssh-unlocker`) it enters the
+     still does not answer, an **Offline unlock** path exists as a separate,
+     flash-writing fallback. It is **not offered automatically**: the only
+     identifier that names the 007.xxx-vs-001_05x firmware family lives in
+     `/opt/sys/etc/nbt_version.txt`, reachable only over SSH (i.e. after this
+     unlock), so no pre-write diagnostic read can reliably confirm a unit is a
+     supported 007.xxx one before the write. The automatic offer is therefore
+     compiled out unless the crate is built with the `evo_offline_unlock`
+     feature; the flash code and its guard stay compiled and tested either way.
+     When the path does run (`core/src/evo_ssh.rs`, the same L3
+     bootloader/SWDL path as `Xayanix/nbt-evo-ssh-unlocker`) it first reads the
+     head unit's software build over the diagnostic link and **refuses, before
+     anything is erased, unless it positively identifies a supported 007.xxx
+     family** (`identify_family`; a 001_05x unit or an unreadable build is
+     refused). A write is reported successful only after `checkMemory` confirms
+     the image; if it does not, the transfer is retried while the bootloader
+     session is open, and a write that still cannot be verified is reported as
+     a failure that leaves the unit needing power and a retry — never as
+     success, and never as "the configuration is intact" once the erase has
+     run. On approval it enters the
      head unit's flash bootloader through the gateway, authenticates with the
      published L3 key (`27 11`/`27 12`) and writes a no-signature WOODOO file
      copy to `/fs/sda0/opt/sys/etc/starter.cfg`, then restarts the head unit.
