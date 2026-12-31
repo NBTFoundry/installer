@@ -28,7 +28,7 @@ fn message(status: Status) -> &'static str {
             "The two readings differed. The head unit may still be restarting. Wait for it to finish."
         }
         Status::Unconfirmed => {
-            "No reliable result. Check the gateway address and cable after any programming has finished."
+            "No reliable result. Check the gateway address, cable and ignition after any programming has finished."
         }
     }
 }
