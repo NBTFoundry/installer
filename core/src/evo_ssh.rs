@@ -52,6 +52,8 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 
+pub mod display_check;
+
 pub const DIAG_PORT: u16 = 6801;
 const TARGET: &str = "/fs/sda0/opt/sys/etc/starter.cfg";
 const INETD_SHA256: &str = "bc00ac0153513ac098cdee0cc15655328af0d64e770576a0bc27cb8d2ffc888b";
@@ -1536,7 +1538,7 @@ mod tests {
         }
     }
 
-    fn hsfz_reply(uds: &[u8]) -> Vec<u8> {
+    pub(super) fn hsfz_reply(uds: &[u8]) -> Vec<u8> {
         let mut frame = Vec::with_capacity(8 + uds.len());
         frame.extend_from_slice(&((uds.len() + 2) as u32).to_be_bytes());
         frame.extend_from_slice(&1u16.to_be_bytes());
