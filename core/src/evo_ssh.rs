@@ -44,9 +44,12 @@ use std::{
     sync::{Arc, mpsc},
     time::Duration,
 };
+#[cfg(test)]
+use tests::{OwnedReadHalf, OwnedWriteHalf};
+#[cfg(not(test))]
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::tcp::{OwnedReadHalf, OwnedWriteHalf},
     sync::Mutex,
     task::JoinHandle,
     time::{Instant, sleep, timeout},
@@ -372,6 +375,15 @@ struct Client {
 
 impl Client {
     async fn connect(host: Ipv4Addr, port: u16) -> Result<Self, String> {
+        #[cfg(test)]
+        if let Some(connection) = tests::connection_for_task() {
+            return Ok(Self {
+                host,
+                port,
+                connection: Some(connection),
+                tp: None,
+            });
+        }
         let target = SocketAddr::from((host, port));
         let stream = timeout(CONNECT_TIMEOUT, net::car_tcp(target))
             .await
@@ -379,6 +391,9 @@ impl Client {
             .map_err(|error| format!("{target}: {error}"))?;
         let _ = stream.set_nodelay(true);
         let (reader, writer) = stream.into_split();
+        #[cfg(test)]
+        let (reader, writer): (OwnedReadHalf, OwnedWriteHalf) =
+            (Box::new(reader), Box::new(writer));
         Ok(Self {
             host,
             port,
@@ -885,7 +900,8 @@ async fn apply_flash(
                 return Err(format!(
                     "the starter.cfg write could not be verified after a retry ({second}). \
                      starter.cfg on the head unit is erased or only partly written, so the unit \
-                     may not boot until it is rewritten. Keep the car powered and the cable \
+                     may not boot until it is rewritten. Do not reset the head unit. \
+                     Keep the car powered and the cable \
                      connected and press Connect to run the unlock again; do not switch the head \
                      unit off until a retry reports success."
                 ));
@@ -984,34 +1000,78 @@ async fn write_and_verify(
     Ok(())
 }
 
-async fn wait_for_app(
-    client: &mut Client,
-    timeout_secs: u64,
-    events: &mpsc::Sender<Event>,
-) -> bool {
-    client.shutdown().await;
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(timeout_secs) {
-        sleep(Duration::from_secs(2)).await;
-        if client.reopen().await.is_err() {
-            continue;
-        }
-        let response = tx(client, READ_ADS, "22 F186 state", true, events).await.0;
-        if state(&response) == Some(0x01) {
-            detail(
-                events,
-                format!(
-                    "Offline unlock: head unit back in app after {:.0}s",
-                    start.elapsed().as_secs_f64()
-                ),
-            );
-            return true;
-        }
-    }
-    false
+// A default diagnostic session can coexist with flash energy mode and a black
+// display. Only count consecutive, complete samples from separate polls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AppMode {
+    Normal,
+    FlashEnergy,
 }
 
-async fn teardown(client: &mut Client, events: &mpsc::Sender<Event>) -> bool {
+fn default_session(session: &[u8]) -> bool {
+    session == [0x62, 0xf1, 0x86, 0x01, 0x81]
+}
+
+fn app_mode(energy: &[u8], extended: &[u8]) -> Option<AppMode> {
+    match (energy, extended) {
+        ([0x62, 0x10, 0x0a, 0], [0x62, 0x10, 0x0e, 0]) => Some(AppMode::Normal),
+        ([0x62, 0x10, 0x0a, 3], [0x62, 0x10, 0x0e, 0 | 1]) => Some(AppMode::FlashEnergy),
+        _ => None,
+    }
+}
+
+async fn poll_app_mode(client: &mut Client, events: &mpsc::Sender<Event>) -> Option<AppMode> {
+    client.reopen().await.ok()?;
+    let session = tx(client, READ_ADS, "22 F186 state", true, events)
+        .await
+        .0?;
+    if !default_session(&session) {
+        return None;
+    }
+    let energy = tx(client, READ_ENERGY, "22 100A EnergyMode", true, events)
+        .await
+        .0?;
+    let extended = tx(client, READ_EXTMODE, "22 100E ExtendedMode", true, events)
+        .await
+        .0?;
+    app_mode(&energy, &extended)
+}
+
+async fn wait_for_app(client: &mut Client, events: &mpsc::Sender<Event>) -> Option<AppMode> {
+    client.shutdown().await;
+    // Match the SSH restart window. Early 03 replies may predate the reboot.
+    // Only the final consecutive pair, both taken in the last ten seconds,
+    // can establish persistent flash energy. A missed poll breaks the pair.
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let late = deadline - Duration::from_secs(10);
+    let mut previous = None;
+    let mut persistent_flash = false;
+    loop {
+        sleep(Duration::from_secs(2).min(deadline.saturating_duration_since(Instant::now()))).await;
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        // A pending poll cannot invalidate a completed pair at the deadline.
+        // The socket timer can also expire on the very same tick.
+        let current = match tokio::time::timeout_at(deadline, poll_app_mode(client, events)).await {
+            Ok(None) if Instant::now() >= deadline => break,
+            Ok(sample) => sample,
+            Err(_) => break,
+        };
+        if current == Some(AppMode::Normal) && previous == current {
+            return current;
+        }
+        persistent_flash = current == Some(AppMode::FlashEnergy) && previous == current;
+        previous = match current {
+            Some(AppMode::FlashEnergy) if now < late => None,
+            other => other,
+        };
+    }
+    persistent_flash.then_some(AppMode::FlashEnergy)
+}
+
+async fn teardown(client: &mut Client, events: &mpsc::Sender<Event>) -> Option<AppMode> {
     detail(
         events,
         "Offline unlock: restoring the head unit to its normal app",
@@ -1019,9 +1079,7 @@ async fn teardown(client: &mut Client, events: &mpsc::Sender<Event>) -> bool {
     if client.reopen().await.is_ok() {
         tx(client, ACT_APP_MODE, "31 01 100F ActAppMode", true, events).await;
     }
-    let mut energy_ok = false;
-    let mut ext_ok = false;
-    let mut current = None;
+    let mut clean = false;
     for _ in 0..6 {
         if client.reopen().await.is_err() {
             sleep(Duration::from_secs(2)).await;
@@ -1029,11 +1087,9 @@ async fn teardown(client: &mut Client, events: &mpsc::Sender<Event>) -> bool {
         }
         tx(client, EXT_SESSION, "10 03 ExtendedSession", true, events).await;
         tx(client, ENERGY_OFF, "31 01 0F0C 00 EnergyOff", true, events).await;
-        energy_ok = value(
-            &tx(client, READ_ENERGY, "22 100A EnergyMode", true, events)
-                .await
-                .0,
-        ) == Some(0x00);
+        let energy = tx(client, READ_ENERGY, "22 100A EnergyMode", true, events)
+            .await
+            .0;
         tx(
             client,
             EXT_SET_OFF,
@@ -1042,22 +1098,26 @@ async fn teardown(client: &mut Client, events: &mpsc::Sender<Event>) -> bool {
             events,
         )
         .await;
-        ext_ok = value(
-            &tx(client, READ_EXTMODE, "22 100E ExtendedMode", true, events)
-                .await
-                .0,
-        ) == Some(0x00);
-        current = state(&tx(client, READ_ADS, "22 F186 state", true, events).await.0);
-        if (energy_ok && ext_ok) || current == Some(0x01) {
+        let extended = tx(client, READ_EXTMODE, "22 100E ExtendedMode", true, events)
+            .await
+            .0;
+        clean = app_mode(
+            energy.as_deref().unwrap_or_default(),
+            extended.as_deref().unwrap_or_default(),
+        ) == Some(AppMode::Normal);
+        let current = state(&tx(client, READ_ADS, "22 F186 state", true, events).await.0);
+        // Preserve the existing stop condition for state-changing requests.
+        // Even if the session is back, check uncertain mode reads after reset.
+        if (value(&energy) == Some(0) && value(&extended) == Some(0)) || current == Some(0x01) {
             break;
         }
         sleep(Duration::from_secs(2)).await;
     }
     tx(client, COMM_NORMAL, "28 00 01 CommNormal", true, events).await;
     tx(client, DTC_ON, "85 01 DTC on", true, events).await;
-    if (energy_ok && ext_ok) || current == Some(0x01) {
+    if clean {
         tx(client, HARD_RESET, "11 01 reset -> clean app", true, events).await;
-        return true;
+        return Some(AppMode::Normal);
     }
     detail(
         events,
@@ -1071,7 +1131,7 @@ async fn teardown(client: &mut Client, events: &mpsc::Sender<Event>) -> bool {
         events,
     )
     .await;
-    wait_for_app(client, 25, events).await
+    wait_for_app(client, events).await
 }
 
 /// What the embedded container was made for, as read before any write.
@@ -1233,20 +1293,26 @@ async fn flash_at(
     match result {
         Ok(()) => {
             // Verified write: bring the unit back to its app (this resets it).
-            let teardown_ok = teardown(&mut client, events).await;
+            let mode = teardown(&mut client, events).await;
             client.close().await;
-            if teardown_ok {
-                note(
-                    events,
-                    format!(
-                        "Offline unlock: {what} written to {TARGET}; the head unit is restarting."
-                    ),
-                );
-                Ok(())
-            } else {
-                Err(format!(
-                    "{what} was written, but the head unit did not confirm returning to its normal app; wait a minute and press Connect"
-                ))
+            match mode {
+                Some(AppMode::Normal) => {
+                    note(
+                        events,
+                        format!(
+                            "Offline unlock: {what} written to {TARGET}; the head unit is restarting."
+                        ),
+                    );
+                    Ok(())
+                }
+                Some(AppMode::FlashEnergy) => Err(format!(
+                    "{what} was written, but the head unit still reports flash energy mode (03). \
+                     The display may stay black. Do not repeat the offline unlock or reset the unit. \
+                     Keep power stable and seek diagnostic assistance."
+                )),
+                None => Err(format!(
+                    "{what} was written. Wait two minutes, then press Connect."
+                )),
             }
         }
         Err(error) => {
@@ -1332,7 +1398,139 @@ mod tests {
         assert_eq!(parse_block_length(&[0x74]), 0x400);
     }
 
+    #[test]
+    fn mode_checks_require_matching_complete_replies() {
+        assert!(!default_session(&[0x62, 0xf1, 0x86, 1]));
+        assert!(default_session(&[0x62, 0xf1, 0x86, 1, 0x81]));
+        assert!(!default_session(&[0x62, 0xf1, 0x86, 3, 0x85]));
+        assert!(!default_session(&[0x62, 0x10, 0x0a, 1]));
+        let off = [0x62, 0x10, 0x0e, 0];
+        let normal = [0x62, 0x10, 0x0a, 0];
+        assert_eq!(app_mode(&normal, &off), Some(AppMode::Normal));
+        assert_eq!(app_mode(&off, &normal), None);
+        assert_eq!(app_mode(&normal, &[0x62, 0x10, 0x0e, 1]), None);
+        for invalid in [
+            &[][..],
+            &[0x7f, 0x22, 0x22],
+            &[0x62, 0x10, 0x0a],
+            &[0x62, 0x10, 0x0a, 2],
+            &[0x62, 0x10, 0x0a, 3, 0],
+        ] {
+            assert_eq!(app_mode(invalid, &off), None);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn default_session_with_flash_energy_does_not_confirm_recovery() {
+        let state = Arc::new(std::sync::Mutex::new(MockState {
+            refuse_energy_off: true,
+            ..MockState::default()
+        }));
+        let (result, notes) = run_flash(Arc::clone(&state)).await;
+        let error = result.expect_err("default session alone is insufficient");
+        assert!(error.contains("flash energy mode (03)"), "{error}");
+        assert!(!has_note(&notes, "SSH written"));
+        let state = state.lock().unwrap();
+        assert_eq!(state.resets, 1);
+        assert_eq!(state.downloads, 1);
+        assert!(state.mode_reads_after_reset >= 2);
+        assert!(state.reset_at.unwrap().elapsed() >= Duration::from_secs(120));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deadline_inside_poll_keeps_the_last_flash_pair() {
+        for restart in [Restart::DeadlineDuringPoll, Restart::SimultaneousTimeout] {
+            let state = Arc::new(std::sync::Mutex::new(MockState {
+                refuse_energy_off: true,
+                restart,
+                ..MockState::default()
+            }));
+            let (result, _) = run_flash(Arc::clone(&state)).await;
+            assert!(result.unwrap_err().contains("flash energy mode (03)"));
+            let state = state.lock().unwrap();
+            assert!(state.last_poll_incomplete);
+            assert_eq!(state.resets, 1);
+            assert_eq!(state.reset_at.unwrap().elapsed(), Duration::from_secs(120));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transient_flash_energy_requires_two_later_normal_samples() {
+        let state = Arc::new(std::sync::Mutex::new(MockState {
+            refuse_energy_off: true,
+            restart: Restart::Transient,
+            ..MockState::default()
+        }));
+        let (result, _) = run_flash(Arc::clone(&state)).await;
+        assert!(result.is_ok(), "{result:?}");
+        let state = state.lock().unwrap();
+        assert_eq!(state.resets, 1);
+        assert_eq!(state.mode_reads_after_reset, 5);
+        assert!(state.reset_at.unwrap().elapsed() < Duration::from_secs(120));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn healthy_unit_silent_for_23_seconds_after_reset() {
+        let state = Arc::new(std::sync::Mutex::new(MockState {
+            refuse_energy_off: true,
+            restart: Restart::Slow,
+            ..MockState::default()
+        }));
+        let (result, _) = run_flash(Arc::clone(&state)).await;
+        assert!(result.is_ok(), "{result:?}");
+        let state = state.lock().unwrap();
+        assert_eq!(state.mode_reads_after_reset, 2);
+        assert!(state.reset_at.unwrap().elapsed() >= Duration::from_secs(27));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn normal_energy_without_default_session_is_inconclusive() {
+        let state = Arc::new(std::sync::Mutex::new(MockState {
+            refuse_energy_off: true,
+            restart: Restart::NonDefault,
+            ..MockState::default()
+        }));
+        let (result, _) = run_flash(Arc::clone(&state)).await;
+        assert_eq!(
+            result.unwrap_err(),
+            "SSH was written. Wait two minutes, then press Connect."
+        );
+        let state = state.lock().unwrap();
+        assert_eq!(state.resets, 1);
+        assert_eq!(state.mode_reads_after_reset, 0);
+        assert!(state.reset_at.unwrap().elapsed() >= Duration::from_secs(120));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn persistent_flash_is_reported_with_extended_mode_on() {
+        let state = Arc::new(std::sync::Mutex::new(MockState {
+            refuse_energy_off: true,
+            restart: Restart::Extended,
+            ..MockState::default()
+        }));
+        let (result, _) = run_flash(Arc::clone(&state)).await;
+        assert!(result.unwrap_err().contains("flash energy mode (03)"));
+        assert!(state.lock().unwrap().reset_at.unwrap().elapsed() >= Duration::from_secs(120));
+    }
+
+    #[derive(PartialEq)]
+    enum Restart {
+        DeadlineDuringPoll,
+        SimultaneousTimeout,
+        Immediate,
+        Slow,
+        NonDefault,
+        Extended,
+        Transient,
+    }
+
     struct MockState {
+        refuse_energy_off: bool,
+        restart: Restart,
+        reset_at: Option<Instant>,
+        last_poll_incomplete: bool,
+        resets: usize,
+        mode_reads_after_reset: usize,
         energy: u8,
         extended: u8,
         session: u8,
@@ -1357,6 +1555,12 @@ mod tests {
     impl Default for MockState {
         fn default() -> Self {
             Self {
+                refuse_energy_off: false,
+                restart: Restart::Immediate,
+                reset_at: None,
+                last_poll_incomplete: false,
+                resets: 0,
+                mode_reads_after_reset: 0,
                 energy: 0,
                 extended: 0,
                 session: 0x01,
@@ -1397,10 +1601,49 @@ mod tests {
                 vec![0x71, 0x01, 0x0f, 0x0c, 0x03]
             }
             [0x31, 0x01, 0x0f, 0x0c, 0x00] => {
+                if state.refuse_energy_off {
+                    state.energy = 3;
+                    if state.restart == Restart::Transient {
+                        // Exercise the early exit where the session is already back.
+                        state.session = 1;
+                    }
+                    return Some(vec![0x7f, 0x31, 0x22]);
+                }
                 state.energy = 0;
                 vec![0x71, 0x01, 0x0f, 0x0c, 0x00]
             }
-            [0x22, 0x10, 0x0a] => vec![0x62, 0x10, 0x0a, state.energy],
+            [0x22, 0xf1, 0x86] if state.resets > 0 => {
+                if state.reset_at.unwrap().elapsed() >= Duration::from_secs(118)
+                    && matches!(
+                        state.restart,
+                        Restart::DeadlineDuringPoll | Restart::SimultaneousTimeout
+                    )
+                {
+                    state.last_poll_incomplete = true;
+                    // Response pending extends the socket timeout past the overall
+                    // deadline. Silence makes both timers expire together.
+                    return (state.restart == Restart::DeadlineDuringPoll)
+                        .then(|| vec![0x7f, 0x22, 0x78]);
+                }
+                if state.restart == Restart::Slow
+                    && state
+                        .reset_at
+                        .is_some_and(|at| at.elapsed() < Duration::from_secs(23))
+                {
+                    return None;
+                }
+                let detail = if state.session == 1 { 0x81 } else { 0x85 };
+                vec![0x62, 0xf1, 0x86, state.session, detail]
+            }
+            [0x22, 0x10, 0x0a] => {
+                if state.resets > 0 {
+                    state.mode_reads_after_reset += 1;
+                    if state.restart == Restart::Transient && state.mode_reads_after_reset > 3 {
+                        state.energy = 0;
+                    }
+                }
+                vec![0x62, 0x10, 0x0a, state.energy]
+            }
             [0x85, 0x02] => vec![0xc5, 0x02],
             [0x28, 0x03, 0x01] => vec![0x68, 0x03, 0x01],
             [0x22, 0xf1, 0x00] => vec![0x62, 0xf1, 0x00, 0x00],
@@ -1483,7 +1726,18 @@ mod tests {
             [0x28, 0x00, 0x01] => vec![0x68, 0x00, 0x01],
             [0x85, 0x01] => vec![0xc5, 0x01],
             [0x11, 0x01] => {
+                state.resets += 1;
+                state.reset_at = Some(Instant::now());
                 state.session = 0x01;
+                match state.restart {
+                    Restart::NonDefault => {
+                        state.session = 3;
+                        state.energy = 0;
+                    }
+                    Restart::Slow => state.energy = 0,
+                    Restart::Extended => state.extended = 1,
+                    _ => {}
+                }
                 vec![0x51, 0x01]
             }
             _ => return None,
@@ -1491,53 +1745,57 @@ mod tests {
         Some(reply)
     }
 
-    /// Runs `flash_at` against a fake bootloader driven by `state`, and returns
-    /// the result together with the notes it emitted.
-    async fn run_flash(
-        state: Arc<std::sync::Mutex<MockState>>,
-    ) -> (Result<(), String>, Vec<Event>) {
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-            .await
-            .unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server_state = Arc::clone(&state);
-        let server = tokio::spawn(async move {
-            loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
+    // Keep the real frame codec, reconnects and timeouts, but put both ends
+    // on the Tokio runtime. Paused time cannot reliably drive OS TCP sockets.
+    pub(super) type OwnedReadHalf = Box<dyn tokio::io::AsyncRead + Unpin + Send + Sync>;
+    pub(super) type OwnedWriteHalf = Box<dyn tokio::io::AsyncWrite + Unpin + Send + Sync>;
+    type SharedState = Arc<std::sync::Mutex<MockState>>;
+    tokio::task_local! {
+        static MOCK: SharedState;
+    }
+
+    pub(super) fn connection_for_task() -> Option<Connection> {
+        MOCK.try_with(mock_connection).ok()
+    }
+
+    fn mock_connection(state: &SharedState) -> Connection {
+        let (client, mut server) = tokio::io::duplex(8192);
+        let state = Arc::clone(state);
+        tokio::spawn(async move {
+            let mut header = [0u8; 6];
+            while server.read_exact(&mut header).await.is_ok() {
+                let length = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
+                assert!((2..=MAX_HSFZ_PAYLOAD).contains(&length));
+                let mut payload = vec![0u8; length];
+                if server.read_exact(&mut payload).await.is_err() {
                     break;
-                };
-                let state = Arc::clone(&server_state);
-                tokio::spawn(async move {
-                    loop {
-                        let mut header = [0u8; 6];
-                        if stream.read_exact(&mut header).await.is_err() {
-                            break;
-                        }
-                        let length = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
-                        let mut payload = vec![0u8; length];
-                        if stream.read_exact(&mut payload).await.is_err() {
-                            break;
-                        }
-                        if payload.len() < 2 {
-                            break;
-                        }
-                        let uds = &payload[2..];
-                        if uds.first() == Some(&0x3e) {
-                            continue;
-                        }
-                        if let Some(reply) = mock_response(uds, &state) {
-                            if stream.write_all(&hsfz_reply(&reply)).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                });
+                }
+                let uds = &payload[2..];
+                if uds.first() == Some(&0x3e) {
+                    continue;
+                }
+                if let Some(reply) = mock_response(uds, &state)
+                    && server.write_all(&hsfz_reply(&reply)).await.is_err()
+                {
+                    break;
+                }
             }
         });
+        let (reader, writer) = tokio::io::split(client);
+        Connection {
+            reader: Box::new(reader),
+            writer: Arc::new(Mutex::new(Box::new(writer))),
+        }
+    }
+
+    async fn run_flash(state: SharedState) -> (Result<(), String>, Vec<Event>) {
         let (events, notes) = mpsc::channel();
-        let result = flash_at(Ipv4Addr::LOCALHOST, port, INETD_CONTAINER, "SSH", &events).await;
-        server.abort();
-        drop(events);
+        let result = MOCK
+            .scope(
+                state,
+                flash_at(Ipv4Addr::LOCALHOST, 0, INETD_CONTAINER, "SSH", &events),
+            )
+            .await;
         (result, notes.try_iter().collect())
     }
 
@@ -1623,9 +1881,13 @@ mod tests {
             error.contains("could not be verified after a retry"),
             "{error}"
         );
+        assert!(error.contains("Do not reset the head unit"), "{error}");
         assert!(error.contains("Keep the car powered"), "{error}");
         assert!(!has_note(&notes, "SSH written"));
-        assert_eq!(state.lock().unwrap().downloads, 2);
+        let state = state.lock().unwrap();
+        assert_eq!(state.downloads, 2);
+        assert_eq!(state.resets, 0);
+        assert_eq!(state.mode_reads_after_reset, 0);
     }
 
     // C: a block failing after the erase -> truthful message (never "intact"),
