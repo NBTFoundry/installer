@@ -44,9 +44,12 @@ use std::{
     sync::{Arc, mpsc},
     time::Duration,
 };
+#[cfg(test)]
+use tests::{OwnedReadHalf, OwnedWriteHalf};
+#[cfg(not(test))]
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::tcp::{OwnedReadHalf, OwnedWriteHalf},
     sync::Mutex,
     task::JoinHandle,
     time::{Instant, sleep, timeout},
@@ -372,6 +375,15 @@ struct Client {
 
 impl Client {
     async fn connect(host: Ipv4Addr, port: u16) -> Result<Self, String> {
+        #[cfg(test)]
+        if let Some(connection) = tests::connection_for_task() {
+            return Ok(Self {
+                host,
+                port,
+                connection: Some(connection),
+                tp: None,
+            });
+        }
         let target = SocketAddr::from((host, port));
         let stream = timeout(CONNECT_TIMEOUT, net::car_tcp(target))
             .await
@@ -379,6 +391,9 @@ impl Client {
             .map_err(|error| format!("{target}: {error}"))?;
         let _ = stream.set_nodelay(true);
         let (reader, writer) = stream.into_split();
+        #[cfg(test)]
+        let (reader, writer): (OwnedReadHalf, OwnedWriteHalf) =
+            (Box::new(reader), Box::new(writer));
         Ok(Self {
             host,
             port,
@@ -1035,11 +1050,15 @@ async fn wait_for_app(client: &mut Client, events: &mpsc::Sender<Event>) -> Opti
         sleep(Duration::from_secs(2).min(deadline.saturating_duration_since(Instant::now()))).await;
         let now = Instant::now();
         if now >= deadline {
-            return persistent_flash.then_some(AppMode::FlashEnergy);
+            break;
         }
-        let current = tokio::time::timeout_at(deadline, poll_app_mode(client, events))
-            .await
-            .ok()?;
+        // A pending poll cannot invalidate a completed pair at the deadline.
+        // The socket timer can also expire on the very same tick.
+        let current = match tokio::time::timeout_at(deadline, poll_app_mode(client, events)).await {
+            Ok(None) if Instant::now() >= deadline => break,
+            Ok(sample) => sample,
+            Err(_) => break,
+        };
         if current == Some(AppMode::Normal) && previous == current {
             return current;
         }
@@ -1049,6 +1068,7 @@ async fn wait_for_app(client: &mut Client, events: &mpsc::Sender<Event>) -> Opti
             other => other,
         };
     }
+    persistent_flash.then_some(AppMode::FlashEnergy)
 }
 
 async fn teardown(client: &mut Client, events: &mpsc::Sender<Event>) -> Option<AppMode> {
@@ -1418,6 +1438,23 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn deadline_inside_poll_keeps_the_last_flash_pair() {
+        for restart in [Restart::DeadlineDuringPoll, Restart::SimultaneousTimeout] {
+            let state = Arc::new(std::sync::Mutex::new(MockState {
+                refuse_energy_off: true,
+                restart,
+                ..MockState::default()
+            }));
+            let (result, _) = run_flash(Arc::clone(&state)).await;
+            assert!(result.unwrap_err().contains("flash energy mode (03)"));
+            let state = state.lock().unwrap();
+            assert!(state.last_poll_incomplete);
+            assert_eq!(state.resets, 1);
+            assert_eq!(state.reset_at.unwrap().elapsed(), Duration::from_secs(120));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn transient_flash_energy_requires_two_later_normal_samples() {
         let state = Arc::new(std::sync::Mutex::new(MockState {
             refuse_energy_off: true,
@@ -1478,6 +1515,8 @@ mod tests {
 
     #[derive(PartialEq)]
     enum Restart {
+        DeadlineDuringPoll,
+        SimultaneousTimeout,
         Immediate,
         Slow,
         NonDefault,
@@ -1489,6 +1528,7 @@ mod tests {
         refuse_energy_off: bool,
         restart: Restart,
         reset_at: Option<Instant>,
+        last_poll_incomplete: bool,
         resets: usize,
         mode_reads_after_reset: usize,
         energy: u8,
@@ -1518,6 +1558,7 @@ mod tests {
                 refuse_energy_off: false,
                 restart: Restart::Immediate,
                 reset_at: None,
+                last_poll_incomplete: false,
                 resets: 0,
                 mode_reads_after_reset: 0,
                 energy: 0,
@@ -1572,6 +1613,18 @@ mod tests {
                 vec![0x71, 0x01, 0x0f, 0x0c, 0x00]
             }
             [0x22, 0xf1, 0x86] if state.resets > 0 => {
+                if state.reset_at.unwrap().elapsed() >= Duration::from_secs(118)
+                    && matches!(
+                        state.restart,
+                        Restart::DeadlineDuringPoll | Restart::SimultaneousTimeout
+                    )
+                {
+                    state.last_poll_incomplete = true;
+                    // Response pending extends the socket timeout past the overall
+                    // deadline. Silence makes both timers expire together.
+                    return (state.restart == Restart::DeadlineDuringPoll)
+                        .then(|| vec![0x7f, 0x22, 0x78]);
+                }
                 if state.restart == Restart::Slow
                     && state
                         .reset_at
@@ -1692,53 +1745,57 @@ mod tests {
         Some(reply)
     }
 
-    /// Runs `flash_at` against a fake bootloader driven by `state`, and returns
-    /// the result together with the notes it emitted.
-    async fn run_flash(
-        state: Arc<std::sync::Mutex<MockState>>,
-    ) -> (Result<(), String>, Vec<Event>) {
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-            .await
-            .unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server_state = Arc::clone(&state);
-        let server = tokio::spawn(async move {
-            loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
+    // Keep the real frame codec, reconnects and timeouts, but put both ends
+    // on the Tokio runtime. Paused time cannot reliably drive OS TCP sockets.
+    pub(super) type OwnedReadHalf = Box<dyn tokio::io::AsyncRead + Unpin + Send + Sync>;
+    pub(super) type OwnedWriteHalf = Box<dyn tokio::io::AsyncWrite + Unpin + Send + Sync>;
+    type SharedState = Arc<std::sync::Mutex<MockState>>;
+    tokio::task_local! {
+        static MOCK: SharedState;
+    }
+
+    pub(super) fn connection_for_task() -> Option<Connection> {
+        MOCK.try_with(mock_connection).ok()
+    }
+
+    fn mock_connection(state: &SharedState) -> Connection {
+        let (client, mut server) = tokio::io::duplex(8192);
+        let state = Arc::clone(state);
+        tokio::spawn(async move {
+            let mut header = [0u8; 6];
+            while server.read_exact(&mut header).await.is_ok() {
+                let length = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
+                assert!((2..=MAX_HSFZ_PAYLOAD).contains(&length));
+                let mut payload = vec![0u8; length];
+                if server.read_exact(&mut payload).await.is_err() {
                     break;
-                };
-                let state = Arc::clone(&server_state);
-                tokio::spawn(async move {
-                    loop {
-                        let mut header = [0u8; 6];
-                        if stream.read_exact(&mut header).await.is_err() {
-                            break;
-                        }
-                        let length = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
-                        let mut payload = vec![0u8; length];
-                        if stream.read_exact(&mut payload).await.is_err() {
-                            break;
-                        }
-                        if payload.len() < 2 {
-                            break;
-                        }
-                        let uds = &payload[2..];
-                        if uds.first() == Some(&0x3e) {
-                            continue;
-                        }
-                        if let Some(reply) = mock_response(uds, &state) {
-                            if stream.write_all(&hsfz_reply(&reply)).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                });
+                }
+                let uds = &payload[2..];
+                if uds.first() == Some(&0x3e) {
+                    continue;
+                }
+                if let Some(reply) = mock_response(uds, &state)
+                    && server.write_all(&hsfz_reply(&reply)).await.is_err()
+                {
+                    break;
+                }
             }
         });
+        let (reader, writer) = tokio::io::split(client);
+        Connection {
+            reader: Box::new(reader),
+            writer: Arc::new(Mutex::new(Box::new(writer))),
+        }
+    }
+
+    async fn run_flash(state: SharedState) -> (Result<(), String>, Vec<Event>) {
         let (events, notes) = mpsc::channel();
-        let result = flash_at(Ipv4Addr::LOCALHOST, port, INETD_CONTAINER, "SSH", &events).await;
-        server.abort();
-        drop(events);
+        let result = MOCK
+            .scope(
+                state,
+                flash_at(Ipv4Addr::LOCALHOST, 0, INETD_CONTAINER, "SSH", &events),
+            )
+            .await;
         (result, notes.try_iter().collect())
     }
 
