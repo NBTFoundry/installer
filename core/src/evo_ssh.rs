@@ -52,8 +52,6 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 
-pub mod recovery;
-
 pub const DIAG_PORT: u16 = 6801;
 const TARGET: &str = "/fs/sda0/opt/sys/etc/starter.cfg";
 const INETD_SHA256: &str = "bc00ac0153513ac098cdee0cc15655328af0d64e770576a0bc27cb8d2ffc888b";
@@ -836,7 +834,6 @@ async fn transfer_block(
 }
 
 async fn apply_flash(
-    unverified: &mut bool,
     client: &mut Client,
     image: &[u8],
     events: &mpsc::Sender<Event>,
@@ -857,10 +854,6 @@ async fn apply_flash(
         events,
     )
     .await;
-    // A cancelled or failed attempt must also inhibit display rescue. A later
-    // success on a different car cannot clear a previous unverified write.
-    let already_blocked = *unverified;
-    *unverified = true;
     let (erase, erase_ok) = tx(
         client,
         &erase_memory(0),
@@ -892,14 +885,14 @@ async fn apply_flash(
                 return Err(format!(
                     "the starter.cfg write could not be verified after a retry ({second}). \
                      starter.cfg on the head unit is erased or only partly written, so the unit \
-                     may not boot until it is rewritten. Keep the car powered and the cable \
+                     may not boot until it is rewritten. Do not reset the head unit. \
+                     Keep the car powered and the cable \
                      connected and press Connect to run the unlock again; do not switch the head \
                      unit off until a retry reports success."
                 ));
             }
         }
     }
-    *unverified = already_blocked;
     tx(
         client,
         CHECK_PROG_DEPS,
@@ -1001,19 +994,13 @@ enum AppMode {
 }
 
 fn default_session(session: &[u8]) -> bool {
-    matches!(
-        session,
-        [0x62, 0xf1, 0x86, 0x01] | [0x62, 0xf1, 0x86, 0x01, 0x81]
-    )
+    session == [0x62, 0xf1, 0x86, 0x01, 0x81]
 }
 
 fn app_mode(energy: &[u8], extended: &[u8]) -> Option<AppMode> {
-    if extended != [0x62, 0x10, 0x0e, 0x00] {
-        return None;
-    }
-    match energy {
-        [0x62, 0x10, 0x0a, 0x00] => Some(AppMode::Normal),
-        [0x62, 0x10, 0x0a, 0x03] => Some(AppMode::FlashEnergy),
+    match (energy, extended) {
+        ([0x62, 0x10, 0x0a, 0], [0x62, 0x10, 0x0e, 0]) => Some(AppMode::Normal),
+        ([0x62, 0x10, 0x0a, 3], [0x62, 0x10, 0x0e, 0 | 1]) => Some(AppMode::FlashEnergy),
         _ => None,
     }
 }
@@ -1037,21 +1024,31 @@ async fn poll_app_mode(client: &mut Client, events: &mpsc::Sender<Event>) -> Opt
 
 async fn wait_for_app(client: &mut Client, events: &mpsc::Sender<Event>) -> Option<AppMode> {
     client.shutdown().await;
-    timeout(Duration::from_secs(25), async {
-        let mut previous = None;
-        loop {
-            sleep(Duration::from_secs(2)).await;
-            let current = poll_app_mode(client, events).await;
-            if let Some(mode) = current
-                && current == previous
-            {
-                return mode;
-            }
-            previous = current;
+    // Match the SSH restart window. Early 03 replies may predate the reboot.
+    // Only the final consecutive pair, both taken in the last ten seconds,
+    // can establish persistent flash energy. A missed poll breaks the pair.
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let late = deadline - Duration::from_secs(10);
+    let mut previous = None;
+    let mut persistent_flash = false;
+    loop {
+        sleep(Duration::from_secs(2).min(deadline.saturating_duration_since(Instant::now()))).await;
+        let now = Instant::now();
+        if now >= deadline {
+            return persistent_flash.then_some(AppMode::FlashEnergy);
         }
-    })
-    .await
-    .ok()
+        let current = tokio::time::timeout_at(deadline, poll_app_mode(client, events))
+            .await
+            .ok()?;
+        if current == Some(AppMode::Normal) && previous == current {
+            return current;
+        }
+        persistent_flash = current == Some(AppMode::FlashEnergy) && previous == current;
+        previous = match current {
+            Some(AppMode::FlashEnergy) if now < late => None,
+            other => other,
+        };
+    }
 }
 
 async fn teardown(client: &mut Client, events: &mpsc::Sender<Event>) -> Option<AppMode> {
@@ -1227,18 +1224,7 @@ async fn read_vin(client: &mut Client, events: &mpsc::Sender<Event>) -> Option<S
 /// The write is persistent; the unit takes about a minute to come back.
 pub async fn enable_ssh(ip: Ipv4Addr, events: &mpsc::Sender<Event>) -> Result<(), String> {
     validate_container(INETD_CONTAINER, INETD_SHA256)?;
-    let mut guard = recovery::ACTIVITY
-        .try_lock()
-        .map_err(|_| "EVO diagnostics busy")?;
-    flash_at(
-        ip,
-        DIAG_PORT,
-        INETD_CONTAINER,
-        "SSH",
-        events,
-        &mut guard.unverified,
-    )
-    .await
+    flash_at(ip, DIAG_PORT, INETD_CONTAINER, "SSH", events).await
 }
 
 async fn flash_at(
@@ -1247,7 +1233,6 @@ async fn flash_at(
     image: &[u8],
     what: &str,
     events: &mpsc::Sender<Event>,
-    unverified: &mut bool,
 ) -> Result<(), String> {
     let mut client = Client::connect(ip, port)
         .await
@@ -1283,7 +1268,7 @@ async fn flash_at(
             );
         }
     }
-    let result = apply_flash(unverified, &mut client, image, events).await;
+    let result = apply_flash(&mut client, image, events).await;
     client.stop_tp();
     match result {
         Ok(()) => {
@@ -1306,8 +1291,7 @@ async fn flash_at(
                      Keep power stable and seek diagnostic assistance."
                 )),
                 None => Err(format!(
-                    "{what} was written, but normal operation could not be confirmed. \
-                     Keep power stable. Do not repeat the offline unlock or reset the unit."
+                    "{what} was written. Wait two minutes, then press Connect."
                 )),
             }
         }
@@ -1396,7 +1380,7 @@ mod tests {
 
     #[test]
     fn mode_checks_require_matching_complete_replies() {
-        assert!(default_session(&[0x62, 0xf1, 0x86, 1]));
+        assert!(!default_session(&[0x62, 0xf1, 0x86, 1]));
         assert!(default_session(&[0x62, 0xf1, 0x86, 1, 0x81]));
         assert!(!default_session(&[0x62, 0xf1, 0x86, 3, 0x85]));
         assert!(!default_session(&[0x62, 0x10, 0x0a, 1]));
@@ -1416,7 +1400,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn default_session_with_flash_energy_does_not_confirm_recovery() {
         let state = Arc::new(std::sync::Mutex::new(MockState {
             refuse_energy_off: true,
@@ -1429,26 +1413,82 @@ mod tests {
         let state = state.lock().unwrap();
         assert_eq!(state.resets, 1);
         assert_eq!(state.downloads, 1);
-        assert_eq!(state.mode_reads_after_reset, 2);
+        assert!(state.mode_reads_after_reset >= 2);
+        assert!(state.reset_at.unwrap().elapsed() >= Duration::from_secs(120));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn transient_flash_energy_requires_two_later_normal_samples() {
         let state = Arc::new(std::sync::Mutex::new(MockState {
             refuse_energy_off: true,
-            transient_flash_energy: true,
+            restart: Restart::Transient,
             ..MockState::default()
         }));
         let (result, _) = run_flash(Arc::clone(&state)).await;
         assert!(result.is_ok(), "{result:?}");
         let state = state.lock().unwrap();
         assert_eq!(state.resets, 1);
-        assert_eq!(state.mode_reads_after_reset, 3);
+        assert_eq!(state.mode_reads_after_reset, 5);
+        assert!(state.reset_at.unwrap().elapsed() < Duration::from_secs(120));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn healthy_unit_silent_for_23_seconds_after_reset() {
+        let state = Arc::new(std::sync::Mutex::new(MockState {
+            refuse_energy_off: true,
+            restart: Restart::Slow,
+            ..MockState::default()
+        }));
+        let (result, _) = run_flash(Arc::clone(&state)).await;
+        assert!(result.is_ok(), "{result:?}");
+        let state = state.lock().unwrap();
+        assert_eq!(state.mode_reads_after_reset, 2);
+        assert!(state.reset_at.unwrap().elapsed() >= Duration::from_secs(27));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn normal_energy_without_default_session_is_inconclusive() {
+        let state = Arc::new(std::sync::Mutex::new(MockState {
+            refuse_energy_off: true,
+            restart: Restart::NonDefault,
+            ..MockState::default()
+        }));
+        let (result, _) = run_flash(Arc::clone(&state)).await;
+        assert_eq!(
+            result.unwrap_err(),
+            "SSH was written. Wait two minutes, then press Connect."
+        );
+        let state = state.lock().unwrap();
+        assert_eq!(state.resets, 1);
+        assert_eq!(state.mode_reads_after_reset, 0);
+        assert!(state.reset_at.unwrap().elapsed() >= Duration::from_secs(120));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn persistent_flash_is_reported_with_extended_mode_on() {
+        let state = Arc::new(std::sync::Mutex::new(MockState {
+            refuse_energy_off: true,
+            restart: Restart::Extended,
+            ..MockState::default()
+        }));
+        let (result, _) = run_flash(Arc::clone(&state)).await;
+        assert!(result.unwrap_err().contains("flash energy mode (03)"));
+        assert!(state.lock().unwrap().reset_at.unwrap().elapsed() >= Duration::from_secs(120));
+    }
+
+    #[derive(PartialEq)]
+    enum Restart {
+        Immediate,
+        Slow,
+        NonDefault,
+        Extended,
+        Transient,
     }
 
     struct MockState {
         refuse_energy_off: bool,
-        transient_flash_energy: bool,
+        restart: Restart,
+        reset_at: Option<Instant>,
         resets: usize,
         mode_reads_after_reset: usize,
         energy: u8,
@@ -1476,7 +1516,8 @@ mod tests {
         fn default() -> Self {
             Self {
                 refuse_energy_off: false,
-                transient_flash_energy: false,
+                restart: Restart::Immediate,
+                reset_at: None,
                 resets: 0,
                 mode_reads_after_reset: 0,
                 energy: 0,
@@ -1521,7 +1562,7 @@ mod tests {
             [0x31, 0x01, 0x0f, 0x0c, 0x00] => {
                 if state.refuse_energy_off {
                     state.energy = 3;
-                    if state.transient_flash_energy {
+                    if state.restart == Restart::Transient {
                         // Exercise the early exit where the session is already back.
                         state.session = 1;
                     }
@@ -1530,10 +1571,21 @@ mod tests {
                 state.energy = 0;
                 vec![0x71, 0x01, 0x0f, 0x0c, 0x00]
             }
+            [0x22, 0xf1, 0x86] if state.resets > 0 => {
+                if state.restart == Restart::Slow
+                    && state
+                        .reset_at
+                        .is_some_and(|at| at.elapsed() < Duration::from_secs(23))
+                {
+                    return None;
+                }
+                let detail = if state.session == 1 { 0x81 } else { 0x85 };
+                vec![0x62, 0xf1, 0x86, state.session, detail]
+            }
             [0x22, 0x10, 0x0a] => {
                 if state.resets > 0 {
                     state.mode_reads_after_reset += 1;
-                    if state.transient_flash_energy && state.mode_reads_after_reset > 1 {
+                    if state.restart == Restart::Transient && state.mode_reads_after_reset > 3 {
                         state.energy = 0;
                     }
                 }
@@ -1622,7 +1674,17 @@ mod tests {
             [0x85, 0x01] => vec![0xc5, 0x01],
             [0x11, 0x01] => {
                 state.resets += 1;
+                state.reset_at = Some(Instant::now());
                 state.session = 0x01;
+                match state.restart {
+                    Restart::NonDefault => {
+                        state.session = 3;
+                        state.energy = 0;
+                    }
+                    Restart::Slow => state.energy = 0,
+                    Restart::Extended => state.extended = 1,
+                    _ => {}
+                }
                 vec![0x51, 0x01]
             }
             _ => return None,
@@ -1674,22 +1736,7 @@ mod tests {
             }
         });
         let (events, notes) = mpsc::channel();
-        let mut unverified = false;
-        let result = flash_at(
-            Ipv4Addr::LOCALHOST,
-            port,
-            INETD_CONTAINER,
-            "SSH",
-            &events,
-            &mut unverified,
-        )
-        .await;
-        let mock = state.lock().unwrap();
-        assert_eq!(
-            unverified,
-            mock.erase_requested && mock.checks <= mock.check_fail_first
-        );
-        drop(mock);
+        let result = flash_at(Ipv4Addr::LOCALHOST, port, INETD_CONTAINER, "SSH", &events).await;
         server.abort();
         drop(events);
         (result, notes.try_iter().collect())
@@ -1777,6 +1824,7 @@ mod tests {
             error.contains("could not be verified after a retry"),
             "{error}"
         );
+        assert!(error.contains("Do not reset the head unit"), "{error}");
         assert!(error.contains("Keep the car powered"), "{error}");
         assert!(!has_note(&notes, "SSH written"));
         let state = state.lock().unwrap();
