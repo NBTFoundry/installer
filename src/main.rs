@@ -3,7 +3,6 @@
 
 mod licenses;
 mod pairing;
-mod recovery;
 mod terminal;
 
 use nbt_installer_core::{
@@ -40,7 +39,6 @@ struct App {
     password: Zeroizing<String>,
     /// The vehicle gateway for enabling SSH; empty searches the cable.
     gateway: String,
-    rescue: Option<recovery::View>,
     log: Vec<Line>,
     /// Show diagnostic detail and write the log to a file; off by default.
     debug: bool,
@@ -140,7 +138,6 @@ impl Default for App {
             user: DEFAULT_USER.into(),
             password: Zeroizing::new(DEFAULT_PASSWORD.to_owned()),
             gateway: String::new(),
-            rescue: None,
             log: [
                 "Address and password are prefilled: press Connect. If SSH does not answer, the installer offers to enable it.".to_owned(),
                 release_message,
@@ -888,12 +885,6 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        if let Some(view) = &mut self.rescue {
-            if view.show(ui) {
-                self.rescue = None;
-            }
-            return;
-        }
         self.poll();
         self.poll_fetch();
         // A release file dropped on the window.
@@ -1027,11 +1018,6 @@ impl eframe::App for App {
                 && self.car.is_none()
             {
                 ui.label(RichText::new(needs).color(ui.visuals().warn_fg_color));
-            }
-            if self.unit == &unit::EVO && self.receiver.is_none() && !self.connected && !self.updating
-                && ui.button("Black screen rescue…").on_hover_text("Check NBT EVO energy mode over wired ENET without SSH.").clicked()
-            {
-                self.rescue = Some(recovery::View::default());
             }
             ui.horizontal_wrapped(|ui| {
                 let idle = bundle::takes_files() && self.fetching.is_none() && !self.updating;

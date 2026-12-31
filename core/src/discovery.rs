@@ -122,36 +122,6 @@ fn discover_at(
     timeout: Duration,
     plan: &[(Ipv4Addr, Vec<SocketAddr>)],
 ) -> io::Result<Vec<Gateway>> {
-    let answers = answers_at(timeout, plan)?;
-    // One car answering on two subnets is one gateway: keep its first answer.
-    let mut found = BTreeMap::new();
-    for gateway in answers {
-        found.entry(gateway.vin.clone()).or_insert(gateway);
-    }
-    Ok(found.into_values().collect())
-}
-
-/// Rescue needs every identity response, before the normal search merges by VIN.
-/// Only broadcast on an unambiguous link-local ENET interface.
-pub(crate) fn wired_answers() -> io::Result<Vec<Gateway>> {
-    let mut links = local_addresses()
-        .into_iter()
-        .filter(|(ip, _)| ip.is_link_local());
-    let Some((local, _)) = links.next() else {
-        return Err(io::ErrorKind::AddrNotAvailable.into());
-    };
-    if links.next().is_some() {
-        return Err(io::ErrorKind::AddrInUse.into());
-    }
-    let targets = [LINK_LOCAL, LIMITED].map(|ip| SocketAddr::from((ip, PORT)));
-    let answers = answers_at(Duration::from_millis(2500), &[(local, targets.to_vec())])?;
-    if answers.iter().any(|g| g.ip == local) {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    Ok(answers)
-}
-
-fn answers_at(timeout: Duration, plan: &[(Ipv4Addr, Vec<SocketAddr>)]) -> io::Result<Vec<Gateway>> {
     let mut sockets = Vec::new();
     let mut last_error = None;
     for (local, targets) in plan {
@@ -189,7 +159,12 @@ fn answers_at(timeout: Duration, plan: &[(Ipv4Addr, Vec<SocketAddr>)]) -> io::Re
             .flat_map(|worker| worker.join().unwrap_or_default())
             .collect::<Vec<_>>()
     });
-    Ok(answers)
+    // One car answering on two subnets is one gateway: keep its first answer.
+    let mut found = BTreeMap::new();
+    for gateway in answers {
+        found.entry(gateway.vin.clone()).or_insert(gateway);
+    }
+    Ok(found.into_values().collect())
 }
 
 /// Answers to one socket until the deadline. An error ends this socket's
