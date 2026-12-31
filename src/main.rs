@@ -1,6 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+mod display_check;
 mod licenses;
 mod pairing;
 mod terminal;
@@ -33,6 +34,7 @@ struct Line {
 
 struct App {
     licenses: licenses::View,
+    display_check: Option<display_check::View>,
     host: String,
     port: String,
     user: String,
@@ -133,6 +135,7 @@ impl Default for App {
         let test_app = bundle::test_app();
         Self {
             licenses: licenses::View::default(),
+            display_check: None,
             host: DEFAULT_HOST.into(),
             port: DEFAULT_PORT.to_string(),
             user: DEFAULT_USER.into(),
@@ -887,6 +890,12 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll();
         self.poll_fetch();
+        if let Some(view) = &mut self.display_check {
+            if view.show(ui) {
+                self.display_check = None;
+            }
+            return;
+        }
         // A release file dropped on the window.
         let dropped = ui.ctx().input(|input| {
             input
@@ -1013,6 +1022,11 @@ impl eframe::App for App {
                     ui.spinner();
                 }
             });
+            if self.unit == &unit::EVO && self.receiver.is_none() && !self.connected && !self.updating
+                && ui.button("Black display check…").on_hover_text("Read only over ENET, without SSH.").clicked()
+            {
+                self.display_check = Some(display_check::View::new(self.gateway.clone()));
+            }
             // What this unit needs first, before anything is downloaded or sent.
             if let Some(needs) = self.unit.ssh_unlock
                 && self.car.is_none()
