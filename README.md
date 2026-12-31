@@ -161,6 +161,8 @@ download runs.
   is never sent.
 - **Beta releases** (off by default) includes pre-releases. Unticked: the
   newest stable release, even an older one than kept; kept for the next start.
+  Until a stable release has the fixes a unit needs (`stable_from` in
+  `core/src/unit.rs`: 0.60.6 for the NBT), it gets the newest beta.
 - **Version** (Newest by default) picks any release the catalog lists (betas
   only with the box ticked); kept for the next start, back to Newest when the
   box changes or the version leaves the catalog. Update refuses a release older

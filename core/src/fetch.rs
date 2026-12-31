@@ -191,8 +191,9 @@ async fn run(request: &Request, events: &mpsc::Sender<Event>) -> Result<(), Erro
 }
 
 /// The catalog's NBT Manager releases for `unit` and `compatibility`, stable
-/// ones or, with `betas`, all, newest first. None for a unit the catalog does
-/// not list yet.
+/// ones or, with `betas`, all, newest first. Until a stable one has the fixes
+/// the unit needs (`Profile::stable_from`), the betas that have them too. None
+/// for a unit the catalog does not list yet.
 fn listed(
     catalog: &[u8],
     unit: &'static unit::Profile,
@@ -216,12 +217,12 @@ fn listed(
     let mut offers: Vec<Offer> = releases
         .iter()
         .take(200)
-        .filter(|release| {
-            (betas || release["prerelease"] != true)
-                && release["compat"].as_str() == Some(compatibility)
-        })
+        .filter(|release| release["compat"].as_str() == Some(compatibility))
         .filter_map(|release| offer(release, unit))
         .collect();
+    let fixed = |offer: &Offer| unit.stable_from > 0 && offer.sequence >= unit.stable_from;
+    let stable = offers.iter().any(|offer| !offer.beta && fixed(offer));
+    offers.retain(|offer| betas || !offer.beta || (!stable && fixed(offer)));
     offers.sort_by_key(|offer| std::cmp::Reverse(offer.sequence));
     offers.dedup_by_key(|offer| offer.sequence);
     Ok(offers)
@@ -743,6 +744,9 @@ mod tests {
         assert_eq!((data.len(), last), (offer.size, offer.size));
         assert_eq!(release::hash_hex(&data), offer.sha256);
         // The NBT's, once the catalog lists them: their own files.
+        // The NBT's has its fixes, a beta or not.
+        let nbt = listed(&catalog, &unit::ORIGINAL_NBT, "nbt-evo-dev", false).unwrap();
+        assert!(nbt[0].sequence >= unit::ORIGINAL_NBT.stable_from);
         for offer in listed(&catalog, &unit::ORIGINAL_NBT, "nbt-evo-dev", true).unwrap() {
             assert!(offer.url.ends_with("-x86.nbtr"), "{}", offer.url);
         }
@@ -792,6 +796,59 @@ mod tests {
         ] {
             assert_eq!(original(bad, true), Err(Error::Catalog));
         }
+    }
+
+    #[test]
+    fn the_nbt_gets_the_beta_with_its_fixes_until_a_stable_release_has_them() {
+        let x86 = |version: &str, sequence: &str, extra: &str| {
+            let url = format!("{RELEASES}v{version}/nbt-manager-{version}-x86.nbtr");
+            entry(version, sequence, extra, &url).replace(
+                &format!("nbt-manager-{version}.nbtr\""),
+                &format!("nbt-manager-{version}-x86.nbtr\""),
+            )
+        };
+        const BETA: &str = r#","prerelease":true"#;
+        let versions = |releases: &[String], betas| -> Vec<String> {
+            let catalog = format!(
+                r#"{{"apps":[],"platforms":{{"qnx6.5-x86":{{"apps":[{{"id":"manager","releases":[{}]}}]}}}}}}"#,
+                releases.join(",")
+            );
+            super::listed(
+                catalog.as_bytes(),
+                &unit::ORIGINAL_NBT,
+                "nbt-evo-dev",
+                betas,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|offer| offer.version)
+            .collect()
+        };
+        let old = x86("0.59.1", "59001", "");
+        let without = x86("0.60.5", "60005", BETA);
+        let fixed = x86("0.60.6", "60006", BETA);
+        let next = x86("0.61.0", "61000", BETA);
+        // No beta has them: the stable one.
+        assert_eq!(versions(&[old.clone(), without.clone()], false), ["0.59.1"]);
+        let all = [old.clone(), without.clone(), fixed, next.clone()];
+        assert_eq!(versions(&all, false), ["0.61.0", "0.60.6", "0.59.1"]);
+        assert_eq!(
+            versions(&all, true),
+            ["0.61.0", "0.60.6", "0.60.5", "0.59.1"]
+        );
+        // Marked stable: betas only when asked for again.
+        let stable = [old, without, x86("0.60.6", "60006", ""), next];
+        assert_eq!(versions(&stable, false), ["0.60.6", "0.59.1"]);
+        // The other units take stable ones, however old.
+        for unit in [&unit::EVO, &unit::ENTRYNAV2] {
+            assert_eq!(unit.stable_from, 0);
+        }
+        let url = format!("{RELEASES}v0.60.6/nbt-manager-0.60.6.nbtr");
+        let evo = catalog(&entry("0.60.6", "60006", BETA, &url));
+        assert_eq!(
+            super::listed(&evo, &unit::EVO, "nbt-evo-dev", false),
+            Ok(vec![])
+        );
     }
 
     #[test]

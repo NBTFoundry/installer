@@ -445,6 +445,16 @@ impl App {
         }
     }
 
+    /// Why a beta is sent without the Beta releases box ticked.
+    fn explain_beta(&mut self, beta: bool) {
+        if beta && !self.betas {
+            self.log(format!(
+                "A beta: the stable release lacks fixes the {} needs.",
+                self.unit.name
+            ));
+        }
+    }
+
     fn poll_fetch(&mut self) {
         let mut events = Vec::new();
         if let Some(receiver) = &self.fetching {
@@ -490,9 +500,10 @@ impl App {
                         None => format!(
                             "NBT Manager {version}{} is the newest {}release: Install and Update send it.",
                             beta_tag(beta),
-                            if self.betas { "" } else { "stable " }
+                            if self.betas || beta { "" } else { "stable " }
                         ),
                     });
+                    self.explain_beta(beta);
                 }
                 fetch::Event::Nothing => self.log(match self.bundle {
                     Some(_) => format!("Nothing newer is published. {sends}"),
@@ -505,6 +516,7 @@ impl App {
                         beta_tag(beta),
                         size(bytes)
                     ));
+                    self.explain_beta(beta);
                 }
                 fetch::Event::Progress { got, total } => self.fetched = (got, total),
                 fetch::Event::Ready { path, beta, .. } => self.take_file(&path, Some(beta)),
@@ -1045,7 +1057,7 @@ impl eframe::App for App {
                 let mut betas = self.betas;
                 if ui
                     .add_enabled(idle, egui::Checkbox::new(&mut betas, "Beta releases"))
-                    .on_hover_text("Unticked: the newest stable NBT Manager release. Ticked: the newest one, test versions (pre-releases) included. Update takes only a release newer than any the car has run.")
+                    .on_hover_text("Unticked: the newest stable NBT Manager release (a beta for the NBT until its fixes are in a stable one). Ticked: the newest one, test versions (pre-releases) included. Update takes only a release newer than any the car has run.")
                     .on_disabled_hover_text("Not during an operation, and not in a build without the manager's key.")
                     .changed()
                 {

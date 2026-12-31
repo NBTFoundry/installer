@@ -83,6 +83,9 @@ pub struct Profile {
     /// SSH has to be unlocked before, not by the installer: what the owner
     /// needs, said before a release is downloaded or sent.
     pub ssh_unlock: Option<&'static str>,
+    /// The first release (its sequence) with the fixes this unit needs: while
+    /// no stable one has them, the installer sends the beta that does. 0: any.
+    pub stable_from: u64,
     /// Before `.nbtr` in its release files' names (`nbt-manager-0.49.0-x86.nbtr`),
     /// and after the installer's own files for it; empty for NBT EVO.
     pub tag: &'static str,
@@ -124,6 +127,7 @@ pub static EVO: Profile = Profile {
     screen_switch: false,
     address: ADDRESS,
     ssh_unlock: None,
+    stable_from: 0,
     tag: "",
 };
 
@@ -145,6 +149,7 @@ pub static ORIGINAL_NBT: Profile = Profile {
     screen_switch: true,
     address: ADDRESS,
     ssh_unlock: None,
+    stable_from: 60_006, // 0.60.6: its menu and applications show on every software
     tag: "-x86",
 };
 
@@ -171,6 +176,7 @@ pub static ENTRYNAV2: Profile = Profile {
          Manager cannot be installed. Enter the password that comes with it under Connection \
          settings. What to know: https://nbtfoundry.github.io/compatibility.html#entrynav2",
     ),
+    stable_from: 0,
     tag: "-entrynav2",
 };
 
