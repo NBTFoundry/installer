@@ -3,6 +3,7 @@
 
 mod licenses;
 mod pairing;
+mod recovery;
 mod terminal;
 
 use nbt_installer_core::{
@@ -33,6 +34,7 @@ struct Line {
 
 struct App {
     licenses: licenses::View,
+    rescue: Option<recovery::View>,
     host: String,
     port: String,
     user: String,
@@ -133,6 +135,7 @@ impl Default for App {
         let test_app = bundle::test_app();
         Self {
             licenses: licenses::View::default(),
+            rescue: None,
             host: DEFAULT_HOST.into(),
             port: DEFAULT_PORT.to_string(),
             user: DEFAULT_USER.into(),
@@ -887,6 +890,12 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll();
         self.poll_fetch();
+        if let Some(view) = &mut self.rescue {
+            if view.show(ui) {
+                self.rescue = None;
+            }
+            return;
+        }
         // A release file dropped on the window.
         let dropped = ui.ctx().input(|input| {
             input
@@ -1013,6 +1022,11 @@ impl eframe::App for App {
                     ui.spinner();
                 }
             });
+            if self.unit == &unit::EVO && self.receiver.is_none() && !self.connected && !self.updating
+                && ui.button("Black screen rescue…").on_hover_text("Check NBT EVO energy mode over wired ENET without SSH.").clicked()
+            {
+                self.rescue = Some(recovery::View::default());
+            }
             // What this unit needs first, before anything is downloaded or sent.
             if let Some(needs) = self.unit.ssh_unlock
                 && self.car.is_none()

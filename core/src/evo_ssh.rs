@@ -52,6 +52,8 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 
+pub mod recovery;
+
 pub const DIAG_PORT: u16 = 6801;
 const TARGET: &str = "/fs/sda0/opt/sys/etc/starter.cfg";
 const INETD_SHA256: &str = "bc00ac0153513ac098cdee0cc15655328af0d64e770576a0bc27cb8d2ffc888b";
@@ -834,6 +836,7 @@ async fn transfer_block(
 }
 
 async fn apply_flash(
+    unverified: &mut bool,
     client: &mut Client,
     image: &[u8],
     events: &mpsc::Sender<Event>,
@@ -854,6 +857,10 @@ async fn apply_flash(
         events,
     )
     .await;
+    // A cancelled or failed attempt must also inhibit display rescue. A later
+    // success on a different car cannot clear a previous unverified write.
+    let already_blocked = *unverified;
+    *unverified = true;
     let (erase, erase_ok) = tx(
         client,
         &erase_memory(0),
@@ -892,6 +899,7 @@ async fn apply_flash(
             }
         }
     }
+    *unverified = already_blocked;
     tx(
         client,
         CHECK_PROG_DEPS,
@@ -1219,7 +1227,18 @@ async fn read_vin(client: &mut Client, events: &mpsc::Sender<Event>) -> Option<S
 /// The write is persistent; the unit takes about a minute to come back.
 pub async fn enable_ssh(ip: Ipv4Addr, events: &mpsc::Sender<Event>) -> Result<(), String> {
     validate_container(INETD_CONTAINER, INETD_SHA256)?;
-    flash_at(ip, DIAG_PORT, INETD_CONTAINER, "SSH", events).await
+    let mut guard = recovery::ACTIVITY
+        .try_lock()
+        .map_err(|_| "EVO diagnostics busy")?;
+    flash_at(
+        ip,
+        DIAG_PORT,
+        INETD_CONTAINER,
+        "SSH",
+        events,
+        &mut guard.unverified,
+    )
+    .await
 }
 
 async fn flash_at(
@@ -1228,6 +1247,7 @@ async fn flash_at(
     image: &[u8],
     what: &str,
     events: &mpsc::Sender<Event>,
+    unverified: &mut bool,
 ) -> Result<(), String> {
     let mut client = Client::connect(ip, port)
         .await
@@ -1263,7 +1283,7 @@ async fn flash_at(
             );
         }
     }
-    let result = apply_flash(&mut client, image, events).await;
+    let result = apply_flash(unverified, &mut client, image, events).await;
     client.stop_tp();
     match result {
         Ok(()) => {
@@ -1654,7 +1674,22 @@ mod tests {
             }
         });
         let (events, notes) = mpsc::channel();
-        let result = flash_at(Ipv4Addr::LOCALHOST, port, INETD_CONTAINER, "SSH", &events).await;
+        let mut unverified = false;
+        let result = flash_at(
+            Ipv4Addr::LOCALHOST,
+            port,
+            INETD_CONTAINER,
+            "SSH",
+            &events,
+            &mut unverified,
+        )
+        .await;
+        let mock = state.lock().unwrap();
+        assert_eq!(
+            unverified,
+            mock.erase_requested && mock.checks <= mock.check_fail_first
+        );
+        drop(mock);
         server.abort();
         drop(events);
         (result, notes.try_iter().collect())
